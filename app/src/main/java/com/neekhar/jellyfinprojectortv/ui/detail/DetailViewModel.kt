@@ -1,0 +1,130 @@
+package com.neekhar.jellyfinprojectortv.ui.detail
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
+import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class DetailUiState(
+    val loading: Boolean = true,
+    val error: String? = null,
+    val item: MediaItem? = null,
+    val seasons: List<MediaItem> = emptyList(),
+    val selectedSeasonId: String? = null,
+    val episodes: List<MediaItem> = emptyList(),
+    val allSeriesEpisodes: List<MediaItem> = emptyList(),
+    val loadingEpisodes: Boolean = false,
+) {
+    /**
+     * Playable target for the hero Play / Watch Together button:
+     * - For Movie/Episode: the item itself.
+     * - For Series: first in-progress episode, else first unplayed episode, else first episode.
+     */
+    val primaryPlayable: MediaItem?
+        get() {
+            val it = item ?: return null
+            if (it.isPlayable) return it
+            val pool = allSeriesEpisodes.ifEmpty { episodes }
+            if (pool.isEmpty()) return null
+            return pool.firstOrNull { ep -> ep.playbackPositionTicks > 0L && !ep.played }
+                ?: pool.firstOrNull { ep -> !ep.played }
+                ?: pool.firstOrNull()
+        }
+}
+
+class DetailViewModel(
+    private val jellyfinApi: JellyfinApiClient,
+    private val itemId: String,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(DetailUiState())
+    val uiState: StateFlow<DetailUiState> = _uiState.asStateFlow()
+
+    private var episodeJob: Job? = null
+
+    init {
+        load()
+    }
+
+    fun load() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(loading = true, error = null) }
+            when (val res = jellyfinApi.getItem(itemId)) {
+                is JfResult.Err -> {
+                    _uiState.update { it.copy(loading = false, error = res.message) }
+                }
+                is JfResult.Ok -> {
+                    val item = res.data
+                    _uiState.update { it.copy(loading = false, item = item, error = null) }
+                    if (item.isSeries) {
+                        loadSeriesStructure(item.id)
+                    } else if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
+                        loadSeriesStructure(item.seriesId, preferredSeasonId = item.seasonId)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadSeriesStructure(seriesId: String, preferredSeasonId: String? = null) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(loadingEpisodes = true) }
+            val seasonsRes = jellyfinApi.getSeasons(seriesId)
+            val allEpsRes = jellyfinApi.getEpisodes(seriesId)
+            val seasons = (seasonsRes as? JfResult.Ok)?.data.orEmpty()
+            val allEps = (allEpsRes as? JfResult.Ok)?.data.orEmpty()
+
+            val defaultSeason = preferredSeasonId?.takeIf { id -> seasons.any { it.id == id } }
+                ?: allEps.firstOrNull { it.playbackPositionTicks > 0L && !it.played }?.seasonId
+                ?: allEps.firstOrNull { !it.played }?.seasonId
+                ?: seasons.firstOrNull { (it.indexNumber ?: 1) > 0 }?.id
+                ?: seasons.firstOrNull()?.id
+
+            val filtered = if (defaultSeason != null) {
+                allEps.filter { it.seasonId == defaultSeason }
+            } else {
+                allEps
+            }
+
+            _uiState.update {
+                it.copy(
+                    seasons = seasons,
+                    selectedSeasonId = defaultSeason,
+                    allSeriesEpisodes = allEps,
+                    episodes = filtered.ifEmpty { allEps },
+                    loadingEpisodes = false,
+                )
+            }
+        }
+    }
+
+    fun selectSeason(seasonId: String) {
+        val st = _uiState.value
+        if (st.selectedSeasonId == seasonId) return
+        val cached = st.allSeriesEpisodes.filter { it.seasonId == seasonId }
+        if (cached.isNotEmpty()) {
+            _uiState.update { it.copy(selectedSeasonId = seasonId, episodes = cached) }
+            return
+        }
+        val seriesId = st.item?.let { if (it.isSeries) it.id else it.seriesId } ?: return
+        episodeJob?.cancel()
+        episodeJob = viewModelScope.launch {
+            _uiState.update { it.copy(selectedSeasonId = seasonId, loadingEpisodes = true) }
+            when (val res = jellyfinApi.getEpisodes(seriesId, seasonId)) {
+                is JfResult.Ok -> {
+                    _uiState.update { it.copy(episodes = res.data, loadingEpisodes = false) }
+                }
+                is JfResult.Err -> {
+                    _uiState.update { it.copy(loadingEpisodes = false) }
+                }
+            }
+        }
+    }
+}

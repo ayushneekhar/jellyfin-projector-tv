@@ -1,0 +1,647 @@
+package com.neekhar.jellyfinprojectortv.data.jellyfin
+
+import com.neekhar.jellyfinprojectortv.BuildConfig
+import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
+import com.neekhar.jellyfinprojectortv.core.storage.StoredSession
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+class JellyfinApiClient(
+    baseOkHttpClient: OkHttpClient,
+) {
+    val json: Json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+        encodeDefaults = true
+    }
+
+    val httpClient: OkHttpClient = baseOkHttpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    @Volatile
+    var currentSession: StoredSession = StoredSession()
+        private set
+
+    fun updateSession(session: StoredSession) {
+        currentSession = session
+    }
+
+    fun buildAuthHeader(
+        deviceId: String = currentSession.deviceId,
+        token: String? = currentSession.accessToken,
+        deviceName: String = SessionStore.deviceName(),
+    ): String {
+        val safeDevice = deviceName.replace("\"", " ").trim().ifBlank { "Android TV" }
+        val safeId = deviceId.replace("\"", " ").trim().ifBlank { "jellyfin-projector-tv" }
+        val ver = BuildConfig.VERSION_NAME.ifBlank { "1.0.0" }
+        return buildString {
+            append("MediaBrowser Client=\"$CLIENT_NAME\"")
+            append(", Device=\"").append(safeDevice).append("\"")
+            append(", DeviceId=\"").append(safeId).append("\"")
+            append(", Version=\"").append(ver).append("\"")
+            if (!token.isNullOrBlank()) {
+                append(", Token=\"").append(token.trim()).append("\"")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Auth & Server
+
+    suspend fun getPublicInfo(serverUrl: String, deviceId: String): JfResult<JfPublicSystemInfo> =
+        executeJson(
+            baseUrl = SessionStore.normalizeServerUrl(serverUrl),
+            method = "GET",
+            path = "/System/Info/Public",
+            bodyJson = null,
+            includeToken = false,
+            deviceId = deviceId,
+            serializer = JfPublicSystemInfo.serializer(),
+        )
+
+    suspend fun initiateQuickConnect(serverUrl: String, deviceId: String): JfResult<JfQuickConnectResult> =
+        executeJson(
+            baseUrl = SessionStore.normalizeServerUrl(serverUrl),
+            method = "POST",
+            path = "/QuickConnect/Initiate",
+            bodyJson = null,
+            includeToken = false,
+            deviceId = deviceId,
+            serializer = JfQuickConnectResult.serializer(),
+        )
+
+    suspend fun pollQuickConnect(serverUrl: String, deviceId: String, secret: String): JfResult<JfQuickConnectResult> =
+        executeJson(
+            baseUrl = SessionStore.normalizeServerUrl(serverUrl),
+            method = "GET",
+            path = "/QuickConnect/Connect?secret=${enc(secret)}",
+            bodyJson = null,
+            includeToken = false,
+            deviceId = deviceId,
+            serializer = JfQuickConnectResult.serializer(),
+        )
+
+    suspend fun authenticateWithQuickConnect(
+        serverUrl: String,
+        deviceId: String,
+        secret: String,
+    ): JfResult<JfAuthResponse> =
+        executeJson(
+            baseUrl = SessionStore.normalizeServerUrl(serverUrl),
+            method = "POST",
+            path = "/Users/AuthenticateWithQuickConnect",
+            bodyJson = json.encodeToString(
+                JfAuthByQuickConnectRequest.serializer(),
+                JfAuthByQuickConnectRequest(secret = secret),
+            ),
+            includeToken = false,
+            deviceId = deviceId,
+            serializer = JfAuthResponse.serializer(),
+        )
+
+    suspend fun authenticateByName(
+        serverUrl: String,
+        deviceId: String,
+        username: String,
+        password: String,
+    ): JfResult<JfAuthResponse> =
+        executeJson(
+            baseUrl = SessionStore.normalizeServerUrl(serverUrl),
+            method = "POST",
+            path = "/Users/AuthenticateByName",
+            bodyJson = json.encodeToString(
+                JfAuthByNameRequest.serializer(),
+                JfAuthByNameRequest(username = username.trim(), pw = password),
+            ),
+            includeToken = false,
+            deviceId = deviceId,
+            serializer = JfAuthResponse.serializer(),
+        )
+
+    suspend fun getMe(): JfResult<JfUserDto> =
+        executeJson(
+            method = "GET",
+            path = "/Users/Me",
+            serializer = JfUserDto.serializer(),
+        )
+
+    suspend fun reportCapabilities(): JfResult<Unit> =
+        executeEmpty(
+            method = "POST",
+            path = "/Sessions/Capabilities/Full",
+            bodyJson = json.encodeToString(
+                JfSessionCapabilitiesRequest.serializer(),
+                JfSessionCapabilitiesRequest(),
+            ),
+        )
+
+    // ------------------------------------------------------------------ Home, Library, Detail, Search
+
+    suspend fun getHomeFeed(): JfResult<HomeFeed> = coroutineScope {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return@coroutineScope JfResult.Err(401, "Not signed in")
+
+        val resumeDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&Fields=Overview,MediaSources,Genres",
+                serializer = JfItemsResponse.serializer(),
+            )
+        }
+        val nextUpDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Shows/NextUp?UserId=${enc(uid)}&Limit=16&Fields=Overview,MediaSources,Genres",
+                serializer = JfItemsResponse.serializer(),
+            )
+        }
+        val latestDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Items/Latest?Limit=24&Fields=Overview,MediaSources,Genres&IncludeItemTypes=Movie,Series",
+                serializer = ListSerializer(JfBaseItemDto.serializer()),
+            )
+        }
+        val viewsDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Views",
+                serializer = JfItemsResponse.serializer(),
+            )
+        }
+
+        val resumeRes = resumeDef.await()
+        val nextUpRes = nextUpDef.await()
+        val latestRes = latestDef.await()
+        val viewsRes = viewsDef.await()
+
+        val firstErr = listOf(resumeRes, nextUpRes, latestRes, viewsRes)
+            .filterIsInstance<JfResult.Err>()
+            .firstOrNull()
+        val allFailed = listOf(resumeRes, nextUpRes, latestRes, viewsRes).all { it is JfResult.Err }
+        if (allFailed && firstErr != null) {
+            return@coroutineScope firstErr
+        }
+
+        val resumeItems = (resumeRes as? JfResult.Ok)?.data?.items.orEmpty().map { mapItem(it) }
+        val nextUpItems = (nextUpRes as? JfResult.Ok)?.data?.items.orEmpty().map { mapItem(it) }
+        val latestItems = (latestRes as? JfResult.Ok)?.data.orEmpty().map { mapItem(it) }
+        val libraries = (viewsRes as? JfResult.Ok)?.data?.items.orEmpty()
+            .filter { dto ->
+                val ct = dto.collectionType?.lowercase().orEmpty()
+                ct.isEmpty() || ct in setOf("movies", "tvshows", "homevideos", "boxsets", "mixed")
+            }
+            .map { dto ->
+                LibraryView(
+                    id = dto.id,
+                    name = dto.name.ifBlank { "Library" },
+                    collectionType = dto.collectionType.orEmpty(),
+                    thumbUrl = dto.imageTags["Primary"]?.let { imageUrl(dto.id, "Primary", it, 480) },
+                )
+            }
+
+        JfResult.Ok(
+            HomeFeed(
+                continueWatching = resumeItems,
+                nextUp = nextUpItems,
+                recentlyAdded = latestItems,
+                libraries = libraries,
+            ),
+        )
+    }
+
+    suspend fun getLibraryItems(
+        parentId: String?,
+        sort: LibrarySort = LibrarySort.RECENT,
+        limit: Int = 120,
+    ): JfResult<List<MediaItem>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val parentQuery = parentId?.takeIf { it.isNotBlank() }?.let { "&ParentId=${enc(it)}" }.orEmpty()
+        val path = "/Users/${enc(uid)}/Items?Recursive=true$parentQuery" +
+            "&IncludeItemTypes=Movie,Series&SortBy=${enc(sort.sortBy)}&SortOrder=${sort.sortOrder}" +
+            "&Limit=$limit&Fields=Overview,MediaSources,Genres"
+        return when (val res = executeJson("GET", path, serializer = JfItemsResponse.serializer())) {
+            is JfResult.Ok -> JfResult.Ok(res.data.items.map { mapItem(it) }, res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun getItem(itemId: String): JfResult<MediaItem> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        return when (
+            val res = executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=Overview,MediaSources,Genres",
+                serializer = JfBaseItemDto.serializer(),
+            )
+        ) {
+            is JfResult.Ok -> JfResult.Ok(mapItem(res.data), res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun getSeasons(seriesId: String): JfResult<List<MediaItem>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        return when (
+            val res = executeJson(
+                method = "GET",
+                path = "/Shows/${enc(seriesId)}/Seasons?UserId=${enc(uid)}&Fields=Overview",
+                serializer = JfItemsResponse.serializer(),
+            )
+        ) {
+            is JfResult.Ok -> JfResult.Ok(res.data.items.map { mapItem(it) }, res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun getEpisodes(seriesId: String, seasonId: String? = null): JfResult<List<MediaItem>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val seasonPart = seasonId?.takeIf { it.isNotBlank() }?.let { "&SeasonId=${enc(it)}" }.orEmpty()
+        return when (
+            val res = executeJson(
+                method = "GET",
+                path = "/Shows/${enc(seriesId)}/Episodes?UserId=${enc(uid)}$seasonPart&Fields=Overview,MediaSources",
+                serializer = JfItemsResponse.serializer(),
+            )
+        ) {
+            is JfResult.Ok -> JfResult.Ok(res.data.items.map { mapItem(it) }, res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun searchItems(query: String): JfResult<List<MediaItem>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val clean = query.trim()
+        if (clean.isEmpty()) return JfResult.Ok(emptyList())
+        return when (
+            val res = executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&SearchTerm=${enc(clean)}&Limit=40&Fields=Overview,MediaSources,Genres",
+                serializer = JfItemsResponse.serializer(),
+            )
+        ) {
+            is JfResult.Ok -> JfResult.Ok(res.data.items.map { mapItem(it) }, res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun getSessionsBestEffort(): List<JfSessionInfoDto> {
+        val res = executeJson(
+            method = "GET",
+            path = "/Sessions",
+            serializer = ListSerializer(JfSessionInfoDto.serializer()),
+        )
+        return (res as? JfResult.Ok)?.data.orEmpty()
+    }
+
+    // ------------------------------------------------------------------ Playback Reporting & Encoding Cleanup
+
+    suspend fun reportPlaybackStart(request: JfPlaybackStartRequest): JfResult<Unit> =
+        executeEmpty(
+            method = "POST",
+            path = "/Sessions/Playing",
+            bodyJson = json.encodeToString(JfPlaybackStartRequest.serializer(), request),
+        )
+
+    suspend fun reportPlaybackProgress(request: JfPlaybackProgressRequest): JfResult<Unit> =
+        executeEmpty(
+            method = "POST",
+            path = "/Sessions/Playing/Progress",
+            bodyJson = json.encodeToString(JfPlaybackProgressRequest.serializer(), request),
+        )
+
+    suspend fun reportPlaybackStopped(request: JfPlaybackStopRequest): JfResult<Unit> =
+        executeEmpty(
+            method = "POST",
+            path = "/Sessions/Playing/Stopped",
+            bodyJson = json.encodeToString(JfPlaybackStopRequest.serializer(), request),
+        )
+
+    suspend fun stopActiveEncodings(playSessionId: String): JfResult<Unit> {
+        val devId = currentSession.deviceId
+        if (devId.isBlank() || playSessionId.isBlank()) return JfResult.Ok(Unit)
+        return executeEmpty(
+            method = "DELETE",
+            path = "/Videos/ActiveEncodings?DeviceId=${enc(devId)}&PlaySessionId=${enc(playSessionId)}",
+            bodyJson = null,
+        )
+    }
+
+    // ------------------------------------------------------------------ Stream & Image URL Builders
+
+    fun directPlayUrl(itemId: String, mediaSourceId: String): String =
+        buildDirectPlayUrl(
+            serverUrl = currentSession.serverUrl,
+            itemId = itemId,
+            mediaSourceId = mediaSourceId,
+            accessToken = currentSession.accessToken,
+        )
+
+    fun hlsFallbackUrl(
+        itemId: String,
+        mediaSourceId: String,
+        playSessionId: String,
+        audioStreamIndex: Int? = null,
+        maxBitrate: Long = 20_000_000L,
+    ): String = buildHlsFallbackUrl(
+        serverUrl = currentSession.serverUrl,
+        itemId = itemId,
+        mediaSourceId = mediaSourceId,
+        playSessionId = playSessionId,
+        deviceId = currentSession.deviceId,
+        accessToken = currentSession.accessToken,
+        audioStreamIndex = audioStreamIndex,
+        maxBitrate = maxBitrate,
+    )
+
+    fun subtitleVttUrl(itemId: String, mediaSourceId: String, stream: MediaStreamInfo): String =
+        buildSubtitleVttUrl(
+            serverUrl = currentSession.serverUrl,
+            itemId = itemId,
+            mediaSourceId = mediaSourceId,
+            streamIndex = stream.index,
+            accessToken = currentSession.accessToken,
+        )
+
+    fun imageUrl(itemId: String, type: String, tag: String?, maxWidth: Int): String {
+        val base = currentSession.serverUrl.trimEnd('/')
+        val tagPart = tag?.takeIf { it.isNotBlank() }?.let { "&tag=${enc(it)}" }.orEmpty()
+        return "$base/Items/${enc(itemId)}/Images/$type?maxWidth=$maxWidth&quality=88$tagPart"
+    }
+
+    private fun mapItem(raw: JfBaseItemDto): MediaItem {
+        val ms = raw.mediaSources.firstOrNull()
+        val videoStream = ms?.mediaStreams?.firstOrNull { it.type.equals("Video", ignoreCase = true) }
+        val audioStream = ms?.mediaStreams?.firstOrNull {
+            it.type.equals("Audio", ignoreCase = true) && it.isDefault
+        } ?: ms?.mediaStreams?.firstOrNull { it.type.equals("Audio", ignoreCase = true) }
+
+        val streams = ms?.mediaStreams.orEmpty().map { s ->
+            MediaStreamInfo(
+                index = s.index,
+                type = s.type,
+                codec = s.codec.orEmpty(),
+                language = s.language.orEmpty(),
+                displayTitle = s.displayTitle.orEmpty(),
+                isDefault = s.isDefault,
+                isForced = s.isForced,
+                isExternal = s.isExternal,
+                isTextSubtitle = s.isTextSubtitleStream,
+                deliveryUrl = s.deliveryUrl,
+                width = s.width,
+                height = s.height,
+                channels = s.channels,
+            )
+        }
+
+        val posterUrl = when {
+            raw.imageTags["Primary"] != null -> imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 420)
+            !raw.seriesId.isNullOrBlank() && !raw.seriesPrimaryImageTag.isNullOrBlank() ->
+                imageUrl(raw.seriesId, "Primary", raw.seriesPrimaryImageTag, 420)
+            else -> null
+        }
+
+        val backdropUrl = when {
+            raw.backdropImageTags.isNotEmpty() -> imageUrl(raw.id, "Backdrop", raw.backdropImageTags.first(), 1280)
+            !raw.parentBackdropItemId.isNullOrBlank() && raw.parentBackdropImageTags.isNotEmpty() ->
+                imageUrl(raw.parentBackdropItemId, "Backdrop", raw.parentBackdropImageTags.first(), 1280)
+            raw.imageTags["Primary"] != null -> imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 960)
+            else -> null
+        }
+
+        val thumbUrl = when {
+            raw.imageTags["Thumb"] != null -> imageUrl(raw.id, "Thumb", raw.imageTags["Thumb"], 640)
+            raw.type.equals("Episode", ignoreCase = true) && raw.imageTags["Primary"] != null ->
+                imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 640)
+            else -> backdropUrl ?: posterUrl
+        }
+
+        return MediaItem(
+            id = raw.id,
+            name = raw.name.ifBlank { "Untitled" },
+            type = raw.type,
+            overview = raw.overview?.trim()?.takeIf { it.isNotEmpty() },
+            productionYear = raw.productionYear,
+            communityRating = raw.communityRating,
+            officialRating = raw.officialRating?.trim()?.takeIf { it.isNotEmpty() },
+            runtimeTicks = raw.runTimeTicks ?: ms?.runTimeTicks,
+            playbackPositionTicks = raw.userData?.playbackPositionTicks ?: 0L,
+            played = raw.userData?.played ?: false,
+            seriesId = raw.seriesId,
+            seriesName = raw.seriesName,
+            seasonId = raw.seasonId,
+            seasonName = raw.seasonName,
+            parentIndexNumber = raw.parentIndexNumber,
+            indexNumber = raw.indexNumber,
+            posterUrl = posterUrl,
+            backdropUrl = backdropUrl,
+            thumbUrl = thumbUrl,
+            mediaSourceId = ms?.id?.takeIf { it.isNotBlank() } ?: raw.id,
+            container = ms?.container,
+            videoCodec = videoStream?.codec,
+            audioCodec = audioStream?.codec,
+            width = videoStream?.width,
+            height = videoStream?.height,
+            genres = raw.genres,
+            streams = streams,
+        )
+    }
+
+    // ------------------------------------------------------------------ Internal HTTP
+
+    private suspend fun <T> executeJson(
+        method: String,
+        path: String,
+        bodyJson: String? = null,
+        baseUrl: String = currentSession.serverUrl,
+        includeToken: Boolean = true,
+        deviceId: String = currentSession.deviceId,
+        serializer: KSerializer<T>,
+    ): JfResult<T> {
+        return when (val raw = executeRaw(baseUrl, method, path, bodyJson, includeToken, deviceId)) {
+            is JfResult.Err -> raw
+            is JfResult.Ok -> {
+                runCatching { json.decodeFromString(serializer, raw.data) }.fold(
+                    onSuccess = { JfResult.Ok(it, raw.statusCode) },
+                    onFailure = { JfResult.Err(raw.statusCode, "Invalid Jellyfin JSON: ${it.message}") },
+                )
+            }
+        }
+    }
+
+    private suspend fun executeEmpty(
+        method: String,
+        path: String,
+        bodyJson: String? = null,
+    ): JfResult<Unit> {
+        return when (
+            val raw = executeRaw(
+                baseUrl = currentSession.serverUrl,
+                method = method,
+                path = path,
+                bodyJson = bodyJson,
+                includeToken = true,
+                deviceId = currentSession.deviceId,
+            )
+        ) {
+            is JfResult.Err -> raw
+            is JfResult.Ok -> JfResult.Ok(Unit, raw.statusCode)
+        }
+    }
+
+    private suspend fun executeRaw(
+        baseUrl: String,
+        method: String,
+        path: String,
+        bodyJson: String?,
+        includeToken: Boolean,
+        deviceId: String,
+    ): JfResult<String> = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isEmpty()) {
+            return@withContext JfResult.Err(0, "Missing Jellyfin server URL")
+        }
+        val url = "$cleanBase$path"
+        val reqBody = when {
+            bodyJson != null -> bodyJson.toRequestBody(JSON_MEDIA_TYPE)
+            method == "POST" || method == "PUT" -> ByteArray(0).toRequestBody(null)
+            else -> null
+        }
+        val token = if (includeToken) currentSession.accessToken else null
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", buildAuthHeader(deviceId = deviceId, token = token))
+            .header("Accept", "application/json")
+            .method(method, reqBody)
+            .build()
+
+        try {
+            val response = httpClient.newCall(req).awaitResponse()
+            response.use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    JfResult.Ok(text, resp.code)
+                } else {
+                    JfResult.Err(
+                        statusCode = resp.code,
+                        message = text.trim().take(200).ifBlank { "Jellyfin HTTP ${resp.code}" },
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            JfResult.Err(0, e.message ?: "Cannot reach Jellyfin server")
+        }
+    }
+
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            },
+        )
+    }
+
+    companion object {
+        const val CLIENT_NAME = "Jellyfin Projector TV"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        private fun enc(raw: String): String = URLEncoder.encode(raw, "UTF-8")
+
+        fun buildDirectPlayUrl(
+            serverUrl: String,
+            itemId: String,
+            mediaSourceId: String,
+            accessToken: String,
+        ): String {
+            val base = serverUrl.trim().trimEnd('/')
+            return "$base/Videos/${enc(itemId)}/stream?Static=true&MediaSourceId=${enc(mediaSourceId)}&api_key=${enc(accessToken)}"
+        }
+
+        fun buildHlsFallbackUrl(
+            serverUrl: String,
+            itemId: String,
+            mediaSourceId: String,
+            playSessionId: String,
+            deviceId: String,
+            accessToken: String,
+            audioStreamIndex: Int? = null,
+            maxBitrate: Long = 20_000_000L,
+        ): String {
+            val base = serverUrl.trim().trimEnd('/')
+            val audioBitrate = 384_000L
+            val videoBitrate = (maxBitrate - audioBitrate).coerceAtLeast(1_000_000L)
+            return buildString {
+                append("$base/Videos/${enc(itemId)}/master.m3u8")
+                append("?MediaSourceId=").append(enc(mediaSourceId))
+                append("&VideoCodec=h264")
+                append("&AudioCodec=aac")
+                append("&VideoBitrate=").append(videoBitrate)
+                append("&AudioBitrate=").append(audioBitrate)
+                append("&TranscodingMaxAudioChannels=2")
+                append("&SegmentContainer=ts")
+                append("&SegmentLength=6")
+                append("&MinSegments=2")
+                append("&PlaySessionId=").append(enc(playSessionId))
+                append("&DeviceId=").append(enc(deviceId))
+                append("&RequireAvc=false")
+                append("&EnableAudioVbrEncoding=true")
+                if (audioStreamIndex != null) {
+                    append("&AudioStreamIndex=").append(audioStreamIndex)
+                }
+                append("&api_key=").append(enc(accessToken))
+            }
+        }
+
+        fun buildSubtitleVttUrl(
+            serverUrl: String,
+            itemId: String,
+            mediaSourceId: String,
+            streamIndex: Int,
+            accessToken: String,
+        ): String {
+            val base = serverUrl.trim().trimEnd('/')
+            return "$base/Videos/${enc(itemId)}/${enc(mediaSourceId)}/Subtitles/$streamIndex/0/Stream.vtt?api_key=${enc(accessToken)}"
+        }
+    }
+}

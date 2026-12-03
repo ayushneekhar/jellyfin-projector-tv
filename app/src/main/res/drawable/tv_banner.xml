@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- True dark card surface with crisp border -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M0,0h320v180h-320z" />
+    <path
+        android:fillColor="#141414"
+        android:pathData="M12,12h296v156h-296z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#262626"
+        android:strokeWidth="2"
+        android:pathData="M12,12h296v156h-296z" />
+
+    <!-- Left mint accent bar -->
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M12,12h6v156h-6z" />
+
+    <!-- Geometric play + sync rings emblem -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#3DDC97"
+        android:strokeWidth="4"
+        android:pathData="M108,90m-34,0a34,34 0,1 1,68 0a34,34 0,1 1,-68 0" />
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M98,74L126,90L98,106Z" />
+
+    <!-- Minimalist wordmark bars representing title + sync subtitle -->
+    <path
+        android:fillColor="#F5F5F5"
+        android:pathData="M164,74h104v10h-104z" />
+    <path
+        android:fillColor="#A8A8A8"
+        android:pathData="M164,96h64v7h-64z" />
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M236,96h32v7h-32z" />
+</vector>
