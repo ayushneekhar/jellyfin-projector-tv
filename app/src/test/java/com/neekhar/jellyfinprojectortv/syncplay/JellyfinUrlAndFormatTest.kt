@@ -4,6 +4,7 @@ import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -62,5 +63,75 @@ class JellyfinUrlAndFormatTest {
         assertEquals("S2 · E5", Formatters.formatEpisodeCode(2, 5))
         assertEquals("4K", Formatters.formatResolution(3840, 2160))
         assertEquals("1080p", Formatters.formatResolution(1920, 1080))
+    }
+
+    @Test
+    fun `resolves ClearLogo URLs for movies, episodes with parent logo, and series fallback`() {
+        val movieLogo = JellyfinApiClient.resolveLogoUrl(
+            serverUrl = "http://192.168.0.7:8096/",
+            itemId = "movie1",
+            itemType = "Movie",
+            imageTags = mapOf("Logo" to "tagA"),
+            parentLogoItemId = null,
+            parentLogoImageTag = null,
+            seriesId = null,
+        )
+        assertEquals(
+            "http://192.168.0.7:8096/Items/movie1/Images/Logo?tag=tagA&maxWidth=600&quality=90",
+            movieLogo,
+        )
+
+        val episodeParentLogo = JellyfinApiClient.resolveLogoUrl(
+            serverUrl = "http://192.168.0.7:8096",
+            itemId = "ep1",
+            itemType = "Episode",
+            imageTags = emptyMap(),
+            parentLogoItemId = "series1",
+            parentLogoImageTag = "tagSeries",
+            seriesId = "series1",
+        )
+        assertEquals(
+            "http://192.168.0.7:8096/Items/series1/Images/Logo?tag=tagSeries&maxWidth=600&quality=90",
+            episodeParentLogo,
+        )
+
+        val episodeSeriesTagOnly = JellyfinApiClient.resolveLogoUrl(
+            serverUrl = "http://192.168.0.7:8096",
+            itemId = "ep1",
+            itemType = "Episode",
+            imageTags = emptyMap(),
+            parentLogoItemId = null,
+            parentLogoImageTag = "tagSeries2",
+            seriesId = "series2",
+        )
+        assertEquals(
+            "http://192.168.0.7:8096/Items/series2/Images/Logo?tag=tagSeries2&maxWidth=600&quality=90",
+            episodeSeriesTagOnly,
+        )
+
+        val episodeSeriesFallback = JellyfinApiClient.resolveLogoUrl(
+            serverUrl = "http://192.168.0.7:8096",
+            itemId = "ep1",
+            itemType = "Episode",
+            imageTags = emptyMap(),
+            parentLogoItemId = null,
+            parentLogoImageTag = null,
+            seriesId = "series3",
+        )
+        assertEquals(
+            "http://192.168.0.7:8096/Items/series3/Images/Logo?maxWidth=600&quality=90",
+            episodeSeriesFallback,
+        )
+
+        val noLogoMovie = JellyfinApiClient.resolveLogoUrl(
+            serverUrl = "http://192.168.0.7:8096",
+            itemId = "movie2",
+            itemType = "Movie",
+            imageTags = mapOf("Primary" to "primTag"),
+            parentLogoItemId = null,
+            parentLogoImageTag = null,
+            seriesId = null,
+        )
+        assertNull(noLogoMovie)
     }
 }

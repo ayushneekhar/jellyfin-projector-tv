@@ -657,6 +657,16 @@ class JellyfinApiClient(
             else -> backdropUrl ?: posterUrl
         }
 
+        val logoUrl = resolveLogoUrl(
+            serverUrl = currentSession.serverUrl,
+            itemId = raw.id,
+            itemType = raw.type,
+            imageTags = raw.imageTags,
+            parentLogoItemId = raw.parentLogoItemId,
+            parentLogoImageTag = raw.parentLogoImageTag,
+            seriesId = raw.seriesId,
+        )
+
         return MediaItem(
             id = raw.id,
             name = raw.name.ifBlank { "Untitled" },
@@ -677,6 +687,7 @@ class JellyfinApiClient(
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
             thumbUrl = thumbUrl,
+            logoUrl = logoUrl,
             mediaSourceId = chosenMsId,
             container = primarySource?.container,
             videoCodec = primarySource?.videoCodec,
@@ -870,6 +881,48 @@ class JellyfinApiClient(
         ): String {
             val base = serverUrl.trim().trimEnd('/')
             return "$base/Videos/${enc(itemId)}/Trickplay/$width/$tileIndex.jpg?mediaSourceId=${enc(mediaSourceId)}&api_key=${enc(accessToken)}"
+        }
+
+        fun resolveLogoUrl(
+            serverUrl: String,
+            itemId: String,
+            itemType: String,
+            imageTags: Map<String, String>,
+            parentLogoItemId: String?,
+            parentLogoImageTag: String?,
+            seriesId: String?,
+            maxWidth: Int = 600,
+            quality: Int = 90,
+        ): String? {
+            val base = serverUrl.trim().trimEnd('/')
+            if (base.isEmpty()) return null
+
+            fun logoEndpoint(targetId: String, tag: String?): String {
+                val tagPart = tag?.trim()?.takeIf { it.isNotEmpty() }?.let { "tag=${enc(it)}&" }.orEmpty()
+                return "$base/Items/${enc(targetId)}/Images/Logo?${tagPart}maxWidth=$maxWidth&quality=$quality"
+            }
+
+            val ownLogoTag = imageTags["Logo"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (ownLogoTag != null && itemId.isNotBlank()) {
+                return logoEndpoint(itemId, ownLogoTag)
+            }
+
+            val parentId = parentLogoItemId?.trim()?.takeIf { it.isNotEmpty() }
+            val parentTag = parentLogoImageTag?.trim()?.takeIf { it.isNotEmpty() }
+            if (parentId != null && parentTag != null) {
+                return logoEndpoint(parentId, parentTag)
+            }
+
+            val cleanSeriesId = seriesId?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanSeriesId != null && parentTag != null) {
+                return logoEndpoint(cleanSeriesId, parentTag)
+            }
+
+            if (itemType.equals("Episode", ignoreCase = true) && cleanSeriesId != null) {
+                return logoEndpoint(cleanSeriesId, null)
+            }
+
+            return null
         }
     }
 }

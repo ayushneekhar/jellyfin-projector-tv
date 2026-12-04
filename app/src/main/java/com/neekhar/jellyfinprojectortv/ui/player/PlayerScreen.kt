@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -71,6 +72,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -93,6 +95,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -1256,17 +1259,15 @@ fun PlayerScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(start = 48.dp, top = 32.dp, end = 220.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(start = 48.dp, top = 28.dp, end = 220.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (headerTitle.isNotBlank()) {
-                        Text(
-                            text = headerTitle,
-                            color = TvColors.text,
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        PlayerClearLogoTitle(
+                            title = headerTitle,
+                            logoUrl = state.item?.logoUrl,
+                            maxHeight = 48.dp,
+                            maxWidth = 320.dp,
                         )
                     }
                     if (!headerSubtitle.isNullOrBlank()) {
@@ -1281,18 +1282,18 @@ fun PlayerScreen(
                     }
                 }
 
-                // Bottom gradient scrim
+                // Bottom gradient scrim (lean cinema profile)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(228.dp)
+                        .height(164.dp)
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
                                     Color.Transparent,
-                                    Color(0x99000000),
-                                    Color(0xEB000000),
+                                    Color(0x8C000000),
+                                    Color(0xE6000000),
                                 ),
                             ),
                         ),
@@ -1312,7 +1313,7 @@ fun PlayerScreen(
                         barWidthPx = progressBarWidthPx,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(start = 48.dp, bottom = 158.dp),
+                            .padding(start = 48.dp, bottom = 112.dp),
                     )
                 }
 
@@ -1334,8 +1335,8 @@ fun PlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(start = 48.dp, end = 48.dp, bottom = 30.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(start = 48.dp, end = 48.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     // Full-width focusable Scrub Bar
                     CinemaScrubBar(
@@ -1413,19 +1414,19 @@ fun PlayerScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
                                 text = Formatters.formatDurationMs(displayPos),
                                 color = if (pendingSeekTargetMs != null) TvColors.accent else TvColors.text,
-                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                                style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                             )
                             if (!currentChapterName.isNullOrBlank()) {
                                 Text(
                                     text = "·  $currentChapterName",
                                     color = TvColors.textDim,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1435,12 +1436,12 @@ fun PlayerScreen(
                             Text(
                                 text = remainingText,
                                 color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                                style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
                             )
                         }
                     }
 
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(4.dp))
 
                     // Single Focused Bottom Action Row (MAX 3-4 items, Netflix TV style)
                     Row(
@@ -1456,7 +1457,7 @@ fun PlayerScreen(
                                 }
                             },
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         // 1. Audio & Subtitles (unified 2-column overlay)
                         HudActionPill(
@@ -1581,7 +1582,7 @@ fun PlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 48.dp, bottom = if (state.controlsVisible) 168.dp else 44.dp),
+                .padding(end = 48.dp, bottom = if (state.controlsVisible) 122.dp else 40.dp),
         ) {
             if (activeSeg != null) {
                 TvButton(
@@ -1607,7 +1608,7 @@ fun PlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 48.dp, bottom = if (state.controlsVisible) 168.dp else 44.dp),
+                .padding(end = 48.dp, bottom = if (state.controlsVisible) 122.dp else 40.dp),
         ) {
             val nextEp = state.nextEpisode
             if (nextEp != null) {
@@ -1907,6 +1908,63 @@ private fun CompactSyncPlayChip(
     }
 }
 
+/**
+ * Renders the official Jellyfin ClearLogo PNG title art when [logoUrl] is present and loads cleanly,
+ * with zero-flicker graceful fallback to the plain styled text [title] when missing or failed.
+ */
+@Composable
+private fun PlayerClearLogoTitle(
+    title: String,
+    logoUrl: String?,
+    modifier: Modifier = Modifier,
+    maxHeight: Dp = 48.dp,
+    maxWidth: Dp = 320.dp,
+) {
+    val cleanLogo = logoUrl?.trim()?.takeIf { it.isNotEmpty() }
+    var logoLoaded by remember(cleanLogo) { mutableStateOf(false) }
+    var logoFailed by remember(cleanLogo) { mutableStateOf(false) }
+
+    if (cleanLogo != null && !logoFailed) {
+        Box(
+            modifier = modifier,
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (!logoLoaded) {
+                Text(
+                    text = title,
+                    color = TvColors.text,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            AsyncImage(
+                model = cleanLogo,
+                contentDescription = title,
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.CenterStart,
+                onSuccess = { logoLoaded = true },
+                onError = { logoFailed = true },
+                modifier = Modifier
+                    .widthIn(max = maxWidth)
+                    .heightIn(max = maxHeight)
+                    .alpha(if (logoLoaded) 1f else 0f),
+            )
+        }
+    } else {
+        Text(
+            text = title,
+            color = TvColors.text,
+            fontSize = 26.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+    }
+}
+
 @Composable
 private fun CinemaScrubBar(
     progressFrac: Float,
@@ -1920,12 +1978,12 @@ private fun CinemaScrubBar(
     val active = isFocused || isScrubbing
     Box(
         modifier = modifier
-            .height(30.dp)
+            .height(24.dp)
             .onSizeChanged { onBarWidthChanged(it.width) },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val trackHeight = (if (active) 6.dp else 4.dp).toPx()
+            val trackHeight = (if (active) 5.dp else 3.5.dp).toPx()
             val centerY = size.height / 2f
             val trackTop = centerY - trackHeight / 2f
             val radius = CornerRadius(trackHeight / 2f, trackHeight / 2f)
@@ -1972,7 +2030,7 @@ private fun CinemaScrubBar(
             }
 
             // Scrub thumb
-            val outerR = (if (active) 13.dp else 5.dp).toPx()
+            val outerR = (if (active) 11.dp else 4.dp).toPx()
             val thumbX = progW.coerceIn(outerR, (size.width - outerR).coerceAtLeast(outerR))
             if (active) {
                 drawCircle(
@@ -1982,18 +2040,18 @@ private fun CinemaScrubBar(
                 )
                 drawCircle(
                     color = Color.White,
-                    radius = 8.5.dp.toPx(),
+                    radius = 7.5.dp.toPx(),
                     center = Offset(thumbX, centerY),
                 )
                 drawCircle(
                     color = TvColors.accent,
-                    radius = 6.dp.toPx(),
+                    radius = 5.dp.toPx(),
                     center = Offset(thumbX, centerY),
                 )
             } else {
                 drawCircle(
                     color = TvColors.accent,
-                    radius = 4.5.dp.toPx(),
+                    radius = 4.dp.toPx(),
                     center = Offset(thumbX, centerY),
                 )
             }
@@ -2034,15 +2092,15 @@ private fun HudActionPill(
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val fgColor = TvLocalContentColor.current
             if (showLiveDot) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(5.5.dp)
                         .clip(CircleShape)
                         .background(TvColors.accent),
                 )
@@ -2051,12 +2109,12 @@ private fun HudActionPill(
                 imageVector = icon,
                 contentDescription = null,
                 tint = fgColor,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(15.dp),
             )
             TvText(
                 text = label,
                 color = fgColor,
-                fontSize = 13.5.sp,
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
