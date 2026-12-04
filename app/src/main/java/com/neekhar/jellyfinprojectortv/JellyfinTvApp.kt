@@ -6,6 +6,8 @@ import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
+import com.neekhar.jellyfinprojectortv.core.ui.IdleTracker
+import com.neekhar.jellyfinprojectortv.core.update.ApkUpdater
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayClient
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayManager
@@ -13,10 +15,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class AppContainer(application: Application) {
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val cacheDir: File = application.cacheDir
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -26,6 +30,8 @@ class AppContainer(application: Application) {
         .build()
 
     val sessionStore: SessionStore = SessionStore(application)
+    val apkUpdater: ApkUpdater = ApkUpdater(application, okHttpClient)
+    val idleTracker: IdleTracker = IdleTracker()
     val jellyfinApi: JellyfinApiClient = JellyfinApiClient(okHttpClient)
     val syncPlayClient: SyncPlayClient = SyncPlayClient(
         jellyfinApi = jellyfinApi,

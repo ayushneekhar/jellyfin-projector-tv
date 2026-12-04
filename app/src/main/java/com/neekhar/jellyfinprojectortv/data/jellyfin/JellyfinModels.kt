@@ -78,10 +78,57 @@ data class JfMediaStreamDto(
 @Serializable
 data class JfMediaSourceDto(
     @SerialName("Id") val id: String? = null,
+    @SerialName("Name") val name: String? = null,
     @SerialName("Container") val container: String? = null,
     @SerialName("Size") val size: Long? = null,
+    @SerialName("Bitrate") val bitrate: Long? = null,
     @SerialName("RunTimeTicks") val runTimeTicks: Long? = null,
     @SerialName("MediaStreams") val mediaStreams: List<JfMediaStreamDto> = emptyList(),
+)
+
+@Serializable
+data class JfChapterDto(
+    @SerialName("Name") val name: String? = null,
+    @SerialName("StartPositionTicks") val startPositionTicks: Long = 0L,
+    @SerialName("ImageTag") val imageTag: String? = null,
+)
+
+@Serializable
+data class JfTrickplayResolutionDto(
+    @SerialName("Width") val width: Int = 0,
+    @SerialName("Height") val height: Int = 0,
+    @SerialName("TileWidth") val tileWidth: Int = 0,
+    @SerialName("TileHeight") val tileHeight: Int = 0,
+    @SerialName("ThumbnailCount") val thumbnailCount: Int = 0,
+    @SerialName("Interval") val interval: Int = 0,
+)
+
+@Serializable
+data class JfMediaSegmentDto(
+    @SerialName("Id") val id: String? = null,
+    @SerialName("ItemId") val itemId: String? = null,
+    @SerialName("Type") val type: String = "",
+    @SerialName("StartTicks") val startTicks: Long = 0L,
+    @SerialName("EndTicks") val endTicks: Long = 0L,
+)
+
+@Serializable
+data class JfMediaSegmentsResponse(
+    @SerialName("Items") val items: List<JfMediaSegmentDto> = emptyList(),
+)
+
+@Serializable
+data class JfRemoteSubtitleDto(
+    @SerialName("Id") val id: String = "",
+    @SerialName("Name") val name: String? = null,
+    @SerialName("Format") val format: String? = null,
+    @SerialName("ThreeLetterISOLanguageName") val threeLetterIsoLanguageName: String? = null,
+    @SerialName("Language") val language: String? = null,
+    @SerialName("DownloadCount") val downloadCount: Int? = null,
+    @SerialName("CommunityRating") val communityRating: Double? = null,
+    @SerialName("IsHashMatch") val isHashMatch: Boolean? = null,
+    @SerialName("IsHearingImpaired") val isHearingImpaired: Boolean? = null,
+    @SerialName("ProviderName") val providerName: String? = null,
 )
 
 @Serializable
@@ -109,6 +156,8 @@ data class JfBaseItemDto(
     @SerialName("Genres") val genres: List<String> = emptyList(),
     @SerialName("UserData") val userData: JfUserDataDto? = null,
     @SerialName("MediaSources") val mediaSources: List<JfMediaSourceDto> = emptyList(),
+    @SerialName("Chapters") val chapters: List<JfChapterDto> = emptyList(),
+    @SerialName("Trickplay") val trickplay: Map<String, Map<String, JfTrickplayResolutionDto>> = emptyMap(),
 )
 
 @Serializable
@@ -124,6 +173,9 @@ data class JfPlaybackStartRequest(
     @SerialName("PlaySessionId") val playSessionId: String,
     @SerialName("PositionTicks") val positionTicks: Long = 0L,
     @SerialName("IsPaused") val isPaused: Boolean = false,
+    @SerialName("IsMuted") val isMuted: Boolean = false,
+    @SerialName("VolumeLevel") val volumeLevel: Int? = null,
+    @SerialName("PlaybackRate") val playbackRate: Double? = null,
     @SerialName("CanSeek") val canSeek: Boolean = true,
     @SerialName("PlayMethod") val playMethod: String = "DirectPlay",
     @SerialName("AudioStreamIndex") val audioStreamIndex: Int? = null,
@@ -137,6 +189,9 @@ data class JfPlaybackProgressRequest(
     @SerialName("PlaySessionId") val playSessionId: String,
     @SerialName("PositionTicks") val positionTicks: Long = 0L,
     @SerialName("IsPaused") val isPaused: Boolean = false,
+    @SerialName("IsMuted") val isMuted: Boolean = false,
+    @SerialName("VolumeLevel") val volumeLevel: Int? = null,
+    @SerialName("PlaybackRate") val playbackRate: Double? = null,
     @SerialName("CanSeek") val canSeek: Boolean = true,
     @SerialName("PlayMethod") val playMethod: String = "DirectPlay",
     @SerialName("EventName") val eventName: String = "timeupdate",
@@ -155,7 +210,22 @@ data class JfPlaybackStopRequest(
 @Serializable
 data class JfSessionCapabilitiesRequest(
     @SerialName("PlayableMediaTypes") val playableMediaTypes: List<String> = listOf("Video"),
-    @SerialName("SupportedCommands") val supportedCommands: List<String> = listOf("PlayState", "Play"),
+    @SerialName("SupportedCommands") val supportedCommands: List<String> = listOf(
+        "PlayState",
+        "Play",
+        "DisplayContent",
+        "DisplayMessage",
+        "SendString",
+        "SetAudioStreamIndex",
+        "SetSubtitleStreamIndex",
+        "SetPlaybackRate",
+        "VolumeUp",
+        "VolumeDown",
+        "ToggleMute",
+        "Mute",
+        "Unmute",
+        "SetVolume",
+    ),
     @SerialName("SupportsMediaControl") val supportsMediaControl: Boolean = true,
     @SerialName("SupportsPersistentIdentifier") val supportsPersistentIdentifier: Boolean = true,
 )
@@ -202,6 +272,112 @@ data class MediaStreamInfo(
         }
 }
 
+data class MediaSourceInfo(
+    val id: String,
+    val name: String,
+    val container: String?,
+    val sizeBytes: Long?,
+    val runtimeTicks: Long?,
+    val bitrate: Long?,
+    val videoCodec: String?,
+    val audioCodec: String?,
+    val width: Int?,
+    val height: Int?,
+    val streams: List<MediaStreamInfo>,
+) {
+    val label: String
+        get() {
+            val res = Formatters.formatResolution(width, height).takeIf { it.isNotEmpty() }
+            val vCodec = videoCodec?.uppercase()?.takeIf { it.isNotBlank() }
+            val aCodec = audioCodec?.uppercase()?.takeIf { it.isNotBlank() }
+            val size = Formatters.formatFileSize(sizeBytes).takeIf { it.isNotEmpty() }
+            val tech = listOfNotNull(res, vCodec, aCodec, size).joinToString(" · ")
+            return tech.ifBlank { name.ifBlank { container?.uppercase() ?: "Version" } }
+        }
+}
+
+enum class MediaSegmentType(val skipLabel: String, val shortName: String) {
+    INTRO("Skip Intro", "Intro"),
+    RECAP("Skip Recap", "Recap"),
+    OUTRO("Skip Credits", "Credits"),
+    PREVIEW("Skip Preview", "Preview"),
+    COMMERCIAL("Skip Ad", "Ad"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): MediaSegmentType? = when (raw?.trim()?.lowercase()) {
+            "intro" -> INTRO
+            "recap" -> RECAP
+            "outro", "credits" -> OUTRO
+            "preview" -> PREVIEW
+            "commercial" -> COMMERCIAL
+            else -> null
+        }
+    }
+}
+
+data class MediaSegment(
+    val type: MediaSegmentType,
+    val startMs: Long,
+    val endMs: Long,
+)
+
+data class MediaChapter(
+    val index: Int,
+    val name: String,
+    val startMs: Long,
+    val imageUrl: String?,
+)
+
+data class TrickplayFrame(
+    val tileIndex: Int,
+    val row: Int,
+    val col: Int,
+    val tileUrl: String,
+)
+
+data class TrickplayInfo(
+    val itemId: String,
+    val mediaSourceId: String,
+    val width: Int,
+    val height: Int,
+    val tileWidth: Int,
+    val tileHeight: Int,
+    val thumbnailCount: Int,
+    val intervalMs: Int,
+    val tileUrlBuilder: (tileIndex: Int) -> String,
+) {
+    fun frameForPosition(positionMs: Long): TrickplayFrame? {
+        if (intervalMs <= 0 || tileWidth <= 0 || tileHeight <= 0 || thumbnailCount <= 0) return null
+        val safePos = positionMs.coerceAtLeast(0L)
+        val thumbIdx = ((safePos / intervalMs.toLong()).toInt()).coerceIn(0, thumbnailCount - 1)
+        val perTile = tileWidth * tileHeight
+        if (perTile <= 0) return null
+        val tileIndex = thumbIdx / perTile
+        val inTile = thumbIdx % perTile
+        val row = inTile / tileWidth
+        val col = inTile % tileWidth
+        return TrickplayFrame(
+            tileIndex = tileIndex,
+            row = row,
+            col = col,
+            tileUrl = tileUrlBuilder(tileIndex),
+        )
+    }
+}
+
+data class RemoteSubtitleResult(
+    val id: String,
+    val name: String,
+    val format: String,
+    val language: String,
+    val downloadCount: Int?,
+    val communityRating: Double?,
+    val isHashMatch: Boolean,
+    val isHearingImpaired: Boolean,
+    val providerName: String,
+)
+
 data class MediaItem(
     val id: String,
     val name: String,
@@ -230,6 +406,9 @@ data class MediaItem(
     val height: Int?,
     val genres: List<String>,
     val streams: List<MediaStreamInfo>,
+    val mediaSources: List<MediaSourceInfo> = emptyList(),
+    val chapters: List<MediaChapter> = emptyList(),
+    val trickplay: TrickplayInfo? = null,
 ) {
     val isMovie: Boolean get() = type.equals("Movie", ignoreCase = true)
     val isSeries: Boolean get() = type.equals("Series", ignoreCase = true)
@@ -249,6 +428,21 @@ data class MediaItem(
 
     val subtitleStreams: List<MediaStreamInfo>
         get() = streams.filter { it.type.equals("Subtitle", ignoreCase = true) }
+
+    fun withMediaSource(sourceId: String?): MediaItem {
+        if (sourceId.isNullOrBlank() || mediaSources.isEmpty()) return this
+        val target = mediaSources.firstOrNull { it.id.equals(sourceId, ignoreCase = true) } ?: return this
+        return copy(
+            mediaSourceId = target.id,
+            container = target.container,
+            videoCodec = target.videoCodec,
+            audioCodec = target.audioCodec,
+            width = target.width,
+            height = target.height,
+            runtimeTicks = target.runtimeTicks ?: runtimeTicks,
+            streams = target.streams,
+        )
+    }
 }
 
 data class LibraryView(

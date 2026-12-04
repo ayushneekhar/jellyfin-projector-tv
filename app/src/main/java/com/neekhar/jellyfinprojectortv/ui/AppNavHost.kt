@@ -1,5 +1,7 @@
 package com.neekhar.jellyfinprojectortv.ui
 
+import android.content.Context
+import android.media.AudioManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,11 +22,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -39,7 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
@@ -52,12 +59,18 @@ import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.StoredSession
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
+import com.neekhar.jellyfinprojectortv.core.ui.AmbientScreensaverOverlay
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
+import com.neekhar.jellyfinprojectortv.core.update.ApkRelease
+import com.neekhar.jellyfinprojectortv.core.update.ApkUpdateState
+import com.neekhar.jellyfinprojectortv.core.update.InstallLaunchResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeAction
+import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeCommand
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayNavigationEvent
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
 import com.neekhar.jellyfinprojectortv.ui.detail.DetailScreen
@@ -75,6 +88,7 @@ import com.neekhar.jellyfinprojectortv.ui.search.SearchViewModel
 import com.neekhar.jellyfinprojectortv.ui.syncplay.SyncPlaySidePanel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private enum class MainTab {
     HOME,
@@ -90,6 +104,9 @@ private sealed interface AppRoute {
         val itemId: String,
         val startPositionMs: Long,
         val autoPlay: Boolean,
+        val mediaSourceId: String? = null,
+        val audioStreamIndex: Int? = null,
+        val subtitleStreamIndex: Int? = null,
         val launchNonce: Long = System.nanoTime(),
     ) : AppRoute
 }
@@ -167,11 +184,17 @@ private fun SignedInShell(
     session: StoredSession,
     onSignOut: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val syncPlayState by container.syncPlayManager.state.collectAsStateWithLifecycle()
+    val updateState by container.apkUpdater.state.collectAsStateWithLifecycle()
+    val idleStage by container.idleTracker.stage.collectAsStateWithLifecycle()
+
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.Main) }
     var activeTab by remember { mutableStateOf(MainTab.HOME) }
     var showSyncPlayPanel by remember { mutableStateOf(false) }
     var globalToast by remember { mutableStateOf<String?>(null) }
+    var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
 
     val homeVm: HomeViewModel = viewModel(
         key = "home_${session.userId}",
@@ -193,7 +216,47 @@ private fun SignedInShell(
         }
     }
 
-    // Listen for SyncPlay PlayQueue auto-launch when user is outside Player
+    val showToast: (String) -> Unit = { msg ->
+        scope.launch {
+            globalToast = msg
+            delay(2_600L)
+            if (globalToast == msg) globalToast = null
+        }
+    }
+
+    // Silent GitHub Releases self-update check shortly after launch
+    LaunchedEffect(container.apkUpdater) {
+        delay(2_500L)
+        container.apkUpdater.checkForUpdate(silent = true)
+    }
+
+    // Periodic idle screensaver & 30m auto-sleep evaluator
+    LaunchedEffect(container.idleTracker) {
+        while (true) {
+            delay(5_000L)
+            container.idleTracker.evaluateNow()
+        }
+    }
+
+    // Wake ambient screensaver whenever a remote-control WebSocket command arrives
+    LaunchedEffect(container.syncPlayManager) {
+        container.syncPlayManager.remoteActivitySignals.collect {
+            container.idleTracker.recordUserActivity()
+        }
+    }
+
+    // Handle remote Volume commands across Home, Detail, and Player
+    LaunchedEffect(container.syncPlayManager, context) {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        container.syncPlayManager.volumeCommands.collect { cmd ->
+            if (audioManager != null) {
+                val msg = applyRemoteVolumeCommand(audioManager, cmd)
+                if (msg != null) showToast(msg)
+            }
+        }
+    }
+
+    // Listen for SyncPlay PlayQueue auto-launch & Jellyfin remote Play / DisplayContent navigation
     LaunchedEffect(container.syncPlayManager) {
         container.syncPlayManager.navigationEvents.collect { ev ->
             when (ev) {
@@ -205,63 +268,122 @@ private fun SignedInShell(
                             AppRoute.Player(
                                 itemId = ev.itemId,
                                 startPositionMs = ev.startPositionMs,
-                                autoPlay = false,
+                                autoPlay = ev.autoPlay,
+                                mediaSourceId = ev.mediaSourceId,
+                                audioStreamIndex = ev.audioStreamIndex,
+                                subtitleStreamIndex = ev.subtitleStreamIndex,
                             ),
                         )
+                    }
+                }
+                is SyncPlayNavigationEvent.OpenDetail -> {
+                    showSyncPlayPanel = false
+                    val top = backStack.lastOrNull()
+                    if (top is AppRoute.Player) {
+                        backStack.removeAt(backStack.lastIndex)
+                    }
+                    val currentTop = backStack.lastOrNull()
+                    if (currentTop !is AppRoute.Detail || currentTop.itemId != ev.itemId) {
+                        backStack.add(AppRoute.Detail(ev.itemId))
                     }
                 }
             }
         }
     }
 
-    // Show brief SyncPlay toasts on Home/Detail screens
+    // Show brief SyncPlay / DisplayMessage toasts on Home/Detail screens
     LaunchedEffect(container.syncPlayManager) {
         container.syncPlayManager.toasts.collect { msg ->
             if (backStack.lastOrNull() !is AppRoute.Player) {
-                globalToast = msg
-                delay(2_600L)
-                if (globalToast == msg) globalToast = null
+                showToast(msg)
             }
         }
     }
 
-    val openPlayer: (item: MediaItem, startPositionMs: Long) -> Unit = { item, startMs ->
-        if (syncPlayState.joined) {
-            container.syncPlayManager.queueItemInGroup(item.id, startMs)
+    val startUpdateDownloadAndInstall: (ApkRelease) -> Unit = { release ->
+        scope.launch {
+            val res = container.apkUpdater.downloadAndPrepare(release)
+            res.onSuccess { apkFile ->
+                when (val launched = container.apkUpdater.launchInstall(apkFile)) {
+                    is InstallLaunchResult.Launched -> Unit
+                    is InstallLaunchResult.PermissionRequired -> {
+                        showToast("Enable \"Install unknown apps\" for Jellyfin TV, then tap Install")
+                        runCatching { context.startActivity(launched.settingsIntent) }
+                    }
+                    is InstallLaunchResult.Failed -> showToast(launched.message)
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "Update download failed")
+            }
+        }
+    }
+
+    val launchReadyInstall: () -> Unit = {
+        val ready = container.apkUpdater.state.value as? ApkUpdateState.ReadyToInstall
+        if (ready != null) {
+            when (val launched = container.apkUpdater.launchInstall(ready.apkFile)) {
+                is InstallLaunchResult.Launched -> Unit
+                is InstallLaunchResult.PermissionRequired -> {
+                    showToast("Enable \"Install unknown apps\" for Jellyfin TV")
+                    runCatching { context.startActivity(launched.settingsIntent) }
+                }
+                is InstallLaunchResult.Failed -> showToast(launched.message)
+            }
+        }
+    }
+
+    val openPlayer: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit =
+        { item, startMs, mediaSourceId ->
+            if (syncPlayState.joined) {
+                container.syncPlayManager.queueItemInGroup(item.id, startMs)
+                backStack.add(
+                    AppRoute.Player(
+                        itemId = item.id,
+                        startPositionMs = startMs,
+                        autoPlay = false,
+                        mediaSourceId = mediaSourceId,
+                    ),
+                )
+            } else {
+                backStack.add(
+                    AppRoute.Player(
+                        itemId = item.id,
+                        startPositionMs = startMs,
+                        autoPlay = true,
+                        mediaSourceId = mediaSourceId,
+                    ),
+                )
+            }
+        }
+
+    val startSyncPlayForItem: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit =
+        { item, startMs, mediaSourceId ->
+            if (syncPlayState.joined) {
+                container.syncPlayManager.queueItemInGroup(item.id, startMs)
+            } else {
+                container.syncPlayManager.createGroup(initialItemId = item.id, positionMs = startMs)
+            }
             backStack.add(
                 AppRoute.Player(
                     itemId = item.id,
                     startPositionMs = startMs,
                     autoPlay = false,
-                ),
-            )
-        } else {
-            backStack.add(
-                AppRoute.Player(
-                    itemId = item.id,
-                    startPositionMs = startMs,
-                    autoPlay = true,
+                    mediaSourceId = mediaSourceId,
                 ),
             )
         }
-    }
-
-    val startSyncPlayForItem: (item: MediaItem, startPositionMs: Long) -> Unit = { item, startMs ->
-        if (syncPlayState.joined) {
-            container.syncPlayManager.queueItemInGroup(item.id, startMs)
-        } else {
-            container.syncPlayManager.createGroup(initialItemId = item.id, positionMs = startMs)
-        }
-        backStack.add(
-            AppRoute.Player(
-                itemId = item.id,
-                startPositionMs = startMs,
-                autoPlay = false,
-            ),
-        )
-    }
 
     val currentRoute = backStack.lastOrNull() ?: AppRoute.Main
+
+    val ambientBackdrops = remember(homeState.feed) {
+        (homeState.feed.continueWatching + homeState.feed.nextUp + homeState.feed.recentlyAdded)
+            .mapNotNull { it.backdropUrl ?: it.posterUrl }
+            .distinct()
+            .take(16)
+    }
+
+    val hasPendingUpdate = updateState is ApkUpdateState.UpdateAvailable ||
+        updateState is ApkUpdateState.ReadyToInstall
 
     BackHandler(enabled = showSyncPlayPanel || backStack.size > 1 || activeTab != MainTab.HOME) {
         when {
@@ -288,9 +410,27 @@ private fun SignedInShell(
                         activeTab = activeTab,
                         syncPlayState = syncPlayState,
                         username = session.username,
+                        hasUpdateBadge = hasPendingUpdate,
                         onSelectTab = { tab -> activeTab = tab },
                         onOpenSyncPlay = { showSyncPlayPanel = true },
                     )
+
+                    // Subtle update banner when a newer GitHub release is detected on launch
+                    val availUpdate = updateState as? ApkUpdateState.UpdateAvailable
+                    if (availUpdate != null &&
+                        dismissedUpdateTag != availUpdate.release.tagName &&
+                        activeTab != MainTab.ACCOUNT
+                    ) {
+                        UpdatePromptBanner(
+                            release = availUpdate.release,
+                            onInstallNow = {
+                                activeTab = MainTab.ACCOUNT
+                                startUpdateDownloadAndInstall(availUpdate.release)
+                            },
+                            onDismiss = { dismissedUpdateTag = availUpdate.release.tagName },
+                        )
+                    }
+
                     Box(modifier = Modifier.weight(1f)) {
                         when (activeTab) {
                             MainTab.HOME -> {
@@ -303,7 +443,7 @@ private fun SignedInShell(
                                     onPlayItemDirect = { item ->
                                         if (item.isPlayable) {
                                             val startMs = if (item.played) 0L else Formatters.ticksToMs(item.playbackPositionTicks)
-                                            openPlayer(item, startMs)
+                                            openPlayer(item, startMs, item.mediaSources.firstOrNull()?.id)
                                         } else {
                                             backStack.add(AppRoute.Detail(item.id))
                                         }
@@ -332,6 +472,12 @@ private fun SignedInShell(
                                 AccountSettingsView(
                                     session = session,
                                     syncPlayState = syncPlayState,
+                                    updateState = updateState,
+                                    onCheckUpdate = {
+                                        scope.launch { container.apkUpdater.checkForUpdate(silent = false) }
+                                    },
+                                    onDownloadAndInstall = startUpdateDownloadAndInstall,
+                                    onInstallReady = launchReadyInstall,
                                     onRefreshHome = { homeVm.refresh() },
                                     onOpenSyncPlay = { showSyncPlayPanel = true },
                                     onSignOut = onSignOut,
@@ -358,8 +504,10 @@ private fun SignedInShell(
                     onBack = {
                         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
                     },
-                    onPlay = { playable, startMs -> openPlayer(playable, startMs) },
-                    onStartSyncPlayWithItem = { playable, startMs -> startSyncPlayForItem(playable, startMs) },
+                    onPlay = { playable, startMs, msId -> openPlayer(playable, startMs, msId) },
+                    onStartSyncPlayWithItem = { playable, startMs, msId ->
+                        startSyncPlayForItem(playable, startMs, msId)
+                    },
                     onJoinSyncPlayGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
                     onOpenSyncPlayPanel = { showSyncPlayPanel = true },
                 )
@@ -372,9 +520,14 @@ private fun SignedInShell(
                         PlayerViewModel(
                             jellyfinApi = container.jellyfinApi,
                             syncPlayManager = container.syncPlayManager,
+                            sessionStore = container.sessionStore,
+                            cacheDir = container.cacheDir,
                             initialItemId = currentRoute.itemId,
                             initialStartPositionMs = currentRoute.startPositionMs,
                             initialAutoPlay = currentRoute.autoPlay,
+                            initialMediaSourceId = currentRoute.mediaSourceId,
+                            initialAudioStreamIndex = currentRoute.audioStreamIndex,
+                            initialSubtitleStreamIndex = currentRoute.subtitleStreamIndex,
                         )
                     },
                 )
@@ -382,6 +535,8 @@ private fun SignedInShell(
                     viewModel = playerVm,
                     jellyfinApi = container.jellyfinApi,
                     okHttpClient = container.okHttpClient,
+                    idleTracker = container.idleTracker,
+                    idleStage = idleStage,
                     onExit = {
                         if (backStack.size > 1) {
                             backStack.removeAt(backStack.lastIndex)
@@ -428,6 +583,123 @@ private fun SignedInShell(
                 )
             }
         }
+
+        // Idle Ambient Screensaver (5m) & Auto-Sleep (30m) overlay
+        AmbientScreensaverOverlay(
+            stage = idleStage,
+            backdropUrls = ambientBackdrops,
+            pausedTitle = if (currentRoute is AppRoute.Player) "Playback paused" else null,
+        )
+    }
+}
+
+private fun applyRemoteVolumeCommand(
+    audioManager: AudioManager,
+    cmd: RemoteVolumeCommand,
+): String? {
+    val stream = AudioManager.STREAM_MUSIC
+    val maxVol = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+    return when (cmd.action) {
+        RemoteVolumeAction.UP -> {
+            audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, 0)
+            val pct = ((audioManager.getStreamVolume(stream) * 100f) / maxVol).roundToInt().coerceIn(0, 100)
+            "Volume $pct%"
+        }
+        RemoteVolumeAction.DOWN -> {
+            audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, 0)
+            val pct = ((audioManager.getStreamVolume(stream) * 100f) / maxVol).roundToInt().coerceIn(0, 100)
+            "Volume $pct%"
+        }
+        RemoteVolumeAction.TOGGLE_MUTE -> {
+            val wasMuted = audioManager.isStreamMute(stream)
+            audioManager.adjustStreamVolume(
+                stream,
+                if (wasMuted) AudioManager.ADJUST_UNMUTE else AudioManager.ADJUST_MUTE,
+                0,
+            )
+            if (wasMuted) "Unmuted" else "Muted"
+        }
+        RemoteVolumeAction.MUTE -> {
+            audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+            "Muted"
+        }
+        RemoteVolumeAction.UNMUTE -> {
+            audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+            "Unmuted"
+        }
+        RemoteVolumeAction.SET -> {
+            val pct = (cmd.level ?: return null).coerceIn(0, 100)
+            val targetIdx = ((pct / 100f) * maxVol).roundToInt().coerceIn(0, maxVol)
+            audioManager.setStreamVolume(stream, targetIdx, 0)
+            "Volume $pct%"
+        }
+    }
+}
+
+@Composable
+private fun UpdatePromptBanner(
+    release: ApkRelease,
+    onInstallNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 40.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(TvColors.surface)
+            .border(1.dp, TvColors.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = TvColors.accent,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Update available · v${release.versionName}",
+                    color = TvColors.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val sizeTag = Formatters.formatFileSize(release.sizeBytes)
+                Text(
+                    text = if (sizeTag.isNotEmpty()) {
+                        "Download and install directly on this projector ($sizeTag)"
+                    } else {
+                        "Download and install directly on this projector"
+                    },
+                    color = TvColors.textDim,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TvButton(
+                label = "Update Now",
+                onClick = onInstallNow,
+                variant = TvButtonVariant.Primary,
+                icon = Icons.Rounded.Download,
+                compact = true,
+            )
+            TvButton(
+                label = "Later",
+                onClick = onDismiss,
+                variant = TvButtonVariant.Ghost,
+                compact = true,
+            )
+        }
     }
 }
 
@@ -436,6 +708,7 @@ private fun TopNavigationBar(
     activeTab: MainTab,
     syncPlayState: SyncPlayUiState,
     username: String,
+    hasUpdateBadge: Boolean,
     onSelectTab: (MainTab) -> Unit,
     onOpenSyncPlay: () -> Unit,
 ) {
@@ -510,6 +783,8 @@ private fun TopNavigationBar(
                 label = username.ifBlank { "Account" },
                 selected = activeTab == MainTab.ACCOUNT,
                 icon = Icons.Rounded.Person,
+                badgeCount = if (hasUpdateBadge) 1 else 0,
+                highlightAccent = hasUpdateBadge && activeTab != MainTab.ACCOUNT,
                 onClick = { onSelectTab(MainTab.ACCOUNT) },
             )
         }
@@ -520,18 +795,25 @@ private fun TopNavigationBar(
 private fun AccountSettingsView(
     session: StoredSession,
     syncPlayState: SyncPlayUiState,
+    updateState: ApkUpdateState,
+    onCheckUpdate: () -> Unit,
+    onDownloadAndInstall: (ApkRelease) -> Unit,
+    onInstallReady: () -> Unit,
     onRefreshHome: () -> Unit,
     onOpenSyncPlay: () -> Unit,
     onSignOut: () -> Unit,
 ) {
-    Box(
+    Row(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 40.dp, vertical = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(24.dp),
+        verticalAlignment = Alignment.Top,
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 640.dp)
+                .weight(1f)
+                .widthIn(max = 560.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, RoundedCornerShape(16.dp))
@@ -555,9 +837,10 @@ private fun AccountSettingsView(
                     syncPlayState.pingMs?.let { append(" · ${it}ms ping") }
                 },
             )
-            InfoRow("App Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            InfoRow("App Version", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            InfoRow("Idle Protection", "Ambient at 5m · Auto-sleep at 30m")
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TvButton(
@@ -580,6 +863,163 @@ private fun AccountSettingsView(
                 )
             }
         }
+
+        // Self-Updater Card (GitHub Releases: ayushneekhar/jellyfin-projector-tv)
+        Column(
+            modifier = Modifier
+                .width(400.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(TvColors.surface)
+                .border(1.dp, TvColors.hairline, RoundedCornerShape(16.dp))
+                .padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = null,
+                    tint = TvColors.accent,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "App Updates",
+                    color = TvColors.text,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            when (updateState) {
+                is ApkUpdateState.Idle -> {
+                    Text(
+                        text = "Checks GitHub Releases (ayushneekhar/jellyfin-projector-tv) for new projector APKs.",
+                        color = TvColors.textDim,
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    )
+                    TvButton(
+                        label = "Check for Updates",
+                        onClick = onCheckUpdate,
+                        variant = TvButtonVariant.Secondary,
+                        icon = Icons.Rounded.Refresh,
+                    )
+                }
+                is ApkUpdateState.Checking -> {
+                    TvButton(
+                        label = "Checking…",
+                        onClick = {},
+                        variant = TvButtonVariant.Secondary,
+                        busy = true,
+                    )
+                }
+                is ApkUpdateState.UpToDate -> {
+                    Text(
+                        text = "Up to date (v${updateState.currentVersion}).",
+                        color = TvColors.ok,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    TvButton(
+                        label = "Check Again",
+                        onClick = onCheckUpdate,
+                        variant = TvButtonVariant.Secondary,
+                        icon = Icons.Rounded.Refresh,
+                    )
+                }
+                is ApkUpdateState.UpdateAvailable -> {
+                    val rel = updateState.release
+                    Text(
+                        text = "Version ${rel.versionName} is ready",
+                        color = TvColors.accent,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    val sizeLabel = Formatters.formatFileSize(rel.sizeBytes)
+                    if (sizeLabel.isNotEmpty()) {
+                        Text(
+                            text = "${rel.assetName} · $sizeLabel",
+                            color = TvColors.textDim,
+                            style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                        )
+                    }
+                    TvButton(
+                        label = "Download & Install v${rel.versionName}",
+                        onClick = { onDownloadAndInstall(rel) },
+                        variant = TvButtonVariant.Primary,
+                        icon = Icons.Rounded.Download,
+                    )
+                }
+                is ApkUpdateState.Downloading -> {
+                    val dlStr = Formatters.formatFileSize(updateState.bytesDownloaded)
+                    val totStr = Formatters.formatFileSize(updateState.totalBytes)
+                    val pct = (updateState.progress * 100f).roundToInt().coerceIn(0, 100)
+                    Text(
+                        text = "Downloading v${updateState.release.versionName} · $pct%",
+                        color = TvColors.text,
+                        style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(TvColors.meterTrack),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(updateState.progress.coerceIn(0.02f, 1f))
+                                .fillMaxHeight()
+                                .background(TvColors.accent),
+                        )
+                    }
+                    if (totStr.isNotEmpty()) {
+                        Text(
+                            text = "$dlStr / $totStr",
+                            color = TvColors.textDim,
+                            style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                        )
+                    }
+                }
+                is ApkUpdateState.Verifying -> {
+                    TvButton(
+                        label = "Verifying SHA-256…",
+                        onClick = {},
+                        variant = TvButtonVariant.Secondary,
+                        busy = true,
+                    )
+                }
+                is ApkUpdateState.ReadyToInstall -> {
+                    Text(
+                        text = "v${updateState.release.versionName} downloaded and verified.",
+                        color = TvColors.ok,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    TvButton(
+                        label = "Install v${updateState.release.versionName}",
+                        onClick = onInstallReady,
+                        variant = TvButtonVariant.Primary,
+                        icon = Icons.Rounded.SystemUpdate,
+                    )
+                }
+                is ApkUpdateState.Error -> {
+                    Text(
+                        text = updateState.message,
+                        color = TvColors.bad,
+                        fontSize = 13.5.sp,
+                    )
+                    TvButton(
+                        label = "Retry Check",
+                        onClick = onCheckUpdate,
+                        variant = TvButtonVariant.Secondary,
+                        icon = Icons.Rounded.Refresh,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -596,6 +1036,8 @@ private fun InfoRow(label: String, value: String) {
             text = value,
             color = TvColors.text,
             style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

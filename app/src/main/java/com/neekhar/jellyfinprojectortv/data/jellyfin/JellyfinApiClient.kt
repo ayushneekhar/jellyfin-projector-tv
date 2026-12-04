@@ -3,6 +3,7 @@ package com.neekhar.jellyfinprojectortv.data.jellyfin
 import com.neekhar.jellyfinprojectortv.BuildConfig
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.StoredSession
+import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -12,6 +13,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlin.math.abs
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -256,12 +260,125 @@ class JellyfinApiClient(
         return when (
             val res = executeJson(
                 method = "GET",
-                path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=Overview,MediaSources,Genres",
+                path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=Overview,MediaSources,Genres,Chapters,Trickplay",
                 serializer = JfBaseItemDto.serializer(),
             )
         ) {
             is JfResult.Ok -> JfResult.Ok(mapItem(res.data), res.statusCode)
             is JfResult.Err -> res
+        }
+    }
+
+    suspend fun getMediaSegments(itemId: String): List<MediaSegment> {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty() || !currentSession.isSignedIn) return emptyList()
+        val raw = executeRaw(
+            baseUrl = currentSession.serverUrl,
+            method = "GET",
+            path = "/MediaSegments/${enc(cleanId)}",
+            bodyJson = null,
+            includeToken = true,
+            deviceId = currentSession.deviceId,
+        )
+        if (raw !is JfResult.Ok) return emptyList()
+        return parseMediaSegmentsJson(raw.data)
+    }
+
+    fun parseMediaSegmentsJson(body: String): List<MediaSegment> {
+        val el = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
+        val dtos: List<JfMediaSegmentDto> = when (el) {
+            is JsonObject -> runCatching {
+                json.decodeFromJsonElement(JfMediaSegmentsResponse.serializer(), el).items
+            }.getOrDefault(emptyList())
+            is JsonArray -> runCatching {
+                json.decodeFromJsonElement(ListSerializer(JfMediaSegmentDto.serializer()), el)
+            }.getOrDefault(emptyList())
+            else -> emptyList()
+        }
+        return dtos.mapNotNull { dto ->
+            val segType = MediaSegmentType.fromWire(dto.type) ?: return@mapNotNull null
+            if (dto.startTicks < 0L || dto.endTicks <= dto.startTicks) return@mapNotNull null
+            MediaSegment(
+                type = segType,
+                startMs = Formatters.ticksToMs(dto.startTicks),
+                endMs = Formatters.ticksToMs(dto.endTicks),
+            )
+        }.sortedWith(compareBy<MediaSegment>({ it.startMs }, { it.endMs }))
+    }
+
+    suspend fun searchRemoteSubtitles(
+        itemId: String,
+        language: String = "eng",
+    ): JfResult<List<RemoteSubtitleResult>> {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+        val lang = language.trim().lowercase().takeIf { it.matches(Regex("[a-z]{2,3}")) } ?: "eng"
+        return when (
+            val res = executeJson(
+                method = "GET",
+                path = "/Items/${enc(cleanId)}/RemoteSearch/Subtitles/${enc(lang)}",
+                serializer = ListSerializer(JfRemoteSubtitleDto.serializer()),
+            )
+        ) {
+            is JfResult.Err -> res
+            is JfResult.Ok -> {
+                val mapped = res.data.mapNotNull { dto ->
+                    val sid = dto.id.trim()
+                    if (sid.isEmpty()) return@mapNotNull null
+                    RemoteSubtitleResult(
+                        id = sid,
+                        name = dto.name?.trim()?.takeIf { it.isNotEmpty() } ?: "Subtitle",
+                        format = dto.format?.trim()?.lowercase().orEmpty(),
+                        language = (dto.threeLetterIsoLanguageName ?: dto.language ?: lang).trim().lowercase(),
+                        downloadCount = dto.downloadCount,
+                        communityRating = dto.communityRating,
+                        isHashMatch = dto.isHashMatch == true,
+                        isHearingImpaired = dto.isHearingImpaired == true,
+                        providerName = dto.providerName?.trim().orEmpty(),
+                    )
+                }.sortedWith(
+                    compareBy<RemoteSubtitleResult>(
+                        { if (it.isHashMatch) 0 else 1 },
+                        { -(it.downloadCount ?: 0) },
+                        { -(it.communityRating ?: 0.0) },
+                        { it.name.lowercase() },
+                    ),
+                ).take(25)
+                JfResult.Ok(mapped, res.statusCode)
+            }
+        }
+    }
+
+    suspend fun downloadRemoteSubtitle(itemId: String, subtitleId: String): JfResult<Unit> {
+        val cleanId = itemId.trim()
+        val cleanSub = subtitleId.trim()
+        if (cleanId.isEmpty() || cleanSub.isEmpty()) return JfResult.Err(400, "Missing item or subtitle ID")
+        return executeEmpty(
+            method = "POST",
+            path = "/Items/${enc(cleanId)}/RemoteSearch/Subtitles/${enc(cleanSub)}",
+            bodyJson = null,
+        )
+    }
+
+    suspend fun fetchSubtitleVttText(vttUrl: String): JfResult<String> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(vttUrl)
+            .header("Authorization", buildAuthHeader())
+            .get()
+            .build()
+        try {
+            httpClient.newCall(req).awaitResponse().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    JfResult.Ok(text, resp.code)
+                } else {
+                    JfResult.Err(resp.code, "Subtitle fetch failed (HTTP ${resp.code})")
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            JfResult.Err(0, e.message ?: "Subtitle fetch failed")
         }
     }
 
@@ -397,14 +514,33 @@ class JellyfinApiClient(
         return "$base/Items/${enc(itemId)}/Images/$type?maxWidth=$maxWidth&quality=88$tagPart"
     }
 
-    private fun mapItem(raw: JfBaseItemDto): MediaItem {
-        val ms = raw.mediaSources.firstOrNull()
-        val videoStream = ms?.mediaStreams?.firstOrNull { it.type.equals("Video", ignoreCase = true) }
-        val audioStream = ms?.mediaStreams?.firstOrNull {
-            it.type.equals("Audio", ignoreCase = true) && it.isDefault
-        } ?: ms?.mediaStreams?.firstOrNull { it.type.equals("Audio", ignoreCase = true) }
+    fun chapterImageUrl(itemId: String, chapterIndex: Int, tag: String?): String {
+        val base = currentSession.serverUrl.trimEnd('/')
+        val tagPart = tag?.takeIf { it.isNotBlank() }?.let { "&tag=${enc(it)}" }.orEmpty()
+        return "$base/Items/${enc(itemId)}/Images/Chapter/$chapterIndex?maxWidth=320&quality=85$tagPart"
+    }
 
-        val streams = ms?.mediaStreams.orEmpty().map { s ->
+    fun trickplayTileUrl(
+        itemId: String,
+        mediaSourceId: String,
+        width: Int,
+        tileIndex: Int,
+    ): String = buildTrickplayTileUrl(
+        serverUrl = currentSession.serverUrl,
+        itemId = itemId,
+        mediaSourceId = mediaSourceId,
+        width = width,
+        tileIndex = tileIndex,
+        accessToken = currentSession.accessToken,
+    )
+
+    private fun mapMediaSource(dto: JfMediaSourceDto, fallbackId: String): MediaSourceInfo {
+        val videoStream = dto.mediaStreams.firstOrNull { it.type.equals("Video", ignoreCase = true) }
+        val audioStream = dto.mediaStreams.firstOrNull {
+            it.type.equals("Audio", ignoreCase = true) && it.isDefault
+        } ?: dto.mediaStreams.firstOrNull { it.type.equals("Audio", ignoreCase = true) }
+
+        val mappedStreams = dto.mediaStreams.map { s ->
             MediaStreamInfo(
                 index = s.index,
                 type = s.type,
@@ -421,6 +557,83 @@ class JellyfinApiClient(
                 channels = s.channels,
             )
         }
+        return MediaSourceInfo(
+            id = dto.id?.takeIf { it.isNotBlank() } ?: fallbackId,
+            name = dto.name?.trim().orEmpty(),
+            container = dto.container,
+            sizeBytes = dto.size,
+            runtimeTicks = dto.runTimeTicks,
+            bitrate = dto.bitrate,
+            videoCodec = videoStream?.codec,
+            audioCodec = audioStream?.codec,
+            width = videoStream?.width,
+            height = videoStream?.height,
+            streams = mappedStreams,
+        )
+    }
+
+    private fun mapTrickplay(
+        raw: JfBaseItemDto,
+        preferredMediaSourceId: String,
+        preferredWidth: Int = 320,
+    ): TrickplayInfo? {
+        if (raw.trickplay.isEmpty() || raw.id.isBlank()) return null
+        val entry = raw.trickplay[preferredMediaSourceId]?.takeIf { it.isNotEmpty() }?.let {
+            preferredMediaSourceId to it
+        } ?: raw.trickplay[raw.id]?.takeIf { it.isNotEmpty() }?.let {
+            raw.id to it
+        } ?: raw.trickplay.entries.firstOrNull { it.key.isNotBlank() && it.value.isNotEmpty() }?.let {
+            it.key to it.value
+        } ?: return null
+
+        val (chosenMsId, widthsMap) = entry
+        val candidates = widthsMap.mapNotNull { (key, meta) ->
+            val w = meta.width.takeIf { it > 0 } ?: key.toIntOrNull() ?: return@mapNotNull null
+            if (meta.height <= 0 || meta.tileWidth <= 0 || meta.tileHeight <= 0 ||
+                meta.thumbnailCount <= 0 || meta.interval <= 0
+            ) {
+                return@mapNotNull null
+            }
+            meta.copy(width = w)
+        }
+        val best = candidates.minWithOrNull(
+            compareBy<JfTrickplayResolutionDto>({ abs(it.width - preferredWidth) }, { -it.width }),
+        ) ?: return null
+
+        val itemId = raw.id
+        val msId = chosenMsId.trim().ifBlank { preferredMediaSourceId }
+        return TrickplayInfo(
+            itemId = itemId,
+            mediaSourceId = msId,
+            width = best.width,
+            height = best.height,
+            tileWidth = best.tileWidth,
+            tileHeight = best.tileHeight,
+            thumbnailCount = best.thumbnailCount,
+            intervalMs = best.interval,
+            tileUrlBuilder = { tileIdx -> trickplayTileUrl(itemId, msId, best.width, tileIdx) },
+        )
+    }
+
+    private fun mapItem(raw: JfBaseItemDto): MediaItem {
+        val mappedSources = raw.mediaSources.map { mapMediaSource(it, raw.id) }
+        val primarySource = mappedSources.firstOrNull()
+        val chosenMsId = primarySource?.id ?: raw.id
+
+        val chapters = raw.chapters.mapIndexedNotNull { idx, ch ->
+            if (ch.startPositionTicks < 0L) return@mapIndexedNotNull null
+            val imgUrl = ch.imageTag?.takeIf { it.isNotBlank() }?.let { tag ->
+                chapterImageUrl(raw.id, idx, tag)
+            }
+            MediaChapter(
+                index = idx,
+                name = ch.name?.trim()?.takeIf { it.isNotEmpty() } ?: "Chapter ${idx + 1}",
+                startMs = Formatters.ticksToMs(ch.startPositionTicks),
+                imageUrl = imgUrl,
+            )
+        }.sortedBy { it.startMs }
+
+        val trickplay = mapTrickplay(raw, chosenMsId)
 
         val posterUrl = when {
             raw.imageTags["Primary"] != null -> imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 420)
@@ -452,7 +665,7 @@ class JellyfinApiClient(
             productionYear = raw.productionYear,
             communityRating = raw.communityRating,
             officialRating = raw.officialRating?.trim()?.takeIf { it.isNotEmpty() },
-            runtimeTicks = raw.runTimeTicks ?: ms?.runTimeTicks,
+            runtimeTicks = raw.runTimeTicks ?: primarySource?.runtimeTicks,
             playbackPositionTicks = raw.userData?.playbackPositionTicks ?: 0L,
             played = raw.userData?.played ?: false,
             seriesId = raw.seriesId,
@@ -464,14 +677,17 @@ class JellyfinApiClient(
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
             thumbUrl = thumbUrl,
-            mediaSourceId = ms?.id?.takeIf { it.isNotBlank() } ?: raw.id,
-            container = ms?.container,
-            videoCodec = videoStream?.codec,
-            audioCodec = audioStream?.codec,
-            width = videoStream?.width,
-            height = videoStream?.height,
+            mediaSourceId = chosenMsId,
+            container = primarySource?.container,
+            videoCodec = primarySource?.videoCodec,
+            audioCodec = primarySource?.audioCodec,
+            width = primarySource?.width,
+            height = primarySource?.height,
             genres = raw.genres,
-            streams = streams,
+            streams = primarySource?.streams.orEmpty(),
+            mediaSources = mappedSources,
+            chapters = chapters,
+            trickplay = trickplay,
         )
     }
 
@@ -642,6 +858,18 @@ class JellyfinApiClient(
         ): String {
             val base = serverUrl.trim().trimEnd('/')
             return "$base/Videos/${enc(itemId)}/${enc(mediaSourceId)}/Subtitles/$streamIndex/0/Stream.vtt?api_key=${enc(accessToken)}"
+        }
+
+        fun buildTrickplayTileUrl(
+            serverUrl: String,
+            itemId: String,
+            mediaSourceId: String,
+            width: Int,
+            tileIndex: Int,
+            accessToken: String,
+        ): String {
+            val base = serverUrl.trim().trimEnd('/')
+            return "$base/Videos/${enc(itemId)}/Trickplay/$width/$tileIndex.jpg?mediaSourceId=${enc(mediaSourceId)}&api_key=${enc(accessToken)}"
         }
     }
 }

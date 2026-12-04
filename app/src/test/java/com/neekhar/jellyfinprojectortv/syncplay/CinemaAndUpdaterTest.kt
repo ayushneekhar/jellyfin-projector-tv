@@ -1,0 +1,212 @@
+package com.neekhar.jellyfinprojectortv.syncplay
+
+import com.neekhar.jellyfinprojectortv.core.ui.IdleStage
+import com.neekhar.jellyfinprojectortv.core.ui.IdleTracker
+import com.neekhar.jellyfinprojectortv.core.update.ApkUpdateLogic
+import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
+import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
+import com.neekhar.jellyfinprojectortv.ui.player.WebVttShifter
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CinemaAndUpdaterTest {
+
+    @Test
+    fun `WebVttShifter shifts positive and negative cue timestamps accurately`() {
+        val sample = """
+            WEBVTT
+
+            1
+            00:00:01.000 --> 00:00:03.500 align:start
+            Hello world
+
+            2
+            01:02.250 --> 01:05.000
+            Second line
+        """.trimIndent()
+
+        val plus = WebVttShifter.shiftVtt(sample, 1_500L)
+        assertTrue(plus.contains("00:00:02.500 --> 00:00:05.000 align:start"))
+        assertTrue(plus.contains("00:01:03.750 --> 00:01:06.500"))
+
+        val minus = WebVttShifter.shiftVtt(sample, -2_000L)
+        assertTrue(minus.contains("00:00:00.000 --> 00:00:01.500 align:start"))
+        assertTrue(minus.contains("00:01:00.250 --> 00:01:03.000"))
+    }
+
+    @Test
+    fun `ApkUpdateLogic compares semver and parses GitHub release release-apk asset`() {
+        assertTrue(ApkUpdateLogic.isNewerVersion("1.0.0", "1.1.0"))
+        assertTrue(ApkUpdateLogic.isNewerVersion("1.1.0", "v1.1.1"))
+        assertFalse(ApkUpdateLogic.isNewerVersion("1.1.0", "1.1.0"))
+        assertFalse(ApkUpdateLogic.isNewerVersion("1.2.0", "1.1.9"))
+
+        val body = """
+            {
+              "tag_name": "v1.1.0",
+              "body": "Cinema parity + remote control receiver",
+              "assets": [
+                {
+                  "name": "jellyfin-projector-tv-v1.1.0-debug.apk",
+                  "browser_download_url": "https://github.com/ayushneekhar/jellyfin-projector-tv/releases/download/v1.1.0/jellyfin-projector-tv-v1.1.0-debug.apk",
+                  "size": 12000000
+                },
+                {
+                  "name": "jellyfin-projector-tv-v1.1.0-release.apk",
+                  "browser_download_url": "https://github.com/ayushneekhar/jellyfin-projector-tv/releases/download/v1.1.0/jellyfin-projector-tv-v1.1.0-release.apk",
+                  "size": 10485760
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://github.com/ayushneekhar/jellyfin-projector-tv/releases/download/v1.1.0/SHA256SUMS.txt",
+                  "size": 256
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ApkUpdateLogic.parseGithubReleaseJson(200, body).getOrThrow()
+        assertEquals("1.1.0", parsed.versionName)
+        assertEquals("jellyfin-projector-tv-v1.1.0-release.apk", parsed.assetName)
+        assertEquals(10_485_760L, parsed.sizeBytes)
+        assertNotNull(parsed.sha256SumsUrl)
+
+        val validHash = "a".repeat(64)
+        val sums = "$validHash  dist/jellyfin-projector-tv-v1.1.0-release.apk\n"
+        assertEquals(validHash, ApkUpdateLogic.parseSha256FromSums(sums, parsed.assetName))
+    }
+
+    @Test
+    fun `TrickplayInfo maps position to correct tile, row, and column`() {
+        val info = TrickplayInfo(
+            itemId = "item1",
+            mediaSourceId = "ms1",
+            width = 320,
+            height = 180,
+            tileWidth = 10,
+            tileHeight = 10,
+            thumbnailCount = 250,
+            intervalMs = 10_000,
+            tileUrlBuilder = { idx -> "http://jf/Videos/item1/Trickplay/320/$idx.jpg" },
+        )
+        val f0 = info.frameForPosition(0L)!!
+        assertEquals(0, f0.tileIndex)
+        assertEquals(0, f0.row)
+        assertEquals(0, f0.col)
+
+        // 125th thumbnail (1250s = 1_250_000ms) -> tile 1, inTile 25 -> row 2, col 5
+        val f125 = info.frameForPosition(1_250_000L)!!
+        assertEquals(1, f125.tileIndex)
+        assertEquals(2, f125.row)
+        assertEquals(5, f125.col)
+        assertEquals("http://jf/Videos/item1/Trickplay/320/1.jpg", f125.tileUrl)
+    }
+
+    @Test
+    fun `IdleTracker transitions at 5m ambient and 30m auto-sleep and pauses while playing`() {
+        var now = 1_000L
+        val tracker = IdleTracker(monoClockMs = { now })
+        assertEquals(IdleStage.ACTIVE, tracker.evaluateNow(now))
+
+        now += 4 * 60_000L
+        assertEquals(IdleStage.ACTIVE, tracker.evaluateNow(now))
+
+        now += 60_000L // 5m total
+        assertEquals(IdleStage.AMBIENT, tracker.evaluateNow(now))
+
+        now += 25 * 60_000L // 30m total
+        assertEquals(IdleStage.AUTO_SLEEP, tracker.evaluateNow(now))
+
+        tracker.recordUserActivity()
+        assertEquals(IdleStage.ACTIVE, tracker.stage.value)
+
+        tracker.setVideoActivelyPlaying(true)
+        now += 60 * 60_000L // 1h of active video playback
+        assertEquals(IdleStage.ACTIVE, tracker.evaluateNow(now))
+
+        tracker.setVideoActivelyPlaying(false)
+        now += 5 * 60_000L
+        assertEquals(IdleStage.AMBIENT, tracker.evaluateNow(now))
+    }
+
+    @Test
+    fun `MediaItem switches cleanly between multiple MediaSources and parses MediaSegments`() {
+        val s4k = MediaSourceInfo(
+            id = "ms-4k",
+            name = "4K HDR",
+            container = "mkv",
+            sizeBytes = 20_000_000_000L,
+            runtimeTicks = 72_000_000_000L,
+            bitrate = 40_000_000L,
+            videoCodec = "hevc",
+            audioCodec = "truehd",
+            width = 3840,
+            height = 2160,
+            streams = emptyList(),
+        )
+        val s1080 = MediaSourceInfo(
+            id = "ms-1080",
+            name = "1080p SDR",
+            container = "mp4",
+            sizeBytes = 4_000_000_000L,
+            runtimeTicks = 72_000_000_000L,
+            bitrate = 8_000_000L,
+            videoCodec = "h264",
+            audioCodec = "aac",
+            width = 1920,
+            height = 1080,
+            streams = emptyList(),
+        )
+        val item = MediaItem(
+            id = "movie1",
+            name = "Dune",
+            type = "Movie",
+            overview = null,
+            productionYear = 2021,
+            communityRating = 8.1,
+            officialRating = "PG-13",
+            runtimeTicks = 72_000_000_000L,
+            playbackPositionTicks = 0L,
+            played = false,
+            seriesId = null,
+            seriesName = null,
+            seasonId = null,
+            seasonName = null,
+            parentIndexNumber = null,
+            indexNumber = null,
+            posterUrl = null,
+            backdropUrl = null,
+            thumbUrl = null,
+            mediaSourceId = "ms-4k",
+            container = "mkv",
+            videoCodec = "hevc",
+            audioCodec = "truehd",
+            width = 3840,
+            height = 2160,
+            genres = emptyList(),
+            streams = emptyList(),
+            mediaSources = listOf(s4k, s1080),
+        )
+        val switched = item.withMediaSource("ms-1080")
+        assertEquals("ms-1080", switched.mediaSourceId)
+        assertEquals(1920, switched.width)
+        assertEquals("h264", switched.videoCodec)
+
+        val api = JellyfinApiClient(OkHttpClient())
+        val segs = api.parseMediaSegmentsJson(
+            """{"Items":[{"Type":"Intro","StartTicks":300000000,"EndTicks":1200000000},{"Type":"Outro","StartTicks":30000000000,"EndTicks":32000000000}]}""",
+        )
+        assertEquals(2, segs.size)
+        assertEquals(MediaSegmentType.INTRO, segs[0].type)
+        assertEquals(30_000L, segs[0].startMs)
+        assertEquals(120_000L, segs[0].endMs)
+        assertEquals(MediaSegmentType.OUTRO, segs[1].type)
+    }
+}

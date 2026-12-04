@@ -5,6 +5,9 @@ import android.os.Build
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +31,39 @@ data class StoredSession(
         get() = serverUrl.isNotBlank() && accessToken.isNotBlank() && userId.isNotBlank()
 }
 
+enum class SubtitleBgStyle(val label: String) {
+    SEMI("Translucent"),
+    SOLID("Solid Black"),
+    OUTLINE("Outline Only"),
+    NONE("None"),
+    ;
+
+    companion object {
+        fun fromName(raw: String?): SubtitleBgStyle =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: SEMI
+    }
+}
+
+enum class AudioBoostMode(val label: String, val gainMb: Int) {
+    OFF("Off", 0),
+    DIALOGUE("Dialogue Boost", 600),
+    NIGHT("Night Mode", 1000),
+    ;
+
+    companion object {
+        fun fromName(raw: String?): AudioBoostMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: OFF
+    }
+}
+
+data class PlayerPreferences(
+    val subtitleSizeScale: Float = 1.0f,
+    val subtitleBgStyle: SubtitleBgStyle = SubtitleBgStyle.SEMI,
+    val subtitleBottomMarginPct: Int = 8,
+    val audioBoostMode: AudioBoostMode = AudioBoostMode.OFF,
+    val audioDelayMs: Long = 0L,
+)
+
 class SessionStore(private val context: Context) {
 
     val sessionFlow: Flow<StoredSession> = context.sessionDataStore.data.map { prefs ->
@@ -39,6 +75,28 @@ class SessionStore(private val context: Context) {
             serverName = prefs[KEY_SERVER_NAME].orEmpty(),
             deviceId = prefs[KEY_DEVICE_ID].orEmpty(),
         )
+    }
+
+    val playerPrefsFlow: Flow<PlayerPreferences> = context.sessionDataStore.data.map { prefs ->
+        PlayerPreferences(
+            subtitleSizeScale = (prefs[KEY_SUB_SIZE_SCALE] ?: 1.0f).coerceIn(0.65f, 1.6f),
+            subtitleBgStyle = SubtitleBgStyle.fromName(prefs[KEY_SUB_BG_STYLE]),
+            subtitleBottomMarginPct = (prefs[KEY_SUB_MARGIN_PCT] ?: 8).coerceIn(2, 24),
+            audioBoostMode = AudioBoostMode.fromName(prefs[KEY_AUDIO_BOOST_MODE]),
+            audioDelayMs = (prefs[KEY_AUDIO_DELAY_MS] ?: 0L).coerceIn(-500L, 500L),
+        )
+    }
+
+    suspend fun loadPlayerPrefs(): PlayerPreferences = playerPrefsFlow.first()
+
+    suspend fun savePlayerPrefs(prefs: PlayerPreferences) {
+        context.sessionDataStore.edit { store ->
+            store[KEY_SUB_SIZE_SCALE] = prefs.subtitleSizeScale.coerceIn(0.65f, 1.6f)
+            store[KEY_SUB_BG_STYLE] = prefs.subtitleBgStyle.name
+            store[KEY_SUB_MARGIN_PCT] = prefs.subtitleBottomMarginPct.coerceIn(2, 24)
+            store[KEY_AUDIO_BOOST_MODE] = prefs.audioBoostMode.name
+            store[KEY_AUDIO_DELAY_MS] = prefs.audioDelayMs.coerceIn(-500L, 500L)
+        }
     }
 
     suspend fun getOrCreateDeviceId(): String {
@@ -109,6 +167,12 @@ class SessionStore(private val context: Context) {
         private val KEY_USERNAME = stringPreferencesKey("username")
         private val KEY_SERVER_NAME = stringPreferencesKey("server_name")
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")
+
+        private val KEY_SUB_SIZE_SCALE = floatPreferencesKey("player_sub_size_scale")
+        private val KEY_SUB_BG_STYLE = stringPreferencesKey("player_sub_bg_style")
+        private val KEY_SUB_MARGIN_PCT = intPreferencesKey("player_sub_margin_pct")
+        private val KEY_AUDIO_BOOST_MODE = stringPreferencesKey("player_audio_boost_mode")
+        private val KEY_AUDIO_DELAY_MS = longPreferencesKey("player_audio_delay_ms")
 
         fun normalizeServerUrl(raw: String): String {
             val trimmed = raw.trim().trimEnd('/')

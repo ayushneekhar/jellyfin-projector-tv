@@ -92,4 +92,17 @@ object Formatters {
         if (positionTicks <= 0L || runtimeTicks == null || runtimeTicks <= 0L) return 0f
         return (positionTicks.toFloat() / runtimeTicks.toFloat()).coerceIn(0f, 1f)
     }
+
+    fun formatFileSize(bytes: Long?): String {
+        val b = bytes ?: return ""
+        if (b <= 0L) return ""
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        return when {
+            b >= gb -> String.format(Locale.US, "%.1f GB", b / gb)
+            b >= mb -> String.format(Locale.US, "%.1f MB", b / mb)
+            else -> String.format(Locale.US, "%.0f KB", b / kb)
+        }
+    }
 }

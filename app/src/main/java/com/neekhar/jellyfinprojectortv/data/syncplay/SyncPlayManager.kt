@@ -45,6 +45,12 @@ class SyncPlayManager(
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
+    private val _volumeCommands = MutableSharedFlow<RemoteVolumeCommand>(extraBufferCapacity = 16)
+    val volumeCommands: SharedFlow<RemoteVolumeCommand> = _volumeCommands.asSharedFlow()
+
+    private val _remoteActivitySignals = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
+    val remoteActivitySignals: SharedFlow<Unit> = _remoteActivitySignals.asSharedFlow()
+
     private var wsCollectJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var groupPollJob: Job? = null
@@ -655,10 +661,266 @@ class SyncPlayManager(
             }
             is SyncPlayWsMessage.PlayQueue -> handlePlayQueue(msg.queue)
             is SyncPlayWsMessage.Command -> handleSyncPlayCommand(msg.command)
+            is SyncPlayWsMessage.RemotePlay -> handleRemotePlay(msg.request)
+            is SyncPlayWsMessage.RemotePlaystate -> handleRemotePlaystate(msg.request)
+            is SyncPlayWsMessage.RemoteGeneralCommand -> handleRemoteGeneralCommand(msg.command)
             is SyncPlayWsMessage.KeepAlive,
             is SyncPlayWsMessage.ForceKeepAlive,
             -> Unit
         }
+    }
+
+    // ------------------------------------------------------------------ Jellyfin Remote-Control Receiver
+
+    private fun handleRemotePlay(req: JfRemotePlayRequest) {
+        val itemId = req.targetItemId ?: return
+        _remoteActivitySignals.tryEmit(Unit)
+        val startMs = Formatters.ticksToMs(req.startPositionTicks)
+
+        val explicitGroupId = req.syncPlayGroupId?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicitGroupId != null) {
+            joinGroup(explicitGroupId)
+            return
+        }
+        if (req.startSyncPlay == true) {
+            if (_state.value.joined) {
+                queueItemInGroup(itemId, startMs)
+            } else {
+                createGroup(initialItemId = itemId, positionMs = startMs)
+            }
+            if (!playerActive) {
+                _navigationEvents.tryEmit(
+                    SyncPlayNavigationEvent.OpenPlayer(
+                        itemId = itemId,
+                        startPositionMs = startMs,
+                        autoPlay = false,
+                        mediaSourceId = req.mediaSourceId,
+                        audioStreamIndex = req.audioStreamIndex,
+                        subtitleStreamIndex = req.subtitleStreamIndex,
+                    ),
+                )
+            }
+            return
+        }
+
+        if (_state.value.joined) {
+            // Keep SyncPlay participants synchronized when a remote Play arrives mid-session
+            queueItemInGroup(itemId, startMs)
+            if (!playerActive) {
+                _navigationEvents.tryEmit(
+                    SyncPlayNavigationEvent.OpenPlayer(
+                        itemId = itemId,
+                        startPositionMs = startMs,
+                        autoPlay = false,
+                        mediaSourceId = req.mediaSourceId,
+                        audioStreamIndex = req.audioStreamIndex,
+                        subtitleStreamIndex = req.subtitleStreamIndex,
+                    ),
+                )
+            }
+            return
+        }
+
+        if (playerActive) {
+            _commands.tryEmit(
+                SyncPlayPlayerCommand.SwitchItem(
+                    jellyfinItemId = itemId,
+                    startPositionMs = startMs,
+                    autoPlay = true,
+                    mediaSourceId = req.mediaSourceId,
+                    audioStreamIndex = req.audioStreamIndex,
+                    subtitleStreamIndex = req.subtitleStreamIndex,
+                ),
+            )
+        } else {
+            _navigationEvents.tryEmit(
+                SyncPlayNavigationEvent.OpenPlayer(
+                    itemId = itemId,
+                    startPositionMs = startMs,
+                    autoPlay = true,
+                    mediaSourceId = req.mediaSourceId,
+                    audioStreamIndex = req.audioStreamIndex,
+                    subtitleStreamIndex = req.subtitleStreamIndex,
+                ),
+            )
+        }
+    }
+
+    private fun handleRemotePlaystate(req: JfRemotePlaystateRequest) {
+        val action = RemotePlaystateAction.fromWire(req.command) ?: return
+        _remoteActivitySignals.tryEmit(Unit)
+        val seekMs = req.seekPositionTicks?.let { Formatters.ticksToMs(it) }
+
+        if (_state.value.joined) {
+            when (action) {
+                RemotePlaystateAction.PAUSE -> {
+                    requestPause()
+                    return
+                }
+                RemotePlaystateAction.UNPAUSE -> {
+                    requestUnpause()
+                    return
+                }
+                RemotePlaystateAction.PLAY_PAUSE -> {
+                    requestTogglePlayPause()
+                    return
+                }
+                RemotePlaystateAction.SEEK -> {
+                    if (seekMs != null) {
+                        requestSeek(seekMs)
+                        return
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        _commands.tryEmit(
+            SyncPlayPlayerCommand.RemotePlaystate(
+                action = action,
+                seekPositionMs = seekMs,
+            ),
+        )
+    }
+
+    private fun handleRemoteGeneralCommand(cmd: JfRemoteGeneralCommand) {
+        _remoteActivitySignals.tryEmit(Unit)
+        when (cmd.name.trim().lowercase(Locale.US)) {
+            "setaudiostreamindex" -> {
+                val idx = cmd.arg("Index", "AudioStreamIndex")?.toIntOrNull() ?: return
+                _commands.tryEmit(SyncPlayPlayerCommand.RemoteSetAudioStream(idx))
+            }
+            "setsubtitlestreamindex" -> {
+                val idx = cmd.arg("Index", "SubtitleStreamIndex")?.toIntOrNull() ?: return
+                _commands.tryEmit(SyncPlayPlayerCommand.RemoteSetSubtitleStream(idx))
+            }
+            "setplaybackrate" -> {
+                val rate = cmd.arg("PlaybackRate", "Rate")?.toFloatOrNull() ?: return
+                _commands.tryEmit(SyncPlayPlayerCommand.RemoteSetPlaybackRate(rate.coerceIn(0.25f, 4.0f)))
+            }
+            "volumeup" -> _volumeCommands.tryEmit(RemoteVolumeCommand(RemoteVolumeAction.UP))
+            "volumedown" -> _volumeCommands.tryEmit(RemoteVolumeCommand(RemoteVolumeAction.DOWN))
+            "togglemute" -> _volumeCommands.tryEmit(RemoteVolumeCommand(RemoteVolumeAction.TOGGLE_MUTE))
+            "mute" -> _volumeCommands.tryEmit(RemoteVolumeCommand(RemoteVolumeAction.MUTE))
+            "unmute" -> _volumeCommands.tryEmit(RemoteVolumeCommand(RemoteVolumeAction.UNMUTE))
+            "setvolume" -> {
+                val lvl = cmd.arg("Volume", "VolumeLevel")?.toFloatOrNull()?.toInt()?.coerceIn(0, 100) ?: return
+                _volumeCommands.tryEmit(RemoteVolumeCommand(RemoteVolumeAction.SET, lvl))
+            }
+            "displaycontent" -> {
+                val itemId = cmd.arg("ItemId")?.trim()?.takeIf { it.isNotEmpty() } ?: return
+                _navigationEvents.tryEmit(SyncPlayNavigationEvent.OpenDetail(itemId))
+            }
+            "sendstring" -> {
+                if (!handleSyncPlayHandoffArgs(cmd)) {
+                    val str = cmd.arg("String")?.trim().orEmpty()
+                    if (str.isNotEmpty()) {
+                        emitToast(str)
+                    }
+                }
+            }
+            "displaymessage" -> {
+                if (!handleSyncPlayHandoffArgs(cmd)) {
+                    val header = cmd.arg("Header")?.trim().orEmpty()
+                    val text = cmd.arg("Text")?.trim().orEmpty()
+                    val formatted = when {
+                        header.isNotBlank() && text.isNotBlank() -> "$header · $text"
+                        text.isNotBlank() -> text
+                        else -> header
+                    }
+                    if (formatted.isNotBlank()) {
+                        emitToast(formatted)
+                    }
+                }
+            }
+            "syncplayjoin", "syncplayjoingroup", "joinsyncplay" -> {
+                val gid = cmd.arg("SyncPlayGroupId", "GroupId")?.trim().orEmpty()
+                if (gid.isNotEmpty()) joinGroup(gid)
+            }
+            "syncplaycreate", "createsyncplay" -> {
+                val itemId = cmd.arg("ItemId")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: currentLoadedItemId.takeIf { it.isNotBlank() }
+                val posMs = cmd.arg("StartPositionTicks")?.toLongOrNull()?.let { Formatters.ticksToMs(it) }
+                    ?: lastExoPositionMs
+                val groupName = cmd.arg("SyncPlayGroupName", "GroupName")
+                createGroup(initialItemId = itemId, positionMs = posMs, customGroupName = groupName)
+            }
+        }
+    }
+
+    /**
+     * Handles PC Control's Cast + SyncPlay handoff sent over Jellyfin's `SendString`
+     * (or `DisplayMessage`) `GeneralCommand`:
+     * - `Arguments["String"]` starting with `"syncplay:join:<groupId>"`, `"syncplay:create"`, or `"syncplay:leave"`
+     * - or explicit `Arguments["SyncPlayAction"]` = `"join"` / `"create"` / `"leave"`.
+     */
+    private fun handleSyncPlayHandoffArgs(cmd: JfRemoteGeneralCommand): Boolean {
+        val rawStr = cmd.arg("String", "Text")?.trim().orEmpty()
+        val header = cmd.arg("Header")?.trim().orEmpty()
+        val explicitAction = cmd.arg("SyncPlayAction")?.trim()?.lowercase(Locale.US).orEmpty()
+
+        val action: String
+        var groupId = cmd.arg("SyncPlayGroupId", "GroupId")?.trim().orEmpty()
+
+        when {
+            explicitAction in setOf("join", "create", "leave") -> {
+                action = explicitAction
+            }
+            rawStr.startsWith("syncplay:join:", ignoreCase = true) -> {
+                action = "join"
+                if (groupId.isEmpty()) {
+                    groupId = rawStr.substring("syncplay:join:".length).trim()
+                }
+            }
+            rawStr.equals("syncplay:create", ignoreCase = true) ||
+                rawStr.startsWith("syncplay:create:", ignoreCase = true) -> {
+                action = "create"
+            }
+            rawStr.equals("syncplay:leave", ignoreCase = true) -> {
+                action = "leave"
+            }
+            header.equals("SyncPlay:Join", ignoreCase = true) -> {
+                action = "join"
+                if (groupId.isEmpty()) groupId = rawStr
+            }
+            header.equals("SyncPlay:Create", ignoreCase = true) -> {
+                action = "create"
+            }
+            header.equals("SyncPlay:Leave", ignoreCase = true) -> {
+                action = "leave"
+            }
+            else -> return false
+        }
+
+        when (action) {
+            "join" -> {
+                if (groupId.isNotEmpty()) {
+                    joinGroup(groupId)
+                }
+            }
+            "create" -> {
+                val itemId = cmd.arg("ItemId")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: currentLoadedItemId.takeIf { it.isNotBlank() }
+                val startMs = cmd.arg("StartPositionTicks")?.toLongOrNull()?.let { Formatters.ticksToMs(it) }
+                    ?: lastExoPositionMs
+                val groupName = cmd.arg("SyncPlayGroupName", "GroupName")
+                if (_state.value.joined) {
+                    if (!itemId.isNullOrBlank()) {
+                        queueItemInGroup(itemId, startMs)
+                    }
+                } else {
+                    createGroup(
+                        initialItemId = itemId,
+                        positionMs = startMs,
+                        customGroupName = groupName,
+                    )
+                }
+            }
+            "leave" -> {
+                leaveGroup(disconnectSocket = false, showLeaveToast = true)
+            }
+        }
+        return true
     }
 
     private fun handlePlayQueue(queue: JfPlayQueueUpdate) {

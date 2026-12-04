@@ -1,6 +1,7 @@
 package com.neekhar.jellyfinprojectortv.syncplay
 
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.syncplay.RemotePlaystateAction
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayChipTone
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayClient
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayConnectionStatus
@@ -139,5 +140,42 @@ class SyncPlayProtocolTest {
         val matches = SyncPlayHelpers.matchingGroupsForItem(listOf(group), movie)
         assertEquals(listOf("g1"), matches.map { it.groupId })
         assertTrue(SyncPlayHelpers.matchingGroupsForItem(listOf(group), movie.copy(id = "other", name = "Other")).isEmpty())
+    }
+
+    @Test
+    fun `parses Jellyfin remote Play, Playstate, and GeneralCommand including PC Control SendString SyncPlay handoff`() {
+        val playRaw = """{"MessageType":"Play","Data":{"ItemIds":["abc123"],"StartPositionTicks":450000000,"PlayCommand":"PlayNow","AudioStreamIndex":1,"SubtitleStreamIndex":3,"MediaSourceId":"ms99"}}"""
+        val play = SyncPlayWireParser.parseWebSocketMessage(playRaw) as SyncPlayWsMessage.RemotePlay
+        assertEquals("abc123", play.request.targetItemId)
+        assertEquals(450_000_000L, play.request.startPositionTicks)
+        assertEquals(1, play.request.audioStreamIndex)
+        assertEquals(3, play.request.subtitleStreamIndex)
+        assertEquals("ms99", play.request.mediaSourceId)
+
+        val seekRaw = """{"MessageType":"Playstate","Data":{"Command":"Seek","SeekPositionTicks":900000000}}"""
+        val seek = SyncPlayWireParser.parseWebSocketMessage(seekRaw) as SyncPlayWsMessage.RemotePlaystate
+        assertEquals(RemotePlaystateAction.SEEK, RemotePlaystateAction.fromWire(seek.request.command))
+        assertEquals(900_000_000L, seek.request.seekPositionTicks)
+
+        val pauseRaw = """{"MessageType":"Playstate","Data":{"Command":"Pause"}}"""
+        val pause = SyncPlayWireParser.parseWebSocketMessage(pauseRaw) as SyncPlayWsMessage.RemotePlaystate
+        assertEquals(RemotePlaystateAction.PAUSE, RemotePlaystateAction.fromWire(pause.request.command))
+
+        val subCmdRaw = """{"MessageType":"GeneralCommand","Data":{"Name":"SetSubtitleStreamIndex","Arguments":{"Index":"4"}}}"""
+        val subCmd = SyncPlayWireParser.parseWebSocketMessage(subCmdRaw) as SyncPlayWsMessage.RemoteGeneralCommand
+        assertEquals("SetSubtitleStreamIndex", subCmd.command.name)
+        assertEquals("4", subCmd.command.arg("Index"))
+
+        val volCmdRaw = """{"MessageType":"GeneralCommand","Data":{"Name":"SetVolume","Arguments":{"Volume":75}}}"""
+        val volCmd = SyncPlayWireParser.parseWebSocketMessage(volCmdRaw) as SyncPlayWsMessage.RemoteGeneralCommand
+        assertEquals("75", volCmd.command.arg("Volume"))
+
+        val handoffRaw = """{"MessageType":"GeneralCommand","Data":{"Name":"SendString","Arguments":{"String":"syncplay:join:grp-42","SyncPlayAction":"join","SyncPlayGroupId":"grp-42","SyncPlayGroupName":"Watch Together","ItemId":"abc123","StartPositionTicks":"120000000"}}}"""
+        val handoff = SyncPlayWireParser.parseWebSocketMessage(handoffRaw) as SyncPlayWsMessage.RemoteGeneralCommand
+        assertEquals("SendString", handoff.command.name)
+        assertEquals("syncplay:join:grp-42", handoff.command.arg("String"))
+        assertEquals("join", handoff.command.arg("SyncPlayAction"))
+        assertEquals("grp-42", handoff.command.arg("SyncPlayGroupId"))
+        assertEquals("abc123", handoff.command.arg("ItemId"))
     }
 }

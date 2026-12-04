@@ -120,6 +120,93 @@ data class JfSendCommand(
     @SerialName("EmittedAt") val emittedAt: String = "",
 )
 
+// ------------------------------------------------------------------ Jellyfin Remote Control DTOs
+
+@Serializable
+data class JfRemotePlayRequest(
+    @SerialName("ItemIds") val itemIds: List<String> = emptyList(),
+    @SerialName("StartPositionTicks") val startPositionTicks: Long? = null,
+    @SerialName("PlayCommand") val playCommand: String = "PlayNow",
+    @SerialName("ControllingUserId") val controllingUserId: String? = null,
+    @SerialName("SubtitleStreamIndex") val subtitleStreamIndex: Int? = null,
+    @SerialName("AudioStreamIndex") val audioStreamIndex: Int? = null,
+    @SerialName("MediaSourceId") val mediaSourceId: String? = null,
+    @SerialName("StartIndex") val startIndex: Int? = null,
+    @SerialName("SyncPlayGroupId") val syncPlayGroupId: String? = null,
+    @SerialName("StartSyncPlay") val startSyncPlay: Boolean? = null,
+) {
+    val targetItemId: String?
+        get() {
+            val idx = startIndex ?: 0
+            return itemIds.getOrNull(idx)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: itemIds.firstOrNull { it.isNotBlank() }?.trim()
+        }
+}
+
+@Serializable
+data class JfRemotePlaystateRequest(
+    @SerialName("Command") val command: String = "",
+    @SerialName("SeekPositionTicks") val seekPositionTicks: Long? = null,
+    @SerialName("ControllingUserId") val controllingUserId: String? = null,
+)
+
+data class JfRemoteGeneralCommand(
+    val name: String = "",
+    val controllingUserId: String? = null,
+    val arguments: Map<String, String> = emptyMap(),
+) {
+    fun arg(vararg keys: String): String? {
+        for (k in keys) {
+            arguments[k]?.let { return it }
+            val matched = arguments.entries.firstOrNull { it.key.equals(k, ignoreCase = true) }?.value
+            if (matched != null) return matched
+        }
+        return null
+    }
+}
+
+enum class RemotePlaystateAction {
+    PAUSE,
+    UNPAUSE,
+    PLAY_PAUSE,
+    SEEK,
+    STOP,
+    NEXT_TRACK,
+    PREVIOUS_TRACK,
+    REWIND,
+    FAST_FORWARD,
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): RemotePlaystateAction? = when (raw?.trim()?.lowercase(Locale.US)) {
+            "pause" -> PAUSE
+            "unpause" -> UNPAUSE
+            "playpause" -> PLAY_PAUSE
+            "seek" -> SEEK
+            "stop" -> STOP
+            "nexttrack" -> NEXT_TRACK
+            "previoustrack" -> PREVIOUS_TRACK
+            "rewind" -> REWIND
+            "fastforward" -> FAST_FORWARD
+            else -> null
+        }
+    }
+}
+
+enum class RemoteVolumeAction {
+    UP,
+    DOWN,
+    TOGGLE_MUTE,
+    MUTE,
+    UNMUTE,
+    SET,
+}
+
+data class RemoteVolumeCommand(
+    val action: RemoteVolumeAction,
+    val level: Int? = null,
+)
+
 // ------------------------------------------------------------------ WebSocket parsed messages
 
 sealed interface SyncPlayWsMessage {
@@ -135,6 +222,9 @@ sealed interface SyncPlayWsMessage {
     data class NotInGroup(val groupId: String) : SyncPlayWsMessage
     data class GroupDoesNotExist(val groupId: String) : SyncPlayWsMessage
     data class LibraryAccessDenied(val groupId: String) : SyncPlayWsMessage
+    data class RemotePlay(val request: JfRemotePlayRequest) : SyncPlayWsMessage
+    data class RemotePlaystate(val request: JfRemotePlaystateRequest) : SyncPlayWsMessage
+    data class RemoteGeneralCommand(val command: JfRemoteGeneralCommand) : SyncPlayWsMessage
 }
 
 object SyncPlayWireParser {
@@ -162,8 +252,43 @@ object SyncPlayWireParser {
                 SyncPlayWsMessage.Command(cmd)
             }
             "SyncPlayGroupUpdate" -> parseGroupUpdate(root["Data"] as? JsonObject ?: return null)
+            "Play" -> {
+                val dataEl = root["Data"] ?: return null
+                val req = runCatching {
+                    json.decodeFromJsonElement(JfRemotePlayRequest.serializer(), dataEl)
+                }.getOrNull() ?: return null
+                SyncPlayWsMessage.RemotePlay(req)
+            }
+            "Playstate" -> {
+                val dataEl = root["Data"] ?: return null
+                val req = runCatching {
+                    json.decodeFromJsonElement(JfRemotePlaystateRequest.serializer(), dataEl)
+                }.getOrNull() ?: return null
+                SyncPlayWsMessage.RemotePlaystate(req)
+            }
+            "GeneralCommand" -> parseGeneralCommand(root["Data"] as? JsonObject ?: return null)
             else -> null
         }
+    }
+
+    private fun parseGeneralCommand(dataObj: JsonObject): SyncPlayWsMessage? {
+        val name = dataObj["Name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (name.isEmpty()) return null
+        val controllingUserId = dataObj["ControllingUserId"]?.jsonPrimitive?.contentOrNull?.trim()
+        val argsObj = dataObj["Arguments"] as? JsonObject
+        val args = buildMap {
+            argsObj?.forEach { (k, v) ->
+                val str = (v as? JsonPrimitive)?.contentOrNull
+                if (str != null) put(k, str)
+            }
+        }
+        return SyncPlayWsMessage.RemoteGeneralCommand(
+            JfRemoteGeneralCommand(
+                name = name,
+                controllingUserId = controllingUserId,
+                arguments = args,
+            ),
+        )
     }
 
     private fun parseGroupUpdate(dataObj: JsonObject): SyncPlayWsMessage? {
@@ -300,6 +425,9 @@ sealed interface SyncPlayPlayerCommand {
         val jellyfinItemId: String,
         val startPositionMs: Long,
         val autoPlay: Boolean = false,
+        val mediaSourceId: String? = null,
+        val audioStreamIndex: Int? = null,
+        val subtitleStreamIndex: Int? = null,
     ) : SyncPlayPlayerCommand
 
     data class ScheduleUnpause(
@@ -322,12 +450,37 @@ sealed interface SyncPlayPlayerCommand {
     data class SetDriftSpeed(
         val speed: Float,
     ) : SyncPlayPlayerCommand
+
+    data class RemotePlaystate(
+        val action: RemotePlaystateAction,
+        val seekPositionMs: Long? = null,
+    ) : SyncPlayPlayerCommand
+
+    data class RemoteSetAudioStream(
+        val streamIndex: Int,
+    ) : SyncPlayPlayerCommand
+
+    data class RemoteSetSubtitleStream(
+        val streamIndex: Int,
+    ) : SyncPlayPlayerCommand
+
+    data class RemoteSetPlaybackRate(
+        val rate: Float,
+    ) : SyncPlayPlayerCommand
 }
 
 sealed interface SyncPlayNavigationEvent {
     data class OpenPlayer(
         val itemId: String,
         val startPositionMs: Long,
+        val autoPlay: Boolean = false,
+        val mediaSourceId: String? = null,
+        val audioStreamIndex: Int? = null,
+        val subtitleStreamIndex: Int? = null,
+    ) : SyncPlayNavigationEvent
+
+    data class OpenDetail(
+        val itemId: String,
     ) : SyncPlayNavigationEvent
 }
 

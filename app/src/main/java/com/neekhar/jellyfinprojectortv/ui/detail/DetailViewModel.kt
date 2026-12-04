@@ -16,6 +16,7 @@ data class DetailUiState(
     val loading: Boolean = true,
     val error: String? = null,
     val item: MediaItem? = null,
+    val selectedMediaSourceId: String? = null,
     val seasons: List<MediaItem> = emptyList(),
     val selectedSeasonId: String? = null,
     val episodes: List<MediaItem> = emptyList(),
@@ -37,6 +38,14 @@ data class DetailUiState(
                 ?: pool.firstOrNull { ep -> !ep.played }
                 ?: pool.firstOrNull()
         }
+
+    fun resolvedMediaSourceId(playable: MediaItem): String? {
+        if (playable.mediaSources.isEmpty()) return null
+        val chosen = selectedMediaSourceId?.takeIf { sid ->
+            playable.mediaSources.any { it.id.equals(sid, ignoreCase = true) }
+        }
+        return chosen ?: playable.mediaSources.firstOrNull()?.id
+    }
 }
 
 class DetailViewModel(
@@ -103,6 +112,10 @@ class DetailViewModel(
                 )
             }
         }
+    }
+
+    fun selectMediaSource(sourceId: String) {
+        _uiState.update { it.copy(selectedMediaSourceId = sourceId) }
     }
 
     fun selectSeason(seasonId: String) {

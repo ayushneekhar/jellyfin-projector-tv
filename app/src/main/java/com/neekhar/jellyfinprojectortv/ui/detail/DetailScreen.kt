@@ -67,8 +67,8 @@ fun DetailScreen(
     viewModel: DetailViewModel,
     syncPlayState: SyncPlayUiState,
     onBack: () -> Unit,
-    onPlay: (item: MediaItem, startPositionMs: Long) -> Unit,
-    onStartSyncPlayWithItem: (item: MediaItem, startPositionMs: Long) -> Unit,
+    onPlay: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit,
+    onStartSyncPlayWithItem: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit,
     onJoinSyncPlayGroup: (groupId: String) -> Unit,
     onOpenSyncPlayPanel: () -> Unit,
     modifier: Modifier = Modifier,
@@ -246,15 +246,21 @@ fun DetailScreen(
                                     )
                                 }
 
-                                // Genres & Tech specs pills
+                                // Genres & Tech specs pills (reflects selected version when multi-version)
+                                val selectedSourceId = playable?.let { state.resolvedMediaSourceId(it) }
+                                val activeSpecItem = if (playable != null && selectedSourceId != null) {
+                                    playable.withMediaSource(selectedSourceId)
+                                } else {
+                                    item
+                                }
                                 val badges = buildList {
-                                    Formatters.formatResolution(item.width, item.height)
+                                    Formatters.formatResolution(activeSpecItem.width, activeSpecItem.height)
                                         .takeIf { it.isNotEmpty() }?.let { add(it) }
-                                    item.videoCodec?.uppercase(Locale.US)
+                                    activeSpecItem.videoCodec?.uppercase(Locale.US)
                                         ?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                    item.audioCodec?.uppercase(Locale.US)
+                                    activeSpecItem.audioCodec?.uppercase(Locale.US)
                                         ?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                    item.container?.uppercase(Locale.US)
+                                    activeSpecItem.container?.uppercase(Locale.US)
                                         ?.takeIf { it.isNotBlank() }?.let { add(it) }
                                     addAll(item.genres.take(3))
                                 }
@@ -290,6 +296,29 @@ fun DetailScreen(
                                     )
                                 }
 
+                                // Multi-version (MediaSources) selector when item has >1 source
+                                if (playable != null && playable.mediaSources.size > 1) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Version",
+                                            color = TvColors.textDim,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            items(playable.mediaSources, key = { it.id }) { src ->
+                                                val isChosen = src.id.equals(selectedSourceId, ignoreCase = true)
+                                                TvNavPill(
+                                                    label = src.label,
+                                                    selected = isChosen,
+                                                    highlightAccent = isChosen,
+                                                    onClick = { viewModel.selectMediaSource(src.id) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Spacer(Modifier.height(4.dp))
 
                                 // Action buttons
@@ -315,7 +344,7 @@ fun DetailScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                         TvButton(
                                             label = playLabel,
-                                            onClick = { onPlay(playable, resumeMs) },
+                                            onClick = { onPlay(playable, resumeMs, selectedSourceId) },
                                             variant = TvButtonVariant.Primary,
                                             icon = Icons.Rounded.PlayArrow,
                                             modifier = Modifier.focusRequester(playFocus),
@@ -324,7 +353,7 @@ fun DetailScreen(
                                         if (resumeMs > 0L && !playable.played) {
                                             TvButton(
                                                 label = "From Start",
-                                                onClick = { onPlay(playable, 0L) },
+                                                onClick = { onPlay(playable, 0L, selectedSourceId) },
                                                 variant = TvButtonVariant.Secondary,
                                                 icon = Icons.Rounded.Replay,
                                             )
@@ -335,7 +364,7 @@ fun DetailScreen(
                                             syncPlayState.joined -> {
                                                 TvButton(
                                                     label = "Play in SyncPlay",
-                                                    onClick = { onStartSyncPlayWithItem(playable, resumeMs) },
+                                                    onClick = { onStartSyncPlayWithItem(playable, resumeMs, selectedSourceId) },
                                                     variant = TvButtonVariant.Secondary,
                                                     icon = Icons.Rounded.Group,
                                                 )
@@ -351,7 +380,7 @@ fun DetailScreen(
                                             else -> {
                                                 TvButton(
                                                     label = "Watch Together",
-                                                    onClick = { onStartSyncPlayWithItem(playable, resumeMs) },
+                                                    onClick = { onStartSyncPlayWithItem(playable, resumeMs, selectedSourceId) },
                                                     variant = TvButtonVariant.Secondary,
                                                     icon = Icons.Rounded.Group,
                                                 )
@@ -400,7 +429,7 @@ fun DetailScreen(
                                 episode = ep,
                                 onClick = {
                                     val pos = if (ep.played) 0L else Formatters.ticksToMs(ep.playbackPositionTicks)
-                                    onPlay(ep, pos)
+                                    onPlay(ep, pos, ep.mediaSources.firstOrNull()?.id)
                                 },
                             )
                         }

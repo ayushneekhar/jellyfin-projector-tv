@@ -1,15 +1,23 @@
 package com.neekhar.jellyfinprojectortv.ui.player
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
+import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
+import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfPlaybackProgressRequest
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfPlaybackStartRequest
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfPlaybackStopRequest
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaChapter
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
-import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaStreamInfo
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegment
+import com.neekhar.jellyfinprojectortv.data.jellyfin.RemoteSubtitleResult
+import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayManager
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayPlayerCommand
 import kotlinx.coroutines.CoroutineScope
@@ -24,13 +32,31 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 enum class PlayerDrawer {
     NONE,
     AUDIO,
     SUBTITLES,
+    SUBTITLE_SEARCH,
+    CHAPTERS,
+    VERSIONS,
     SYNCPLAY,
+}
+
+enum class AspectMode(val label: String) {
+    FIT("Fit"),
+    FILL("Fill"),
+    ZOOM("Zoom"),
+    ;
+
+    fun next(): AspectMode = when (this) {
+        FIT -> FILL
+        FILL -> ZOOM
+        ZOOM -> FIT
+    }
 }
 
 data class PlayerAudioTrack(
@@ -46,11 +72,13 @@ data class PlayerSubtitleTrack(
     val streamIndex: Int,
     val label: String,
     val language: String,
+    val codec: String,
     val deliveryUri: String,
     val isExternal: Boolean,
     val isDefault: Boolean,
     val isForced: Boolean,
     val isTextSubtitle: Boolean,
+    val isBitmapSubtitle: Boolean = false,
 )
 
 data class PlayerUiState(
@@ -69,10 +97,27 @@ data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = true,
     val isEnded: Boolean = false,
+    val playbackRate: Float = 1.0f,
+    val aspectMode: AspectMode = AspectMode.FIT,
     val audioTracks: List<PlayerAudioTrack> = emptyList(),
     val selectedAudioIndex: Int? = null,
     val subtitleTracks: List<PlayerSubtitleTrack> = emptyList(),
     val selectedSubtitleId: String? = null,
+    val subtitleOffsetMs: Long = 0L,
+    val shiftedSubtitleUri: String? = null,
+    val shiftedSubtitleTrackId: String? = null,
+    val applyingSubtitleOffset: Boolean = false,
+    val playerPrefs: PlayerPreferences = PlayerPreferences(),
+    val segments: List<MediaSegment> = emptyList(),
+    val dismissedSegmentStarts: Set<Long> = emptySet(),
+    val chapters: List<MediaChapter> = emptyList(),
+    val trickplay: TrickplayInfo? = null,
+    val remoteSubSearchLang: String = "eng",
+    val remoteSubSearching: Boolean = false,
+    val remoteSubResults: List<RemoteSubtitleResult> = emptyList(),
+    val remoteSubError: String? = null,
+    val downloadingRemoteSubId: String? = null,
+    val previousEpisode: MediaItem? = null,
     val nextEpisode: MediaItem? = null,
     val nextEpisodeDismissed: Boolean = false,
     val nextEpisodeCountdownSec: Int? = null,
@@ -80,6 +125,47 @@ data class PlayerUiState(
     val activeDrawer: PlayerDrawer = PlayerDrawer.NONE,
     val toastMessage: String? = null,
 ) {
+    val activeSegment: MediaSegment?
+        get() {
+            val pos = currentPositionMs
+            return segments.firstOrNull { seg ->
+                seg.startMs !in dismissedSegmentStarts &&
+                    pos >= seg.startMs &&
+                    pos < (seg.endMs - 500L)
+            }
+        }
+
+    val activeChapterIndex: Int
+        get() {
+            if (chapters.isEmpty()) return -1
+            val pos = currentPositionMs
+            var idx = -1
+            for (i in chapters.indices) {
+                if (chapters[i].startMs <= pos + 500L) {
+                    idx = i
+                } else {
+                    break
+                }
+            }
+            return idx
+        }
+
+    fun chapterTitleAt(positionMs: Long): String? {
+        if (chapters.isEmpty()) return null
+        var title: String? = null
+        for (ch in chapters) {
+            if (ch.startMs <= positionMs + 500L) {
+                title = ch.name
+            } else {
+                break
+            }
+        }
+        return title
+    }
+
+    val selectedSubtitleTrack: PlayerSubtitleTrack?
+        get() = subtitleTracks.firstOrNull { it.id == selectedSubtitleId }
+
     val showNextEpisodeCard: Boolean
         get() {
             if (nextEpisode == null || nextEpisodeDismissed) return false
@@ -92,9 +178,14 @@ data class PlayerUiState(
 class PlayerViewModel(
     private val jellyfinApi: JellyfinApiClient,
     val syncPlayManager: SyncPlayManager,
+    private val sessionStore: SessionStore,
+    private val cacheDir: File,
     initialItemId: String,
     initialStartPositionMs: Long,
     initialAutoPlay: Boolean,
+    initialMediaSourceId: String? = null,
+    initialAudioStreamIndex: Int? = null,
+    initialSubtitleStreamIndex: Int? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PlayerUiState())
@@ -104,6 +195,7 @@ class PlayerViewModel(
     private var progressJob: Job? = null
     private var nextEpCountdownJob: Job? = null
     private var toastJob: Job? = null
+    private var subOffsetJob: Job? = null
 
     private var startedReported = false
     private var hlsFallbackAttempted = false
@@ -111,20 +203,69 @@ class PlayerViewModel(
     private var hasStartedOrSeeked = false
     private var stopReportedForSessionId: String = ""
 
+    @Volatile
+    private var lastVolumeLevel: Int? = null
+
+    @Volatile
+    private var lastIsMuted: Boolean = false
+
+    // Raw VTT cache keyed by "<itemId>:<mediaSourceId>:<streamIndex>" for instant subtitle offset shifts
+    private val rawVttCache = mutableMapOf<String, String>()
+
     companion object {
         private val reportingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private const val PROGRESS_INTERVAL_MS = 10_000L
+        private val IMAGE_SUBTITLE_CODECS = setOf(
+            "pgssub",
+            "hdmv_pgs_subtitle",
+            "dvdsub",
+            "dvd_subtitle",
+            "vobsub",
+            "dvbsub",
+            "dvb_subtitle",
+        )
+        private val TEXT_SUBTITLE_CODECS = setOf(
+            "subrip",
+            "srt",
+            "webvtt",
+            "vtt",
+            "ass",
+            "ssa",
+            "mov_text",
+            "tx3g",
+            "text",
+        )
     }
 
     init {
         viewModelScope.launch {
+            sessionStore.playerPrefsFlow.collect { prefs ->
+                _uiState.update { it.copy(playerPrefs = prefs) }
+            }
+        }
+        viewModelScope.launch {
             syncPlayManager.commands.collect { cmd ->
-                if (cmd is SyncPlayPlayerCommand.SwitchItem) {
-                    loadItem(
-                        itemId = cmd.jellyfinItemId,
-                        overrideStartMs = cmd.startPositionMs,
-                        autoPlayOnLoad = cmd.autoPlay,
-                    )
+                when (cmd) {
+                    is SyncPlayPlayerCommand.SwitchItem -> {
+                        loadItem(
+                            itemId = cmd.jellyfinItemId,
+                            overrideStartMs = cmd.startPositionMs,
+                            autoPlayOnLoad = cmd.autoPlay,
+                            preferredMediaSourceId = cmd.mediaSourceId,
+                            preferredAudioStreamIndex = cmd.audioStreamIndex,
+                            preferredSubtitleStreamIndex = cmd.subtitleStreamIndex,
+                        )
+                    }
+                    is SyncPlayPlayerCommand.RemoteSetAudioStream -> {
+                        selectAudioTrack(cmd.streamIndex)
+                    }
+                    is SyncPlayPlayerCommand.RemoteSetSubtitleStream -> {
+                        handleRemoteSubtitleSelection(cmd.streamIndex)
+                    }
+                    is SyncPlayPlayerCommand.RemoteSetPlaybackRate -> {
+                        setPlaybackRate(cmd.rate)
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -137,24 +278,37 @@ class PlayerViewModel(
             itemId = initialItemId,
             overrideStartMs = initialStartPositionMs.takeIf { it >= 0L },
             autoPlayOnLoad = initialAutoPlay,
+            preferredMediaSourceId = initialMediaSourceId,
+            preferredAudioStreamIndex = initialAudioStreamIndex,
+            preferredSubtitleStreamIndex = initialSubtitleStreamIndex,
         )
+    }
+
+    fun updateDeviceAudioState(volumeLevel: Int?, isMuted: Boolean) {
+        lastVolumeLevel = volumeLevel
+        lastIsMuted = isMuted
     }
 
     fun loadItem(
         itemId: String,
         overrideStartMs: Long? = null,
         autoPlayOnLoad: Boolean = true,
+        preferredMediaSourceId: String? = null,
+        preferredAudioStreamIndex: Int? = null,
+        preferredSubtitleStreamIndex: Int? = null,
     ) {
         reportStopSync()
         loadJob?.cancel()
         progressJob?.cancel()
         nextEpCountdownJob?.cancel()
+        subOffsetJob?.cancel()
 
         startedReported = false
         hlsFallbackAttempted = false
         pendingInitialSeekMs = 0L
         hasStartedOrSeeked = false
         stopReportedForSessionId = ""
+        rawVttCache.clear()
 
         loadJob = viewModelScope.launch {
             _uiState.update {
@@ -162,6 +316,17 @@ class PlayerViewModel(
                     loading = true,
                     error = null,
                     isEnded = false,
+                    segments = emptyList(),
+                    dismissedSegmentStarts = emptySet(),
+                    chapters = emptyList(),
+                    trickplay = null,
+                    subtitleOffsetMs = 0L,
+                    shiftedSubtitleUri = null,
+                    shiftedSubtitleTrackId = null,
+                    applyingSubtitleOffset = false,
+                    remoteSubResults = emptyList(),
+                    remoteSubError = null,
+                    previousEpisode = null,
                     nextEpisode = null,
                     nextEpisodeDismissed = false,
                     nextEpisodeCountdownSec = null,
@@ -174,39 +339,26 @@ class PlayerViewModel(
                     _uiState.update { it.copy(loading = false, error = res.message) }
                 }
                 is JfResult.Ok -> {
-                    val item = res.data
+                    val item = res.data.withMediaSource(preferredMediaSourceId)
                     val playSessionId = UUID.randomUUID().toString().replace("-", "")
                     val startMs = overrideStartMs?.coerceAtLeast(0L)
                         ?: if (item.played) 0L else Formatters.ticksToMs(item.playbackPositionTicks)
                     val durationMs = Formatters.ticksToMs(item.runtimeTicks)
 
-                    val audioTracks = item.audioStreams.map { s ->
-                        PlayerAudioTrack(
-                            streamIndex = s.index,
-                            label = s.label,
-                            language = s.language,
-                            codec = s.codec,
-                            isDefault = s.isDefault,
-                        )
-                    }
-                    val defaultAudio = audioTracks.firstOrNull { it.isDefault } ?: audioTracks.firstOrNull()
+                    val audioTracks = buildAudioTracks(item)
+                    val selectedAudio = preferredAudioStreamIndex?.takeIf { idx ->
+                        audioTracks.any { it.streamIndex == idx }
+                    } ?: audioTracks.firstOrNull { it.isDefault }?.streamIndex
+                        ?: audioTracks.firstOrNull()?.streamIndex
 
-                    val subtitleTracks = item.subtitleStreams
-                        .filter { it.isTextSubtitle || it.isExternal || isLikelyTextCodec(it.codec) }
-                        .map { s ->
-                            PlayerSubtitleTrack(
-                                id = "sub:${s.index}",
-                                streamIndex = s.index,
-                                label = s.label,
-                                language = s.language,
-                                deliveryUri = jellyfinApi.subtitleVttUrl(item.id, item.mediaSourceId, s),
-                                isExternal = s.isExternal,
-                                isDefault = s.isDefault,
-                                isForced = s.isForced,
-                                isTextSubtitle = s.isTextSubtitle || isLikelyTextCodec(s.codec),
-                            )
-                        }
-                    val defaultSub = subtitleTracks.firstOrNull { it.isDefault }?.id
+                    val subtitleTracks = buildSubtitleTracks(item)
+                    val selectedSubId = when {
+                        preferredSubtitleStreamIndex != null && preferredSubtitleStreamIndex < 0 -> null
+                        preferredSubtitleStreamIndex != null ->
+                            subtitleTracks.firstOrNull { it.streamIndex == preferredSubtitleStreamIndex }?.id
+                                ?: subtitleTracks.firstOrNull { it.isDefault }?.id
+                        else -> subtitleTracks.firstOrNull { it.isDefault }?.id
+                    }
 
                     val directUrl = jellyfinApi.directPlayUrl(item.id, item.mediaSourceId)
                     pendingInitialSeekMs = startMs
@@ -226,23 +378,81 @@ class PlayerViewModel(
                             currentPositionMs = startMs,
                             durationMs = durationMs,
                             audioTracks = audioTracks,
-                            selectedAudioIndex = defaultAudio?.streamIndex,
+                            selectedAudioIndex = selectedAudio,
                             subtitleTracks = subtitleTracks,
-                            selectedSubtitleId = defaultSub,
+                            selectedSubtitleId = selectedSubId,
+                            chapters = item.chapters,
+                            trickplay = item.trickplay,
                             isBuffering = true,
                         )
                     }
 
                     startPeriodicProgressReporting()
+                    fetchMediaSegments(item.id)
                     if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
-                        fetchNextEpisode(item)
+                        fetchAdjacentEpisodes(item)
                     }
                 }
             }
         }
     }
 
-    private fun fetchNextEpisode(currentEp: MediaItem) {
+    private fun buildAudioTracks(item: MediaItem): List<PlayerAudioTrack> =
+        item.audioStreams.map { s ->
+            PlayerAudioTrack(
+                streamIndex = s.index,
+                label = s.label,
+                language = s.language,
+                codec = s.codec,
+                isDefault = s.isDefault,
+            )
+        }
+
+    private fun buildSubtitleTracks(item: MediaItem): List<PlayerSubtitleTrack> =
+        item.subtitleStreams.map { s ->
+            val codecLower = s.codec.trim().lowercase(Locale.US)
+            val isBitmap = codecLower in IMAGE_SUBTITLE_CODECS ||
+                (!s.isTextSubtitle && !s.isExternal && codecLower !in TEXT_SUBTITLE_CODECS && codecLower.isNotEmpty())
+            val isText = !isBitmap
+            val baseLabel = s.label
+            val decoratedLabel = if (isBitmap && !baseLabel.contains("PGS", ignoreCase = true) &&
+                !baseLabel.contains("VOB", ignoreCase = true) && !baseLabel.contains("DVD", ignoreCase = true)
+            ) {
+                val tag = when {
+                    codecLower.contains("pgs") -> "PGS"
+                    codecLower.contains("vob") || codecLower.contains("dvd") -> "VobSub"
+                    codecLower.contains("dvb") -> "DVB"
+                    else -> codecLower.uppercase(Locale.US)
+                }
+                "$baseLabel · $tag"
+            } else {
+                baseLabel
+            }
+            PlayerSubtitleTrack(
+                id = "sub:${s.index}",
+                streamIndex = s.index,
+                label = decoratedLabel,
+                language = s.language,
+                codec = s.codec,
+                deliveryUri = if (isText) jellyfinApi.subtitleVttUrl(item.id, item.mediaSourceId, s) else "",
+                isExternal = s.isExternal,
+                isDefault = s.isDefault,
+                isForced = s.isForced,
+                isTextSubtitle = isText,
+                isBitmapSubtitle = isBitmap,
+            )
+        }
+
+    private fun fetchMediaSegments(itemId: String) {
+        viewModelScope.launch {
+            val segments = runCatching { jellyfinApi.getMediaSegments(itemId) }.getOrDefault(emptyList())
+            if (_uiState.value.item?.id == itemId && segments.isNotEmpty()) {
+                _uiState.update { it.copy(segments = segments) }
+            }
+        }
+    }
+
+    private fun fetchAdjacentEpisodes(currentEp: MediaItem) {
         val seriesId = currentEp.seriesId ?: return
         viewModelScope.launch {
             val res = jellyfinApi.getEpisodes(seriesId)
@@ -256,8 +466,60 @@ class PlayerViewModel(
                 ),
             )
             val idx = sorted.indexOfFirst { it.id.equals(currentEp.id, ignoreCase = true) }
+            val prev = if (idx > 0) sorted[idx - 1] else null
             val next = if (idx >= 0 && idx + 1 < sorted.size) sorted[idx + 1] else null
-            _uiState.update { it.copy(nextEpisode = next) }
+            _uiState.update { it.copy(previousEpisode = prev, nextEpisode = next) }
+        }
+    }
+
+    // ------------------------------------------------------------------ Stream / Version / Mode Controls
+
+    fun selectMediaSource(mediaSourceId: String) {
+        val st = _uiState.value
+        val curItem = st.item ?: return
+        if (curItem.mediaSourceId.equals(mediaSourceId, ignoreCase = true)) {
+            closeDrawer()
+            return
+        }
+        val switched = curItem.withMediaSource(mediaSourceId)
+        val oldSession = st.playSessionId
+        val wasHls = st.isHls
+        val newSessionId = UUID.randomUUID().toString().replace("-", "")
+        val audioTracks = buildAudioTracks(switched)
+        val defaultAudio = audioTracks.firstOrNull { it.isDefault }?.streamIndex
+            ?: audioTracks.firstOrNull()?.streamIndex
+        val subtitleTracks = buildSubtitleTracks(switched)
+        val defaultSub = subtitleTracks.firstOrNull { it.isDefault }?.id
+        val directUrl = jellyfinApi.directPlayUrl(switched.id, switched.mediaSourceId)
+
+        if (wasHls) {
+            reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
+        }
+        hlsFallbackAttempted = false
+        rawVttCache.clear()
+        val chosenSource = switched.mediaSources.firstOrNull { it.id == switched.mediaSourceId }
+        showToast("Version: ${chosenSource?.label ?: switched.mediaSourceId}")
+
+        _uiState.update { cur ->
+            cur.copy(
+                item = switched,
+                playSessionId = newSessionId,
+                streamUrl = directUrl,
+                isHls = false,
+                streamVersion = cur.streamVersion + 1,
+                startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                audioTracks = audioTracks,
+                selectedAudioIndex = defaultAudio,
+                subtitleTracks = subtitleTracks,
+                selectedSubtitleId = defaultSub,
+                subtitleOffsetMs = 0L,
+                shiftedSubtitleUri = null,
+                shiftedSubtitleTrackId = null,
+                isBuffering = true,
+                activeDrawer = PlayerDrawer.NONE,
+                error = null,
+            )
         }
     }
 
@@ -312,6 +574,22 @@ class PlayerViewModel(
         }
     }
 
+    fun cycleAspectMode() {
+        val next = _uiState.value.aspectMode.next()
+        _uiState.update { it.copy(aspectMode = next) }
+        showToast("Aspect: ${next.label}")
+    }
+
+    fun setPlaybackRate(rate: Float) {
+        val clamped = rate.coerceIn(0.5f, 2.0f)
+        _uiState.update { it.copy(playbackRate = clamped) }
+        val fmt = if (clamped == clamped.toInt().toFloat()) "${clamped.toInt()}x" else "${clamped}x"
+        showToast("Speed $fmt")
+        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+    }
+
+    // ------------------------------------------------------------------ Audio Track, Boost & Delay
+
     fun selectAudioTrack(streamIndex: Int) {
         val st = _uiState.value
         val item = st.item ?: return
@@ -344,11 +622,295 @@ class PlayerViewModel(
             _uiState.update { it.copy(selectedAudioIndex = streamIndex, activeDrawer = PlayerDrawer.NONE) }
         }
         showToast("Audio track updated")
+        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
     }
 
-    fun selectSubtitleTrack(subtitleId: String?) {
-        _uiState.update { it.copy(selectedSubtitleId = subtitleId, activeDrawer = PlayerDrawer.NONE) }
+    fun setAudioBoostMode(mode: AudioBoostMode) {
+        val updated = _uiState.value.playerPrefs.copy(audioBoostMode = mode)
+        _uiState.update { it.copy(playerPrefs = updated) }
+        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        showToast("Audio boost: ${mode.label}")
+    }
+
+    fun adjustAudioDelay(deltaMs: Long) {
+        val cur = _uiState.value.playerPrefs.audioDelayMs
+        val next = (cur + deltaMs).coerceIn(-500L, 500L)
+        if (next == cur) return
+        val updated = _uiState.value.playerPrefs.copy(audioDelayMs = next)
+        _uiState.update { it.copy(playerPrefs = updated) }
+        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        val sign = if (next > 0) "+" else ""
+        showToast("Audio delay: ${sign}${next} ms")
+    }
+
+    fun resetAudioDelay() {
+        val updated = _uiState.value.playerPrefs.copy(audioDelayMs = 0L)
+        _uiState.update { it.copy(playerPrefs = updated) }
+        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        showToast("Audio delay reset")
+    }
+
+    // ------------------------------------------------------------------ Subtitles, Styling, Offset & Remote Search
+
+    fun selectSubtitleTrack(subtitleId: String?, closeAfter: Boolean = true) {
+        subOffsetJob?.cancel()
+        _uiState.update { cur ->
+            val trackChanged = cur.selectedSubtitleId != subtitleId
+            cur.copy(
+                selectedSubtitleId = subtitleId,
+                subtitleOffsetMs = if (trackChanged) 0L else cur.subtitleOffsetMs,
+                shiftedSubtitleUri = if (trackChanged) null else cur.shiftedSubtitleUri,
+                shiftedSubtitleTrackId = if (trackChanged) null else cur.shiftedSubtitleTrackId,
+                activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
+            )
+        }
         showToast(if (subtitleId == null) "Subtitles off" else "Subtitles updated")
+        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+    }
+
+    private fun handleRemoteSubtitleSelection(streamIndex: Int) {
+        if (streamIndex < 0) {
+            selectSubtitleTrack(null, closeAfter = false)
+            return
+        }
+        val existing = _uiState.value.subtitleTracks.firstOrNull { it.streamIndex == streamIndex }
+        if (existing != null) {
+            selectSubtitleTrack(existing.id, closeAfter = false)
+            return
+        }
+        // Newly added subtitle from remote device — refresh item metadata and reload with the new track
+        val item = _uiState.value.item ?: return
+        viewModelScope.launch {
+            val refreshed = (jellyfinApi.getItem(item.id) as? JfResult.Ok)?.data
+                ?.withMediaSource(item.mediaSourceId)
+                ?: return@launch
+            val tracks = buildSubtitleTracks(refreshed)
+            val target = tracks.firstOrNull { it.streamIndex == streamIndex } ?: return@launch
+            _uiState.update { cur ->
+                cur.copy(
+                    item = refreshed,
+                    subtitleTracks = tracks,
+                    selectedSubtitleId = target.id,
+                    streamVersion = cur.streamVersion + 1,
+                    startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                    autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                )
+            }
+            showToast("Subtitles: ${target.label}")
+        }
+    }
+
+    fun setSubtitleSizeScale(scale: Float) {
+        val updated = _uiState.value.playerPrefs.copy(subtitleSizeScale = scale.coerceIn(0.65f, 1.6f))
+        _uiState.update { it.copy(playerPrefs = updated) }
+        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+    }
+
+    fun setSubtitleBgStyle(style: SubtitleBgStyle) {
+        val updated = _uiState.value.playerPrefs.copy(subtitleBgStyle = style)
+        _uiState.update { it.copy(playerPrefs = updated) }
+        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+    }
+
+    fun setSubtitleBottomMarginPct(pct: Int) {
+        val updated = _uiState.value.playerPrefs.copy(subtitleBottomMarginPct = pct.coerceIn(2, 24))
+        _uiState.update { it.copy(playerPrefs = updated) }
+        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+    }
+
+    fun adjustSubtitleOffset(deltaMs: Long) {
+        val st = _uiState.value
+        val track = st.selectedSubtitleTrack
+        if (track == null) {
+            showToast("Select a subtitle track first")
+            return
+        }
+        if (track.isBitmapSubtitle || track.deliveryUri.isBlank()) {
+            showToast("Offset applies to text subtitles")
+            return
+        }
+        val next = (st.subtitleOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)
+        if (next == st.subtitleOffsetMs) return
+        applySubtitleOffsetDebounced(track, next)
+    }
+
+    fun resetSubtitleOffset() {
+        val st = _uiState.value
+        val track = st.selectedSubtitleTrack
+        if (st.subtitleOffsetMs == 0L) return
+        if (track == null || track.isBitmapSubtitle) {
+            _uiState.update {
+                it.copy(subtitleOffsetMs = 0L, shiftedSubtitleUri = null, shiftedSubtitleTrackId = null)
+            }
+            return
+        }
+        applySubtitleOffsetDebounced(track, 0L)
+    }
+
+    private fun applySubtitleOffsetDebounced(track: PlayerSubtitleTrack, targetOffsetMs: Long) {
+        _uiState.update { it.copy(subtitleOffsetMs = targetOffsetMs) }
+        subOffsetJob?.cancel()
+        subOffsetJob = viewModelScope.launch {
+            delay(380L)
+            val st = _uiState.value
+            val item = st.item ?: return@launch
+            if (targetOffsetMs == 0L) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        shiftedSubtitleUri = null,
+                        shiftedSubtitleTrackId = null,
+                        applyingSubtitleOffset = false,
+                        streamVersion = cur.streamVersion + 1,
+                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                    )
+                }
+                showToast("Subtitle offset reset")
+                return@launch
+            }
+
+            _uiState.update { it.copy(applyingSubtitleOffset = true) }
+            val cacheKey = "${item.id}:${item.mediaSourceId}:${track.streamIndex}"
+            val rawVtt = rawVttCache[cacheKey] ?: when (val fetched = jellyfinApi.fetchSubtitleVttText(track.deliveryUri)) {
+                is JfResult.Ok -> fetched.data.also { rawVttCache[cacheKey] = it }
+                is JfResult.Err -> {
+                    _uiState.update { it.copy(applyingSubtitleOffset = false) }
+                    showToast("Could not load subtitle for offset")
+                    return@launch
+                }
+            }
+
+            val shiftedFile = withContext(Dispatchers.IO) {
+                val shifted = WebVttShifter.shiftVtt(rawVtt, targetOffsetMs)
+                val dir = File(cacheDir, "shifted_subs").apply { mkdirs() }
+                dir.listFiles()?.forEach { old -> old.delete() }
+                val out = File(dir, "sub_${track.streamIndex}_${targetOffsetMs}.vtt")
+                out.writeText(shifted, Charsets.UTF_8)
+                out
+            }
+
+            val sign = if (targetOffsetMs > 0) "+" else ""
+            val secStr = String.format(Locale.US, "%s%.2fs", sign, targetOffsetMs / 1000.0)
+            _uiState.update { cur ->
+                cur.copy(
+                    shiftedSubtitleUri = Uri.fromFile(shiftedFile).toString(),
+                    shiftedSubtitleTrackId = track.id,
+                    applyingSubtitleOffset = false,
+                    streamVersion = cur.streamVersion + 1,
+                    startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                    autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                )
+            }
+            showToast("Subtitle offset $secStr")
+        }
+    }
+
+    fun openRemoteSubtitleSearch(language: String = _uiState.value.remoteSubSearchLang) {
+        _uiState.update {
+            it.copy(
+                activeDrawer = PlayerDrawer.SUBTITLE_SEARCH,
+                controlsVisible = true,
+                remoteSubSearchLang = language,
+            )
+        }
+        searchRemoteSubtitles(language)
+    }
+
+    fun searchRemoteSubtitles(language: String) {
+        val itemId = _uiState.value.item?.id ?: return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    remoteSubSearchLang = language,
+                    remoteSubSearching = true,
+                    remoteSubError = null,
+                )
+            }
+            when (val res = jellyfinApi.searchRemoteSubtitles(itemId, language)) {
+                is JfResult.Ok -> {
+                    _uiState.update {
+                        it.copy(
+                            remoteSubSearching = false,
+                            remoteSubResults = res.data,
+                            remoteSubError = if (res.data.isEmpty()) "No subtitles found for this language." else null,
+                        )
+                    }
+                }
+                is JfResult.Err -> {
+                    _uiState.update {
+                        it.copy(
+                            remoteSubSearching = false,
+                            remoteSubError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndApplyRemoteSubtitle(result: RemoteSubtitleResult) {
+        val st = _uiState.value
+        val item = st.item ?: return
+        if (st.downloadingRemoteSubId != null) return
+        val prevIndices = st.subtitleTracks.map { it.streamIndex }.toSet()
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(downloadingRemoteSubId = result.id, remoteSubError = null) }
+            when (val dl = jellyfinApi.downloadRemoteSubtitle(item.id, result.id)) {
+                is JfResult.Err -> {
+                    _uiState.update {
+                        it.copy(downloadingRemoteSubId = null, remoteSubError = dl.message)
+                    }
+                    showToast("Subtitle download failed")
+                }
+                is JfResult.Ok -> {
+                    showToast("Subtitle downloaded — loading…")
+                    var refreshedItem: MediaItem? = null
+                    var newTrack: PlayerSubtitleTrack? = null
+                    repeat(6) { attempt ->
+                        delay(if (attempt == 0) 600L else 900L)
+                        val got = (jellyfinApi.getItem(item.id) as? JfResult.Ok)?.data
+                            ?.withMediaSource(item.mediaSourceId)
+                        if (got != null) {
+                            val tracks = buildSubtitleTracks(got)
+                            val added = tracks.firstOrNull { it.streamIndex !in prevIndices }
+                            if (added != null) {
+                                refreshedItem = got
+                                newTrack = added
+                                return@repeat
+                            }
+                            refreshedItem = got
+                        }
+                    }
+
+                    val finalItem = refreshedItem ?: item
+                    val finalTracks = buildSubtitleTracks(finalItem)
+                    val chosen = newTrack ?: finalTracks.lastOrNull { it.isExternal }
+                    _uiState.update { cur ->
+                        cur.copy(
+                            item = finalItem,
+                            subtitleTracks = finalTracks,
+                            selectedSubtitleId = chosen?.id ?: cur.selectedSubtitleId,
+                            subtitleOffsetMs = 0L,
+                            shiftedSubtitleUri = null,
+                            shiftedSubtitleTrackId = null,
+                            downloadingRemoteSubId = null,
+                            activeDrawer = PlayerDrawer.NONE,
+                            streamVersion = cur.streamVersion + 1,
+                            startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                            autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                        )
+                    }
+                    showToast(if (chosen != null) "Loaded: ${chosen.label}" else "Subtitle added")
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Segments, Drawers & Episodes
+
+    fun dismissSegment(startMs: Long) {
+        _uiState.update { it.copy(dismissedSegmentStarts = it.dismissedSegmentStarts + startMs) }
     }
 
     fun setControlsVisible(visible: Boolean) {
@@ -377,6 +939,18 @@ class PlayerViewModel(
             loadItem(next.id, overrideStartMs = 0L, autoPlayOnLoad = true)
         }
     }
+
+    fun playPreviousEpisodeNow() {
+        val prev = _uiState.value.previousEpisode ?: return
+        nextEpCountdownJob?.cancel()
+        if (syncPlayManager.state.value.joined) {
+            syncPlayManager.queueItemInGroup(prev.id, 0L)
+        } else {
+            loadItem(prev.id, overrideStartMs = 0L, autoPlayOnLoad = true)
+        }
+    }
+
+    // ------------------------------------------------------------------ Playback Progress & Reporting
 
     fun onUserSeek(positionMs: Long) {
         val safe = positionMs.coerceAtLeast(0L)
@@ -503,6 +1077,9 @@ class PlayerViewModel(
             playSessionId = st.playSessionId,
             positionTicks = Formatters.msToTicks(st.currentPositionMs),
             isPaused = !st.isPlaying,
+            isMuted = lastIsMuted,
+            volumeLevel = lastVolumeLevel,
+            playbackRate = st.playbackRate.toDouble(),
             playMethod = if (st.isHls) "Transcode" else "DirectPlay",
             audioStreamIndex = st.selectedAudioIndex,
             subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
@@ -524,6 +1101,9 @@ class PlayerViewModel(
             playSessionId = st.playSessionId,
             positionTicks = Formatters.msToTicks(st.currentPositionMs),
             isPaused = isPaused,
+            isMuted = lastIsMuted,
+            volumeLevel = lastVolumeLevel,
+            playbackRate = st.playbackRate.toDouble(),
             playMethod = if (st.isHls) "Transcode" else "DirectPlay",
             eventName = eventName,
             audioStreamIndex = st.selectedAudioIndex,
@@ -574,10 +1154,5 @@ class PlayerViewModel(
         reportStopSync()
         syncPlayManager.setPlayerActive(false)
         super.onCleared()
-    }
-
-    private fun isLikelyTextCodec(codec: String): Boolean {
-        val c = codec.trim().lowercase()
-        return c in setOf("subrip", "srt", "webvtt", "vtt", "ass", "ssa", "mov_text", "tx3g", "text")
     }
 }
