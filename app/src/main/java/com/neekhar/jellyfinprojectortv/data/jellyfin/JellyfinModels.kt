@@ -218,7 +218,6 @@ data class JfSessionCapabilitiesRequest(
         "SendString",
         "SetAudioStreamIndex",
         "SetSubtitleStreamIndex",
-        "SetPlaybackRate",
         "VolumeUp",
         "VolumeDown",
         "ToggleMute",
