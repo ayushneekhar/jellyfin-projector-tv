@@ -14,6 +14,7 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,7 +23,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,24 +33,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AspectRatio
-import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.FastForward
-import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.List
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Subtitles
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -65,12 +64,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -108,6 +115,13 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import androidx.tv.material3.Border
+import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Icon as TvIcon
+import androidx.tv.material3.LocalContentColor as TvLocalContentColor
+import androidx.tv.material3.Surface
+import androidx.tv.material3.Text as TvText
+import coil3.compose.AsyncImage
 import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
 import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
@@ -116,21 +130,34 @@ import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.core.ui.IdleStage
 import com.neekhar.jellyfinprojectortv.core.ui.IdleTracker
-import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem as JfMediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemotePlaystateAction
+import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayChipTone
+import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayConnectionStatus
+import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayGroupState
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayPlayerCommand
+import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
 import com.neekhar.jellyfinprojectortv.ui.syncplay.SyncPlaySidePanel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private enum class HudFocusTarget {
+    SCRUB_BAR,
+    ACTION_AUDIO_SUBS,
+    ACTION_CHAPTERS_OR_NEXT,
+    ACTION_SYNCPLAY,
+    ACTION_SETTINGS,
+}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -164,14 +191,24 @@ fun PlayerScreen(
     var seekCommitJob by remember { mutableStateOf<Job?>(null) }
     var scheduledUnpauseJob by remember { mutableStateOf<Job?>(null) }
 
+    var hudFocusTarget by remember { mutableStateOf(HudFocusTarget.SCRUB_BAR) }
+    var isScrubBarFocused by remember { mutableStateOf(false) }
+    var isActionRowFocused by remember { mutableStateOf(false) }
+    var autoFadedSegmentStartMs by remember { mutableStateOf<Long?>(null) }
+
     val audioDelayMsRef = remember { AtomicLong(0L) }
     LaunchedEffect(state.playerPrefs.audioDelayMs) {
         audioDelayMsRef.set(state.playerPrefs.audioDelayMs)
     }
 
     val rootFocusRequester = remember { FocusRequester() }
-    val playPauseFocusRequester = remember { FocusRequester() }
+    val scrubBarFocusRequester = remember { FocusRequester() }
+    val audioSubsFocusRequester = remember { FocusRequester() }
+    val chaptersOrNextFocusRequester = remember { FocusRequester() }
+    val syncPlayFocusRequester = remember { FocusRequester() }
+    val settingsFocusRequester = remember { FocusRequester() }
     val skipPillFocusRequester = remember { FocusRequester() }
+    val nextEpPlayFocusRequester = remember { FocusRequester() }
 
     val trickplayTileCache = remember(okHttpClient, jellyfinApi) {
         TrickplayTileCache(
@@ -395,22 +432,41 @@ fun PlayerScreen(
         interactionTick++
     }
 
+    val commitPendingSeek: () -> Unit = {
+        seekCommitJob?.cancel()
+        seekCommitJob = null
+        val target = pendingSeekTargetMs
+        pendingSeekTargetMs = null
+        pendingSeekDeltaMs = 0L
+        if (target != null) {
+            seekToPosition(target)
+        }
+    }
+
+    val cancelPendingSeek: () -> Unit = {
+        seekCommitJob?.cancel()
+        seekCommitJob = null
+        pendingSeekTargetMs = null
+        pendingSeekDeltaMs = 0L
+        interactionTick++
+    }
+
     val stepSeekBy: (Long) -> Unit = { deltaMs ->
         val dur = latestState.durationMs
         val base = pendingSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
         val next = (base + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
         pendingSeekTargetMs = next
         pendingSeekDeltaMs += deltaMs
-        viewModel.setControlsVisible(true)
+        hudFocusTarget = HudFocusTarget.SCRUB_BAR
+        if (!latestState.controlsVisible) {
+            viewModel.setControlsVisible(true)
+        }
         interactionTick++
 
         seekCommitJob?.cancel()
         seekCommitJob = scope.launch {
-            delay(460L)
-            val target = pendingSeekTargetMs ?: return@launch
-            pendingSeekTargetMs = null
-            pendingSeekDeltaMs = 0L
-            seekToPosition(target)
+            delay(650L)
+            commitPendingSeek()
         }
     }
 
@@ -510,7 +566,7 @@ fun PlayerScreen(
     // Load MediaItem whenever streamUrl or streamVersion changes
     LaunchedEffect(state.streamUrl, state.streamVersion) {
         val uriStr = state.streamUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        // Only attach VTT sidecars for text subtitles; embedded bitmap tracks (PGS/VobSub) decode natively in Direct Play!
+        // Only attach VTT sidecars for text subtitles; embedded bitmap tracks (PGS/VobSub) decode natively in Direct Play
         val subConfigs = state.subtitleTracks
             .filter { it.isTextSubtitle && it.deliveryUri.isNotBlank() }
             .filter { !state.isHls || it.isExternal || it.id == state.selectedSubtitleId }
@@ -599,16 +655,73 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-hide HUD after 4.5s while playing and no drawer open
+    // Contextual Skip Intro / Recap / Credits pill auto-fade when HUD is hidden
+    val activeSeg = state.activeSegment
+    LaunchedEffect(activeSeg?.startMs, state.controlsVisible) {
+        if (activeSeg == null) {
+            autoFadedSegmentStartMs = null
+        } else if (state.controlsVisible) {
+            autoFadedSegmentStartMs = null
+        } else if (autoFadedSegmentStartMs != activeSeg.startMs) {
+            delay(10_000L)
+            if (!latestState.controlsVisible && latestState.activeSegment?.startMs == activeSeg.startMs) {
+                autoFadedSegmentStartMs = activeSeg.startMs
+                runCatching { rootFocusRequester.requestFocus() }
+            }
+        }
+    }
+
+    val skipPillVisible = activeSeg != null &&
+        autoFadedSegmentStartMs != activeSeg.startMs &&
+        state.activeDrawer == PlayerDrawer.NONE &&
+        state.error == null &&
+        !state.showNextEpisodeCard &&
+        pendingSeekTargetMs == null
+
+    val latestSkipPillVisible by rememberUpdatedState(skipPillVisible)
+
+    // Auto-hide HUD after 4s of inactivity while playing (never while paused, scrubbing, or drawer open)
     LaunchedEffect(state.controlsVisible, state.isPlaying, state.activeDrawer, pendingSeekTargetMs, interactionTick) {
         if (state.controlsVisible &&
             state.isPlaying &&
             state.activeDrawer == PlayerDrawer.NONE &&
             pendingSeekTargetMs == null
         ) {
-            delay(4_500L)
+            delay(4_000L)
             viewModel.setControlsVisible(false)
-            if (latestState.activeSegment != null) {
+        }
+    }
+
+    // Focus choreography when HUD opens/closes or a drawer closes
+    LaunchedEffect(state.controlsVisible, state.activeDrawer) {
+        if (state.activeDrawer != PlayerDrawer.NONE) return@LaunchedEffect
+        if (state.controlsVisible) {
+            delay(50L)
+            val target = when (hudFocusTarget) {
+                HudFocusTarget.SCRUB_BAR -> scrubBarFocusRequester
+                HudFocusTarget.ACTION_AUDIO_SUBS -> audioSubsFocusRequester
+                HudFocusTarget.ACTION_CHAPTERS_OR_NEXT -> {
+                    if (latestState.chapters.isNotEmpty() || latestState.nextEpisode != null) {
+                        chaptersOrNextFocusRequester
+                    } else {
+                        scrubBarFocusRequester
+                    }
+                }
+                HudFocusTarget.ACTION_SYNCPLAY -> syncPlayFocusRequester
+                HudFocusTarget.ACTION_SETTINGS -> settingsFocusRequester
+            }
+            runCatching { target.requestFocus() }.onFailure {
+                runCatching { scrubBarFocusRequester.requestFocus() }
+            }
+        } else {
+            isScrubBarFocused = false
+            isActionRowFocused = false
+            hudFocusTarget = HudFocusTarget.SCRUB_BAR
+            if (latestState.showNextEpisodeCard) {
+                delay(50L)
+                runCatching { nextEpPlayFocusRequester.requestFocus() }
+            } else if (latestSkipPillVisible) {
+                delay(50L)
                 runCatching { skipPillFocusRequester.requestFocus() }
             } else {
                 runCatching { rootFocusRequester.requestFocus() }
@@ -616,16 +729,21 @@ fun PlayerScreen(
         }
     }
 
-    // Focus management when HUD opens/closes or Skip Intro pill appears
-    LaunchedEffect(state.controlsVisible, state.activeDrawer, state.activeSegment?.startMs) {
-        if (state.activeDrawer == PlayerDrawer.NONE) {
-            if (state.controlsVisible) {
+    // Contextual focus when Skip Pill or Next Episode card appears while HUD is hidden
+    LaunchedEffect(skipPillVisible, state.showNextEpisodeCard) {
+        if (latestState.activeDrawer != PlayerDrawer.NONE || latestState.controlsVisible) {
+            return@LaunchedEffect
+        }
+        when {
+            state.showNextEpisodeCard -> {
                 delay(60L)
-                runCatching { playPauseFocusRequester.requestFocus() }
-            } else if (state.activeSegment != null) {
+                runCatching { nextEpPlayFocusRequester.requestFocus() }
+            }
+            skipPillVisible -> {
                 delay(60L)
                 runCatching { skipPillFocusRequester.requestFocus() }
-            } else {
+            }
+            else -> {
                 runCatching { rootFocusRequester.requestFocus() }
             }
         }
@@ -642,13 +760,21 @@ fun PlayerScreen(
 
     BackHandler {
         when {
+            state.activeDrawer == PlayerDrawer.SUBTITLE_SEARCH ||
+                state.activeDrawer == PlayerDrawer.SUBTITLE_STYLE -> {
+                viewModel.openDrawer(PlayerDrawer.AUDIO_SUBTITLES)
+            }
             state.activeDrawer != PlayerDrawer.NONE -> viewModel.closeDrawer()
+            pendingSeekTargetMs != null -> cancelPendingSeek()
             state.controlsVisible && state.isPlaying -> {
                 viewModel.setControlsVisible(false)
+            }
+            !state.controlsVisible && skipPillVisible && activeSeg != null -> {
+                viewModel.dismissSegment(activeSeg.startMs)
                 runCatching { rootFocusRequester.requestFocus() }
             }
-            !state.controlsVisible && state.activeSegment != null -> {
-                viewModel.dismissSegment(state.activeSegment!!.startMs)
+            !state.controlsVisible && state.showNextEpisodeCard -> {
+                viewModel.dismissNextEpisode()
                 runCatching { rootFocusRequester.requestFocus() }
             }
             else -> {
@@ -671,69 +797,111 @@ fun PlayerScreen(
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 val code = keyEvent.nativeKeyEvent.keyCode
+                val repeat = keyEvent.nativeKeyEvent.repeatCount
 
-                // Global media remote keys work regardless of HUD state
+                // Global hardware media remote keys work regardless of HUD state
                 when (code) {
                     AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                     AndroidKeyEvent.KEYCODE_SPACE,
                     -> {
-                        viewModel.setControlsVisible(true)
+                        if (latestState.activeDrawer == PlayerDrawer.NONE) {
+                            hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                            viewModel.setControlsVisible(true)
+                        }
                         togglePlayPause()
                         return@onPreviewKeyEvent true
                     }
                     AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> {
-                        viewModel.setControlsVisible(true)
+                        if (latestState.activeDrawer == PlayerDrawer.NONE) {
+                            hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                            viewModel.setControlsVisible(true)
+                        }
                         if (latestSyncPlay.joined) viewModel.syncPlayManager.requestUnpause() else exoPlayer.play()
                         interactionTick++
                         return@onPreviewKeyEvent true
                     }
                     AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                        viewModel.setControlsVisible(true)
+                        if (latestState.activeDrawer == PlayerDrawer.NONE) {
+                            hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                            viewModel.setControlsVisible(true)
+                        }
                         if (latestSyncPlay.joined) viewModel.syncPlayManager.requestPause() else exoPlayer.pause()
                         interactionTick++
                         return@onPreviewKeyEvent true
                     }
                     AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
-                        stepSeekBy(-10_000L)
-                        return@onPreviewKeyEvent true
+                        if (latestState.activeDrawer == PlayerDrawer.NONE) {
+                            stepSeekBy(-seekStepMsForRepeat(repeat))
+                            return@onPreviewKeyEvent true
+                        }
                     }
                     AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        stepSeekBy(30_000L)
-                        return@onPreviewKeyEvent true
+                        if (latestState.activeDrawer == PlayerDrawer.NONE) {
+                            stepSeekBy(seekStepMsForRepeat(repeat).coerceAtLeast(15_000L))
+                            return@onPreviewKeyEvent true
+                        }
                     }
                 }
 
-                // When drawer is open, let Compose focus navigate inside the drawer
+                // When a drawer or overlay is open, let Compose handle focus inside it
                 if (latestState.activeDrawer != PlayerDrawer.NONE) {
                     return@onPreviewKeyEvent false
                 }
 
-                // When HUD is hidden, intercept D-pad for instant remote control
+                // When HUD is hidden: Netflix TV instant D-pad choreography
                 if (!latestState.controlsVisible) {
+                    // When the Up Next card is shown, let Left/Right/OK operate Play Now / Dismiss
+                    if (latestState.showNextEpisodeCard) {
+                        when (code) {
+                            AndroidKeyEvent.KEYCODE_DPAD_UP,
+                            AndroidKeyEvent.KEYCODE_MENU,
+                            -> {
+                                hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                                viewModel.setControlsVisible(true)
+                                interactionTick++
+                                return@onPreviewKeyEvent true
+                            }
+                            AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                                hudFocusTarget = HudFocusTarget.ACTION_AUDIO_SUBS
+                                viewModel.setControlsVisible(true)
+                                interactionTick++
+                                return@onPreviewKeyEvent true
+                            }
+                            else -> return@onPreviewKeyEvent false
+                        }
+                    }
+
                     when (code) {
                         AndroidKeyEvent.KEYCODE_DPAD_CENTER,
                         AndroidKeyEvent.KEYCODE_ENTER,
                         -> {
-                            if (latestState.activeSegment != null) {
+                            if (latestSkipPillVisible && latestState.activeSegment != null) {
                                 skipActiveSegment()
                                 return@onPreviewKeyEvent true
                             }
+                            hudFocusTarget = HudFocusTarget.SCRUB_BAR
                             viewModel.setControlsVisible(true)
                             togglePlayPause()
                             return@onPreviewKeyEvent true
                         }
                         AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
-                            stepSeekBy(-10_000L)
+                            stepSeekBy(-seekStepMsForRepeat(repeat))
                             return@onPreviewKeyEvent true
                         }
                         AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
-                            stepSeekBy(10_000L)
+                            stepSeekBy(seekStepMsForRepeat(repeat))
                             return@onPreviewKeyEvent true
                         }
                         AndroidKeyEvent.KEYCODE_DPAD_UP,
-                        AndroidKeyEvent.KEYCODE_DPAD_DOWN,
                         AndroidKeyEvent.KEYCODE_MENU,
                         -> {
+                            hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                            viewModel.setControlsVisible(true)
+                            interactionTick++
+                            return@onPreviewKeyEvent true
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                            hudFocusTarget = HudFocusTarget.ACTION_AUDIO_SUBS
                             viewModel.setControlsVisible(true)
                             interactionTick++
                             return@onPreviewKeyEvent true
@@ -741,6 +909,25 @@ fun PlayerScreen(
                     }
                 } else {
                     interactionTick++
+                    // Guard against rapid Left/Right taps during the brief 50ms focus transfer onto the Scrub Bar
+                    if (!isActionRowFocused && !isScrubBarFocused && pendingSeekTargetMs != null) {
+                        when (code) {
+                            AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                                stepSeekBy(-seekStepMsForRepeat(repeat))
+                                return@onPreviewKeyEvent true
+                            }
+                            AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                stepSeekBy(seekStepMsForRepeat(repeat))
+                                return@onPreviewKeyEvent true
+                            }
+                            AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                            AndroidKeyEvent.KEYCODE_ENTER,
+                            -> {
+                                commitPendingSeek()
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                    }
                 }
                 false
             },
@@ -784,6 +971,36 @@ fun PlayerScreen(
                     color = TvColors.accent,
                     strokeWidth = 3.5.dp,
                     modifier = Modifier.size(44.dp),
+                )
+            }
+        }
+
+        // Restrained center Play indicator when paused (hidden while buffering, scrubbing, or in a drawer)
+        AnimatedVisibility(
+            visible = !state.isPlaying &&
+                !state.loading &&
+                !state.isBuffering &&
+                !state.isEnded &&
+                state.error == null &&
+                state.activeDrawer == PlayerDrawer.NONE &&
+                pendingSeekTargetMs == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(68.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x99141414))
+                    .border(1.5.dp, Color(0x4DFFFFFF), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Paused",
+                    tint = TvColors.text,
+                    modifier = Modifier.size(36.dp),
                 )
             }
         }
@@ -850,64 +1067,7 @@ fun PlayerScreen(
             }
         }
 
-        // Always-visible subtle SyncPlay badge in top-right even when HUD is hidden
-        if (!state.controlsVisible && syncPlayState.joined) {
-            syncPlayState.statusChip?.let { chip ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(24.dp),
-                ) {
-                    SyncPlayStatusBadge(chip = chip)
-                }
-            }
-        }
-
-        // Skip Intro / Recap / Credits floating pill (visible even when HUD is hidden)
-        val activeSeg = state.activeSegment
-        AnimatedVisibility(
-            visible = activeSeg != null &&
-                state.activeDrawer == PlayerDrawer.NONE &&
-                state.error == null &&
-                !state.showNextEpisodeCard,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 36.dp, bottom = if (state.controlsVisible) 152.dp else 40.dp),
-        ) {
-            if (activeSeg != null) {
-                TvButton(
-                    label = activeSeg.type.skipLabel,
-                    onClick = skipActiveSegment,
-                    variant = TvButtonVariant.Primary,
-                    icon = Icons.Rounded.FastForward,
-                    modifier = Modifier.focusRequester(skipPillFocusRequester),
-                )
-            }
-        }
-
-        // Toast pill
-        if (!state.toastMessage.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 24.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(TvColors.hudPanel)
-                    .border(1.dp, TvColors.hairline, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = state.toastMessage!!,
-                    color = TvColors.text,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-        }
-
-        // Main TV Player HUD
+        // Clean, Restrained Netflix TV Cinema HUD
         AnimatedVisibility(
             visible = state.controlsVisible && state.activeDrawer == PlayerDrawer.NONE && state.error == null,
             enter = fadeIn(),
@@ -915,74 +1075,72 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // Top HUD bar (solid dark panel, zero gradient)
-                Row(
+                // Top gradient scrim + clean Title & Episode line (top-left only)
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .background(TvColors.hudPanel)
-                        .padding(horizontal = 36.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        .height(152.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xCC000000),
+                                    Color(0x59000000),
+                                    Color.Transparent,
+                                ),
+                            ),
+                        ),
+                )
+
+                val (headerTitle, headerSubtitle) = remember(state.item) {
+                    formatPlayerHeader(state.item)
+                }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 48.dp, top = 32.dp, end = 220.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    TvButton(
-                        label = "Back",
-                        onClick = {
-                            scheduledUnpauseJob?.cancel()
-                            exoPlayer.pause()
-                            viewModel.reportStopSync(exoPlayer.currentPosition.coerceAtLeast(0L))
-                            onExit()
-                        },
-                        variant = TvButtonVariant.Ghost,
-                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                        compact = true,
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
+                    if (headerTitle.isNotBlank()) {
                         Text(
-                            text = state.item?.displayTitle.orEmpty(),
+                            text = headerTitle,
                             color = TvColors.text,
-                            fontSize = 18.sp,
+                            fontSize = 26.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val modeTag = if (state.isHls) "HLS Transcode" else "Direct Play"
-                        val specs = listOfNotNull(
-                            modeTag,
-                            Formatters.formatResolution(state.item?.width, state.item?.height).takeIf { it.isNotEmpty() },
-                            state.item?.videoCodec?.uppercase()?.takeIf { it.isNotBlank() },
-                            state.item?.audioCodec?.uppercase()?.takeIf { it.isNotBlank() },
-                            if (state.playerPrefs.audioBoostMode != AudioBoostMode.OFF) {
-                                state.playerPrefs.audioBoostMode.label
-                            } else {
-                                null
-                            },
-                            if (state.playerPrefs.audioDelayMs != 0L) {
-                                val sign = if (state.playerPrefs.audioDelayMs > 0) "+" else ""
-                                "Audio ${sign}${state.playerPrefs.audioDelayMs}ms"
-                            } else {
-                                null
-                            },
-                            if (!syncPlayState.joined && abs(state.playbackRate - 1.0f) >= 0.02f) {
-                                "${state.playbackRate}x"
-                            } else {
-                                null
-                            },
-                        ).joinToString(" · ")
+                    }
+                    if (!headerSubtitle.isNullOrBlank()) {
                         Text(
-                            text = specs,
+                            text = headerSubtitle,
                             color = TvColors.textDim,
-                            fontSize = 12.5.sp,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    syncPlayState.statusChip?.let { chip ->
-                        SyncPlayStatusBadge(chip = chip)
-                    }
                 }
 
-                // Live Trickplay Scrub Preview Popup above the bottom HUD bar while seeking
+                // Bottom gradient scrim
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(228.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color(0x99000000),
+                                    Color(0xEB000000),
+                                ),
+                            ),
+                        ),
+                )
+
+                // Live Trickplay Scrub Preview floating cleanly above the scrub thumb
                 val scrubPos = pendingSeekTargetMs
                 if (scrubPos != null) {
                     val dur = state.durationMs.coerceAtLeast(1L)
@@ -996,283 +1154,441 @@ fun PlayerScreen(
                         barWidthPx = progressBarWidthPx,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(start = 36.dp, bottom = 148.dp),
+                            .padding(start = 48.dp, bottom = 158.dp),
                     )
                 }
 
-                // Bottom HUD bar
+                // Bottom scrub bar + timestamps + single 3-4 item action row
+                val displayPos = pendingSeekTargetMs ?: state.currentPositionMs
+                val dur = state.durationMs.coerceAtLeast(1L)
+                val progressFrac = (displayPos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                val bufferedFrac = (state.bufferedPositionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                val currentChapterName = remember(state.chapters, displayPos) {
+                    state.chapterTitleAt(displayPos)
+                }
+                val remainingText = if (state.durationMs > 0L) {
+                    "-${Formatters.formatDurationMs((state.durationMs - displayPos).coerceAtLeast(0L))}"
+                } else {
+                    ""
+                }
+
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .background(TvColors.hudPanel)
-                        .padding(horizontal = 36.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(start = 48.dp, end = 48.dp, bottom = 30.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Progress bar + chapter markers + timestamps
-                    val displayPos = pendingSeekTargetMs ?: state.currentPositionMs
-                    val dur = state.durationMs.coerceAtLeast(1L)
-                    val progressFrac = (displayPos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    val bufferedFrac = (state.bufferedPositionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    val currentChapterName = remember(state.chapters, displayPos) {
-                        state.chapterTitleAt(displayPos)
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(7.dp)
-                                .onSizeChanged { progressBarWidthPx = it.width }
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(TvColors.meterTrack),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(bufferedFrac)
-                                    .fillMaxHeight()
-                                    .background(TvColors.textFaint.copy(alpha = 0.55f)),
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(progressFrac)
-                                    .fillMaxHeight()
-                                    .background(TvColors.accent),
-                            )
-                            // Chapter marker ticks
+                    // Full-width focusable Scrub Bar
+                    CinemaScrubBar(
+                        progressFrac = progressFrac,
+                        bufferedFrac = bufferedFrac,
+                        chapterStartFracs = remember(state.chapters, state.durationMs) {
                             if (state.chapters.size > 1 && state.durationMs > 0L) {
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    state.chapters.forEach { ch ->
-                                        if (ch.startMs > 0L && ch.startMs < state.durationMs) {
-                                            val x = (ch.startMs.toFloat() / state.durationMs.toFloat()) * size.width
-                                            drawRect(
-                                                color = Color(0xCC000000),
-                                                topLeft = androidx.compose.ui.geometry.Offset(x - 1f, 0f),
-                                                size = androidx.compose.ui.geometry.Size(2.5f, size.height),
-                                            )
-                                        }
+                                state.chapters
+                                    .filter { it.startMs > 0L && it.startMs < state.durationMs }
+                                    .map { it.startMs.toFloat() / state.durationMs.toFloat() }
+                            } else {
+                                emptyList()
+                            }
+                        },
+                        isFocused = isScrubBarFocused,
+                        isScrubbing = pendingSeekTargetMs != null,
+                        onBarWidthChanged = { progressBarWidthPx = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(scrubBarFocusRequester)
+                            .onFocusChanged { focusState ->
+                                isScrubBarFocused = focusState.isFocused
+                                if (focusState.isFocused) {
+                                    hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                                }
+                            }
+                            .focusProperties {
+                                down = audioSubsFocusRequester
+                            }
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                val code = keyEvent.nativeKeyEvent.keyCode
+                                val repeat = keyEvent.nativeKeyEvent.repeatCount
+                                when (code) {
+                                    AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                                        stepSeekBy(-seekStepMsForRepeat(repeat))
+                                        true
                                     }
+                                    AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                        stepSeekBy(seekStepMsForRepeat(repeat))
+                                        true
+                                    }
+                                    AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                                    AndroidKeyEvent.KEYCODE_ENTER,
+                                    -> {
+                                        if (pendingSeekTargetMs != null) {
+                                            commitPendingSeek()
+                                        } else {
+                                            togglePlayPause()
+                                        }
+                                        true
+                                    }
+                                    AndroidKeyEvent.KEYCODE_DPAD_UP -> {
+                                        when {
+                                            latestSkipPillVisible -> {
+                                                runCatching { skipPillFocusRequester.requestFocus() }
+                                            }
+                                            latestState.showNextEpisodeCard -> {
+                                                runCatching { nextEpPlayFocusRequester.requestFocus() }
+                                            }
+                                        }
+                                        true
+                                    }
+                                    else -> false
                                 }
                             }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Text(
-                                    text = Formatters.formatDurationMs(displayPos),
-                                    color = TvColors.text,
-                                    style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                                )
-                                if (!currentChapterName.isNullOrBlank()) {
-                                    Text(
-                                        text = currentChapterName,
-                                        color = TvColors.textDim,
-                                        fontSize = 12.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            Text(
-                                text = Formatters.formatDurationMs(state.durationMs),
-                                color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 13.sp),
-                            )
-                        }
-                    }
+                            .focusable(),
+                    )
 
-                    // Controls row
+                    // Elapsed time / chapter on left, remaining time on right
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            TvButton(
-                                label = "-10s",
-                                onClick = { stepSeekBy(-10_000L) },
-                                variant = TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.Replay10,
-                                compact = true,
+                            Text(
+                                text = Formatters.formatDurationMs(displayPos),
+                                color = if (pendingSeekTargetMs != null) TvColors.accent else TvColors.text,
+                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                             )
-                            TvButton(
-                                label = if (state.isPlaying) "Pause" else "Play",
-                                onClick = togglePlayPause,
-                                variant = TvButtonVariant.Primary,
-                                icon = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                compact = true,
-                                modifier = Modifier.focusRequester(playPauseFocusRequester),
-                            )
-                            TvButton(
-                                label = "+10s",
-                                onClick = { stepSeekBy(10_000L) },
-                                variant = TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.Forward10,
-                                compact = true,
-                            )
-                            if (state.nextEpisode != null) {
-                                TvButton(
-                                    label = "Next",
-                                    onClick = { viewModel.playNextEpisodeNow() },
-                                    variant = TvButtonVariant.Secondary,
-                                    icon = Icons.Rounded.SkipNext,
-                                    compact = true,
+                            if (!currentChapterName.isNullOrBlank()) {
+                                Text(
+                                    text = "·  $currentChapterName",
+                                    color = TvColors.textDim,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                        if (remainingText.isNotEmpty()) {
+                            Text(
+                                text = remainingText,
+                                color = TvColors.textDim,
+                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Single Focused Bottom Action Row (MAX 3-4 items, Netflix TV style)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (keyEvent.type == KeyEventType.KeyDown &&
+                                    keyEvent.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN
+                                ) {
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        // 1. Audio & Subtitles (unified 2-column overlay)
+                        HudActionPill(
+                            label = "Audio & Subtitles",
+                            icon = Icons.Rounded.Subtitles,
+                            onClick = {
+                                hudFocusTarget = HudFocusTarget.ACTION_AUDIO_SUBS
+                                viewModel.openDrawer(PlayerDrawer.AUDIO_SUBTITLES)
+                            },
+                            modifier = Modifier
+                                .focusRequester(audioSubsFocusRequester)
+                                .focusProperties { up = scrubBarFocusRequester }
+                                .onFocusChanged { fs ->
+                                    if (fs.isFocused) {
+                                        isActionRowFocused = true
+                                        hudFocusTarget = HudFocusTarget.ACTION_AUDIO_SUBS
+                                    } else if (hudFocusTarget == HudFocusTarget.ACTION_AUDIO_SUBS) {
+                                        isActionRowFocused = false
+                                    }
+                                },
+                        )
+
+                        // 2. Chapters (when chapters exist) OR Next Episode (when episodic & no chapters)
+                        if (state.chapters.isNotEmpty()) {
+                            HudActionPill(
+                                label = "Chapters",
+                                icon = Icons.Rounded.List,
+                                onClick = {
+                                    hudFocusTarget = HudFocusTarget.ACTION_CHAPTERS_OR_NEXT
+                                    viewModel.openDrawer(PlayerDrawer.CHAPTERS)
+                                },
+                                modifier = Modifier
+                                    .focusRequester(chaptersOrNextFocusRequester)
+                                    .focusProperties { up = scrubBarFocusRequester }
+                                    .onFocusChanged { fs ->
+                                        if (fs.isFocused) {
+                                            isActionRowFocused = true
+                                            hudFocusTarget = HudFocusTarget.ACTION_CHAPTERS_OR_NEXT
+                                        } else if (hudFocusTarget == HudFocusTarget.ACTION_CHAPTERS_OR_NEXT) {
+                                            isActionRowFocused = false
+                                        }
+                                    },
+                            )
+                        } else if (state.nextEpisode != null) {
+                            HudActionPill(
+                                label = "Next Episode",
+                                icon = Icons.Rounded.SkipNext,
+                                onClick = {
+                                    hudFocusTarget = HudFocusTarget.SCRUB_BAR
+                                    viewModel.playNextEpisodeNow()
+                                },
+                                modifier = Modifier
+                                    .focusRequester(chaptersOrNextFocusRequester)
+                                    .focusProperties { up = scrubBarFocusRequester }
+                                    .onFocusChanged { fs ->
+                                        if (fs.isFocused) {
+                                            isActionRowFocused = true
+                                            hudFocusTarget = HudFocusTarget.ACTION_CHAPTERS_OR_NEXT
+                                        } else if (hudFocusTarget == HudFocusTarget.ACTION_CHAPTERS_OR_NEXT) {
+                                            isActionRowFocused = false
+                                        }
+                                    },
+                            )
                         }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (state.chapters.isNotEmpty()) {
-                                TvButton(
-                                    label = "Chapters",
-                                    onClick = { viewModel.openDrawer(PlayerDrawer.CHAPTERS) },
-                                    variant = TvButtonVariant.Secondary,
-                                    icon = Icons.Rounded.List,
-                                    compact = true,
-                                )
-                            }
-                            TvButton(
-                                label = "Audio",
-                                onClick = { viewModel.openDrawer(PlayerDrawer.AUDIO) },
-                                variant = TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.Audiotrack,
-                                compact = true,
-                            )
-                            TvButton(
-                                label = "Subs",
-                                onClick = { viewModel.openDrawer(PlayerDrawer.SUBTITLES) },
-                                variant = TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.Subtitles,
-                                compact = true,
-                            )
-                            TvButton(
-                                label = state.aspectMode.label,
-                                onClick = { viewModel.cycleAspectMode() },
-                                variant = TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.AspectRatio,
-                                compact = true,
-                            )
-                            if ((state.item?.mediaSources?.size ?: 0) > 1) {
-                                TvButton(
-                                    label = "Version",
-                                    onClick = { viewModel.openDrawer(PlayerDrawer.VERSIONS) },
-                                    variant = TvButtonVariant.Secondary,
-                                    icon = Icons.Rounded.Tune,
-                                    compact = true,
-                                )
-                            }
-                            TvButton(
-                                label = if (state.isHls) "Direct" else "HLS",
-                                onClick = {
-                                    if (state.isHls) viewModel.switchToDirectPlay() else viewModel.switchToHlsFallback()
+                        // 3. SyncPlay
+                        HudActionPill(
+                            label = if (syncPlayState.joined) {
+                                "SyncPlay · ${syncPlayState.participants.size.coerceAtLeast(1)}"
+                            } else {
+                                "SyncPlay"
+                            },
+                            icon = Icons.Rounded.Group,
+                            activeHighlight = syncPlayState.joined,
+                            showLiveDot = syncPlayState.joined,
+                            onClick = {
+                                hudFocusTarget = HudFocusTarget.ACTION_SYNCPLAY
+                                viewModel.openDrawer(PlayerDrawer.SYNCPLAY)
+                            },
+                            modifier = Modifier
+                                .focusRequester(syncPlayFocusRequester)
+                                .focusProperties { up = scrubBarFocusRequester }
+                                .onFocusChanged { fs ->
+                                    if (fs.isFocused) {
+                                        isActionRowFocused = true
+                                        hudFocusTarget = HudFocusTarget.ACTION_SYNCPLAY
+                                    } else if (hudFocusTarget == HudFocusTarget.ACTION_SYNCPLAY) {
+                                        isActionRowFocused = false
+                                    }
                                 },
-                                variant = TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.HighQuality,
-                                compact = true,
-                            )
-                            TvButton(
-                                label = if (syncPlayState.joined) "Sync · On" else "SyncPlay",
-                                onClick = { viewModel.openDrawer(PlayerDrawer.SYNCPLAY) },
-                                variant = if (syncPlayState.joined) TvButtonVariant.Primary else TvButtonVariant.Secondary,
-                                icon = Icons.Rounded.Group,
-                                compact = true,
-                            )
-                        }
+                        )
+
+                        // 4. Settings (Aspect/Zoom, Speed, Audio Boost, BT Sync, Stream & Version)
+                        HudActionPill(
+                            label = "Settings",
+                            icon = Icons.Rounded.Settings,
+                            onClick = {
+                                hudFocusTarget = HudFocusTarget.ACTION_SETTINGS
+                                viewModel.openDrawer(PlayerDrawer.SETTINGS)
+                            },
+                            modifier = Modifier
+                                .focusRequester(settingsFocusRequester)
+                                .focusProperties { up = scrubBarFocusRequester }
+                                .onFocusChanged { fs ->
+                                    if (fs.isFocused) {
+                                        isActionRowFocused = true
+                                        hudFocusTarget = HudFocusTarget.ACTION_SETTINGS
+                                    } else if (hudFocusTarget == HudFocusTarget.ACTION_SETTINGS) {
+                                        isActionRowFocused = false
+                                    }
+                                },
+                        )
                     }
                 }
             }
         }
 
-        // Next Episode Up Next overlay
-        if (state.showNextEpisodeCard && state.activeDrawer == PlayerDrawer.NONE) {
-            val nextEp = state.nextEpisode!!
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 36.dp, bottom = if (state.controlsVisible) 152.dp else 36.dp)
-                    .width(340.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(TvColors.surface)
-                    .border(1.dp, TvColors.accent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                val countdown = state.nextEpisodeCountdownSec
-                Text(
-                    text = if (countdown != null) "Up Next in ${countdown}s" else "Up Next",
-                    color = TvColors.accent,
-                    style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+        // Contextual Skip Intro / Recap / Credits floating pill (bottom-right, 1-click OK, auto-fades)
+        AnimatedVisibility(
+            visible = skipPillVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 48.dp, bottom = if (state.controlsVisible) 168.dp else 44.dp),
+        ) {
+            if (activeSeg != null) {
+                TvButton(
+                    label = activeSeg.type.skipLabel,
+                    onClick = skipActiveSegment,
+                    variant = TvButtonVariant.Primary,
+                    icon = Icons.Rounded.FastForward,
+                    modifier = Modifier
+                        .focusRequester(skipPillFocusRequester)
+                        .focusProperties {
+                            if (state.controlsVisible) {
+                                down = scrubBarFocusRequester
+                            }
+                        },
                 )
-                Text(
-                    text = nextEp.displayTitle,
-                    color = TvColors.text,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvButton(
-                        label = "Play Now",
-                        onClick = { viewModel.playNextEpisodeNow() },
-                        variant = TvButtonVariant.Primary,
-                        icon = Icons.Rounded.SkipNext,
-                        compact = true,
-                        modifier = Modifier.weight(1f),
+            }
+        }
+
+        // Contextual Next Episode card (bottom-right near end/outro)
+        AnimatedVisibility(
+            visible = state.showNextEpisodeCard && state.activeDrawer == PlayerDrawer.NONE && state.error == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 48.dp, bottom = if (state.controlsVisible) 168.dp else 44.dp),
+        ) {
+            val nextEp = state.nextEpisode
+            if (nextEp != null) {
+                Column(
+                    modifier = Modifier
+                        .width(348.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(TvColors.surface)
+                        .border(1.dp, TvColors.accent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val thumbUrl = nextEp.thumbUrl ?: nextEp.backdropUrl
+                    if (!thumbUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = thumbUrl,
+                            contentDescription = nextEp.displayTitle,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(TvColors.bg),
+                        )
+                    }
+                    val countdown = state.nextEpisodeCountdownSec
+                    Text(
+                        text = if (countdown != null) "Next Episode in ${countdown}s" else "Next Episode",
+                        color = TvColors.accent,
+                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                     )
-                    TvButton(
-                        label = "Cancel",
-                        onClick = { viewModel.dismissNextEpisode() },
-                        variant = TvButtonVariant.Secondary,
-                        compact = true,
+                    val (_, epSub) = formatPlayerHeader(nextEp)
+                    Text(
+                        text = epSub ?: nextEp.displayTitle,
+                        color = TvColors.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvButton(
+                            label = "Play Now",
+                            onClick = { viewModel.playNextEpisodeNow() },
+                            variant = TvButtonVariant.Primary,
+                            icon = Icons.Rounded.SkipNext,
+                            compact = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(nextEpPlayFocusRequester)
+                                .focusProperties {
+                                    if (state.controlsVisible) {
+                                        down = scrubBarFocusRequester
+                                    }
+                                },
+                        )
+                        TvButton(
+                            label = "Dismiss",
+                            onClick = { viewModel.dismissNextEpisode() },
+                            variant = TvButtonVariant.Secondary,
+                            compact = true,
+                            modifier = Modifier.focusProperties {
+                                if (state.controlsVisible) {
+                                    down = scrubBarFocusRequester
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Tiny subtle SyncPlay pill in top-right whenever actively in a room (above top scrim & visible when HUD hidden)
+        if (syncPlayState.joined && state.activeDrawer == PlayerDrawer.NONE && state.error == null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 32.dp, end = 48.dp),
+            ) {
+                CompactSyncPlayChip(syncPlayState = syncPlayState)
+            }
+        }
+
+        // Toast pill (always above HUD scrims)
+        AnimatedVisibility(
+            visible = !state.toastMessage.isNullOrBlank(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 28.dp),
+        ) {
+            val msg = state.toastMessage
+            if (!msg.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(TvColors.hudPanel)
+                        .border(1.dp, TvColors.hairline, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = msg,
+                        color = TvColors.text,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
             }
         }
 
-        // Side Drawers
+        // Overlays & Drawers
         when (state.activeDrawer) {
-            PlayerDrawer.AUDIO -> {
-                AudioSettingsDrawer(
+            PlayerDrawer.AUDIO_SUBTITLES -> {
+                AudioSubtitlesOverlay(
                     audioTracks = state.audioTracks,
                     selectedAudioIndex = state.selectedAudioIndex,
-                    prefs = state.playerPrefs,
-                    playbackRate = state.playbackRate,
-                    syncPlayJoined = syncPlayState.joined,
-                    onSelectTrack = { viewModel.selectAudioTrack(it) },
-                    onSelectBoost = { viewModel.setAudioBoostMode(it) },
-                    onAdjustDelay = { viewModel.adjustAudioDelay(it) },
-                    onResetDelay = { viewModel.resetAudioDelay() },
-                    onSelectSpeed = { viewModel.setPlaybackRate(it) },
-                    onClose = { viewModel.closeDrawer() },
-                )
-            }
-            PlayerDrawer.SUBTITLES -> {
-                SubtitlesSettingsDrawer(
                     subtitleTracks = state.subtitleTracks,
                     selectedSubtitleId = state.selectedSubtitleId,
                     subtitleOffsetMs = state.subtitleOffsetMs,
+                    onSelectAudioTrack = { viewModel.selectAudioTrack(it, closeAfter = false) },
+                    onSelectSubtitleTrack = { viewModel.selectSubtitleTrack(it, closeAfter = false) },
+                    onOpenRemoteSearch = { viewModel.openRemoteSubtitleSearch() },
+                    onOpenSubtitleStyle = { viewModel.openDrawer(PlayerDrawer.SUBTITLE_STYLE) },
+                    onClose = { viewModel.closeDrawer() },
+                )
+            }
+            PlayerDrawer.SUBTITLE_STYLE -> {
+                SubtitleStyleDrawer(
+                    selectedSubtitleTrack = state.selectedSubtitleTrack,
+                    subtitleOffsetMs = state.subtitleOffsetMs,
                     applyingOffset = state.applyingSubtitleOffset,
                     prefs = state.playerPrefs,
-                    onSelectTrack = { viewModel.selectSubtitleTrack(it) },
                     onAdjustOffset = { viewModel.adjustSubtitleOffset(it) },
                     onResetOffset = { viewModel.resetSubtitleOffset() },
                     onSelectSize = { viewModel.setSubtitleSizeScale(it) },
                     onSelectBgStyle = { viewModel.setSubtitleBgStyle(it) },
                     onSelectMarginPct = { viewModel.setSubtitleBottomMarginPct(it) },
-                    onOpenRemoteSearch = { viewModel.openRemoteSubtitleSearch() },
+                    onBackToAudioSubtitles = { viewModel.openDrawer(PlayerDrawer.AUDIO_SUBTITLES) },
                     onClose = { viewModel.closeDrawer() },
                 )
             }
@@ -1285,7 +1601,7 @@ fun PlayerScreen(
                     downloadingId = state.downloadingRemoteSubId,
                     onSelectLanguage = { viewModel.searchRemoteSubtitles(it) },
                     onDownload = { viewModel.downloadAndApplyRemoteSubtitle(it) },
-                    onBackToSubtitles = { viewModel.openDrawer(PlayerDrawer.SUBTITLES) },
+                    onBackToSubtitles = { viewModel.openDrawer(PlayerDrawer.AUDIO_SUBTITLES) },
                     onClose = { viewModel.closeDrawer() },
                 )
             }
@@ -1293,18 +1609,42 @@ fun PlayerScreen(
                 ChaptersDrawer(
                     chapters = state.chapters,
                     activeChapterIndex = state.activeChapterIndex,
+                    nextEpisode = state.nextEpisode,
                     onJumpToChapter = { ch ->
                         viewModel.closeDrawer()
                         seekToPosition(ch.startMs)
                     },
+                    onPlayNextEpisode = {
+                        viewModel.closeDrawer()
+                        viewModel.playNextEpisodeNow()
+                    },
                     onClose = { viewModel.closeDrawer() },
                 )
             }
-            PlayerDrawer.VERSIONS -> {
-                val sources = state.item?.mediaSources.orEmpty()
-                VersionsDrawer(
-                    sources = sources,
+            PlayerDrawer.SETTINGS -> {
+                val streamSpecs = remember(state.item) {
+                    listOfNotNull(
+                        Formatters.formatResolution(state.item?.width, state.item?.height).takeIf { it.isNotEmpty() },
+                        state.item?.videoCodec?.uppercase(Locale.US)?.takeIf { it.isNotBlank() },
+                        state.item?.audioCodec?.uppercase(Locale.US)?.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                }
+                PlaybackSettingsDrawer(
+                    aspectMode = state.aspectMode,
+                    playbackRate = state.playbackRate,
+                    syncPlayJoined = syncPlayState.joined,
+                    prefs = state.playerPrefs,
+                    isHls = state.isHls,
+                    streamSpecsSummary = streamSpecs,
+                    sources = state.item?.mediaSources.orEmpty(),
                     selectedSourceId = state.item?.mediaSourceId.orEmpty(),
+                    onSelectAspect = { viewModel.setAspectMode(it) },
+                    onSelectSpeed = { viewModel.setPlaybackRate(it) },
+                    onSelectBoost = { viewModel.setAudioBoostMode(it) },
+                    onAdjustAudioDelay = { viewModel.adjustAudioDelay(it) },
+                    onResetAudioDelay = { viewModel.resetAudioDelay() },
+                    onSelectDirectPlay = { viewModel.switchToDirectPlay() },
+                    onSelectHls = { viewModel.switchToHlsFallback() },
                     onSelectSource = { src -> viewModel.selectMediaSource(src.id) },
                     onClose = { viewModel.closeDrawer() },
                 )
@@ -1345,6 +1685,228 @@ fun PlayerScreen(
     }
 }
 
+private fun seekStepMsForRepeat(repeatCount: Int): Long = when {
+    repeatCount >= 15 -> 60_000L
+    repeatCount >= 5 -> 30_000L
+    else -> 10_000L
+}
+
+private fun formatPlayerHeader(item: JfMediaItem?): Pair<String, String?> {
+    if (item == null) return "" to null
+    if (item.isEpisode && !item.seriesName.isNullOrBlank()) {
+        val code = when {
+            item.parentIndexNumber != null && item.indexNumber != null ->
+                String.format(Locale.US, "S%02dE%02d", item.parentIndexNumber, item.indexNumber)
+            item.indexNumber != null ->
+                String.format(Locale.US, "E%02d", item.indexNumber)
+            else -> ""
+        }
+        val subtitle = listOf(code, item.name).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { null }
+        return item.seriesName to subtitle
+    }
+    return item.name to item.productionYear?.toString()
+}
+
+@Composable
+private fun CompactSyncPlayChip(
+    syncPlayState: SyncPlayUiState,
+    modifier: Modifier = Modifier,
+) {
+    val dotColor = when (syncPlayState.statusChip?.tone) {
+        SyncPlayChipTone.OK -> TvColors.accent
+        SyncPlayChipTone.WARN -> TvColors.warn
+        SyncPlayChipTone.BAD -> TvColors.bad
+        else -> TvColors.textDim
+    }
+    val label = when {
+        syncPlayState.connectionStatus == SyncPlayConnectionStatus.RECONNECTING -> "SyncPlay · Reconnecting"
+        syncPlayState.connectionStatus == SyncPlayConnectionStatus.CONNECTING -> "SyncPlay · Connecting"
+        syncPlayState.isLocalBuffering -> "SyncPlay · Buffering"
+        syncPlayState.groupState == SyncPlayGroupState.WAITING -> "SyncPlay · Waiting"
+        else -> "SyncPlay · ${syncPlayState.participants.size.coerceAtLeast(1)}"
+    }
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xA6141414))
+            .border(1.dp, TvColors.hairline, RoundedCornerShape(999.dp))
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = label,
+            color = TvColors.text,
+            style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun CinemaScrubBar(
+    progressFrac: Float,
+    bufferedFrac: Float,
+    chapterStartFracs: List<Float>,
+    isFocused: Boolean,
+    isScrubbing: Boolean,
+    onBarWidthChanged: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val active = isFocused || isScrubbing
+    Box(
+        modifier = modifier
+            .height(30.dp)
+            .onSizeChanged { onBarWidthChanged(it.width) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val trackHeight = (if (active) 6.dp else 4.dp).toPx()
+            val centerY = size.height / 2f
+            val trackTop = centerY - trackHeight / 2f
+            val radius = CornerRadius(trackHeight / 2f, trackHeight / 2f)
+
+            // Track background
+            drawRoundRect(
+                color = Color(0x52FFFFFF),
+                topLeft = Offset(0f, trackTop),
+                size = Size(size.width, trackHeight),
+                cornerRadius = radius,
+            )
+
+            // Buffered portion
+            val bufW = (bufferedFrac.coerceIn(0f, 1f) * size.width)
+            if (bufW > 0f) {
+                drawRoundRect(
+                    color = Color(0x45FFFFFF),
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(bufW, trackHeight),
+                    cornerRadius = radius,
+                )
+            }
+
+            // Progress fill
+            val progW = (progressFrac.coerceIn(0f, 1f) * size.width)
+            if (progW > 0f) {
+                drawRoundRect(
+                    color = TvColors.accent,
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(progW, trackHeight),
+                    cornerRadius = radius,
+                )
+            }
+
+            // Subtle chapter tick marks
+            val tickW = 2.dp.toPx()
+            chapterStartFracs.forEach { frac ->
+                val x = (frac * size.width).coerceIn(0f, size.width - tickW)
+                drawRect(
+                    color = Color(0xCC000000),
+                    topLeft = Offset(x - tickW / 2f, trackTop),
+                    size = Size(tickW, trackHeight),
+                )
+            }
+
+            // Scrub thumb
+            val outerR = (if (active) 13.dp else 5.dp).toPx()
+            val thumbX = progW.coerceIn(outerR, (size.width - outerR).coerceAtLeast(outerR))
+            if (active) {
+                drawCircle(
+                    color = TvColors.accent.copy(alpha = 0.28f),
+                    radius = outerR,
+                    center = Offset(thumbX, centerY),
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = 8.5.dp.toPx(),
+                    center = Offset(thumbX, centerY),
+                )
+                drawCircle(
+                    color = TvColors.accent,
+                    radius = 6.dp.toPx(),
+                    center = Offset(thumbX, centerY),
+                )
+            } else {
+                drawCircle(
+                    color = TvColors.accent,
+                    radius = 4.5.dp.toPx(),
+                    center = Offset(thumbX, centerY),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudActionPill(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    activeHighlight: Boolean = false,
+    showLiveDot: Boolean = false,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    val bg = if (activeHighlight) TvColors.accentSoft else Color(0x66141414)
+    val fg = if (activeHighlight) TvColors.accent else TvColors.text
+    val borderColor = if (activeHighlight) TvColors.accent.copy(alpha = 0.55f) else Color(0x33FFFFFF)
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = ClickableSurfaceDefaults.shape(shape = shape),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = bg,
+            contentColor = fg,
+            focusedContainerColor = TvColors.surfaceFocused,
+            focusedContentColor = TvColors.text,
+            pressedContainerColor = TvColors.surfaceFocused,
+            pressedContentColor = TvColors.text,
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, borderColor), shape = shape),
+            focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val fgColor = TvLocalContentColor.current
+            if (showLiveDot) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(TvColors.accent),
+                )
+            }
+            TvIcon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fgColor,
+                modifier = Modifier.size(17.dp),
+            )
+            TvText(
+                text = label,
+                color = fgColor,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 @Composable
 private fun TrickplayScrubPopup(
     positionMs: Long,
@@ -1374,15 +1936,15 @@ private fun TrickplayScrubPopup(
     }
 
     val hasThumb = trickplay != null && frame != null
-    val thumbWidthDp = 200.dp
+    val thumbWidthDp = 212.dp
     val thumbHeightDp = if (trickplay != null && trickplay.width > 0 && trickplay.height > 0) {
-        (200f * (trickplay.height.toFloat() / trickplay.width.toFloat())).coerceIn(92f, 136f).dp
+        (212f * (trickplay.height.toFloat() / trickplay.width.toFloat())).coerceIn(96f, 140f).dp
     } else {
-        112.dp
+        119.dp
     }
 
     var popupWidthPx by remember { mutableIntStateOf(0) }
-    val fallbackWidthPx = with(density) { (if (hasThumb) 212.dp else 132.dp).toPx() }
+    val fallbackWidthPx = with(density) { (if (hasThumb) 224.dp else 136.dp).toPx() }
     val cardWidthPx = if (popupWidthPx > 0) popupWidthPx.toFloat() else fallbackWidthPx
     val scrubFrac = (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
     val trackW = barWidthPx.toFloat().coerceAtLeast(cardWidthPx)
@@ -1400,10 +1962,10 @@ private fun TrickplayScrubPopup(
         modifier = modifier
             .offset { IntOffset(clampedX.roundToInt(), 0) }
             .onSizeChanged { popupWidthPx = it.width }
-            .widthIn(max = if (hasThumb) 216.dp else 200.dp)
+            .widthIn(max = if (hasThumb) 228.dp else 200.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(TvColors.surface)
-            .border(1.dp, TvColors.accent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+            .border(1.dp, TvColors.accent.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
             .padding(if (hasThumb) 6.dp else 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),

@@ -16,10 +16,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -28,6 +30,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -58,9 +62,11 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaChapter
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
 import com.neekhar.jellyfinprojectortv.data.jellyfin.RemoteSubtitleResult
 import java.util.Locale
+import kotlin.math.abs
 
 private val SUBTITLE_SIZE_PRESETS = listOf(
     "Small" to 0.78f,
@@ -82,53 +88,172 @@ private val REMOTE_SUB_LANGUAGES = listOf(
     "fre" to "French",
 )
 
+/**
+ * Unified Netflix TV-style 2-column Audio & Subtitles overlay:
+ * Left column: Audio tracks | Right column: Subtitles (Off + tracks)
+ * Footer: Search Subtitles & Subtitle Timing/Style.
+ */
 @Composable
-internal fun AudioSettingsDrawer(
+internal fun AudioSubtitlesOverlay(
     audioTracks: List<PlayerAudioTrack>,
     selectedAudioIndex: Int?,
-    prefs: PlayerPreferences,
-    playbackRate: Float,
-    syncPlayJoined: Boolean,
-    onSelectTrack: (Int) -> Unit,
-    onSelectBoost: (AudioBoostMode) -> Unit,
-    onAdjustDelay: (Long) -> Unit,
-    onResetDelay: () -> Unit,
-    onSelectSpeed: (Float) -> Unit,
+    subtitleTracks: List<PlayerSubtitleTrack>,
+    selectedSubtitleId: String?,
+    subtitleOffsetMs: Long,
+    onSelectAudioTrack: (Int) -> Unit,
+    onSelectSubtitleTrack: (String?) -> Unit,
+    onOpenRemoteSearch: () -> Unit,
+    onOpenSubtitleStyle: () -> Unit,
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
+    val initialAudioIndex = remember(audioTracks, selectedAudioIndex) {
+        audioTracks.indexOfFirst { it.streamIndex == selectedAudioIndex }.coerceAtLeast(0)
+    }
+    val initialSubIndex = remember(subtitleTracks, selectedSubtitleId) {
+        if (selectedSubtitleId == null) {
+            0
+        } else {
+            val found = subtitleTracks.indexOfFirst { it.id == selectedSubtitleId }
+            if (found >= 0) found + 1 else 0
+        }
+    }
+    val audioListState = rememberLazyListState(initialFirstVisibleItemIndex = initialAudioIndex)
+    val subListState = rememberLazyListState(initialFirstVisibleItemIndex = initialSubIndex)
 
-    DrawerScaffold(title = "Audio & Playback", widthDp = 420, onClose = onClose) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+    LaunchedEffect(Unit) {
+        runCatching { firstFocus.requestFocus() }
+    }
+
+    val panelShape = RoundedCornerShape(18.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(TvColors.overlay),
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .fillMaxWidth(0.78f)
+                .widthIn(max = 820.dp)
+                .fillMaxHeight(0.78f)
+                .clip(panelShape)
+                .background(TvColors.surface)
+                .border(1.dp, TvColors.hairline, panelShape)
+                .padding(horizontal = 28.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            if (audioTracks.isNotEmpty()) {
-                item(key = "audio_tracks_hdr") {
-                    DrawerSectionLabel("Audio track")
-                }
-                itemsIndexed(audioTracks, key = { _, tr -> "aud_${tr.streamIndex}" }) { idx, tr ->
-                    SelectableRow(
-                        label = tr.label,
-                        selected = tr.streamIndex == selectedAudioIndex,
-                        onClick = { onSelectTrack(tr.streamIndex) },
-                        modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
-                    )
-                }
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Audio & Subtitles",
+                    color = TvColors.text,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                TvButton(
+                    label = "Done",
+                    onClick = onClose,
+                    variant = TvButtonVariant.Secondary,
+                    icon = Icons.Rounded.Close,
+                    compact = true,
+                )
             }
 
-            item(key = "boost_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Projector audio boost")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AudioBoostMode.entries.forEachIndexed { idx, mode ->
-                            TvNavPill(
-                                label = mode.label,
-                                selected = prefs.audioBoostMode == mode,
-                                highlightAccent = prefs.audioBoostMode == mode,
-                                onClick = { onSelectBoost(mode) },
-                                modifier = if (audioTracks.isEmpty() && idx == 0) {
+            // 2-Column Audio | Subtitles body
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                // Left column: Audio
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    DrawerColumnHeader("AUDIO")
+                    if (audioTracks.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            Text(
+                                text = "Default audio track",
+                                color = TvColors.textFaint,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = audioListState,
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            itemsIndexed(audioTracks, key = { _, tr -> "aud_${tr.streamIndex}" }) { idx, tr ->
+                                SelectableRow(
+                                    label = tr.label,
+                                    selected = tr.streamIndex == selectedAudioIndex,
+                                    onClick = { onSelectAudioTrack(tr.streamIndex) },
+                                    modifier = if (idx == initialAudioIndex) {
+                                        Modifier.focusRequester(firstFocus)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Vertical hairline divider
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(1.dp)
+                        .background(TvColors.hairline),
+                )
+
+                // Right column: Subtitles
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    DrawerColumnHeader("SUBTITLES")
+                    LazyColumn(
+                        state = subListState,
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        item(key = "sub_off") {
+                            SelectableRow(
+                                label = "Off",
+                                selected = selectedSubtitleId == null,
+                                onClick = { onSelectSubtitleTrack(null) },
+                                modifier = if (audioTracks.isEmpty() && initialSubIndex == 0) {
+                                    Modifier.focusRequester(firstFocus)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                        }
+                        itemsIndexed(subtitleTracks, key = { _, sub -> sub.id }) { idx, sub ->
+                            SelectableRow(
+                                label = sub.label,
+                                selected = sub.id == selectedSubtitleId,
+                                onClick = { onSelectSubtitleTrack(sub.id) },
+                                modifier = if (audioTracks.isEmpty() && idx + 1 == initialSubIndex) {
                                     Modifier.focusRequester(firstFocus)
                                 } else {
                                     Modifier
@@ -139,250 +264,212 @@ internal fun AudioSettingsDrawer(
                 }
             }
 
-            item(key = "delay_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val sign = if (prefs.audioDelayMs > 0L) "+" else ""
-                    DrawerSectionLabel("Audio delay offset (Bluetooth lip-sync)")
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TvButton(
-                            label = "-25ms",
-                            onClick = { onAdjustDelay(-25L) },
-                            variant = TvButtonVariant.Secondary,
-                            icon = Icons.Rounded.Remove,
-                            compact = true,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(TvColors.surfaceRaised)
-                                .border(1.dp, TvColors.hairline, RoundedCornerShape(8.dp))
-                                .padding(vertical = 9.dp),
-                            contentAlignment = Alignment.Center,
+            DrawerDivider()
+
+            // Footer secondary actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TvButton(
+                    label = "Search Subtitles",
+                    onClick = onOpenRemoteSearch,
+                    variant = TvButtonVariant.Secondary,
+                    icon = Icons.Rounded.Search,
+                    compact = true,
+                )
+                val styleLabel = if (subtitleOffsetMs != 0L) {
+                    val sign = if (subtitleOffsetMs > 0L) "+" else ""
+                    String.format(Locale.US, "Timing & Style · %s%.2fs", sign, subtitleOffsetMs / 1000.0)
+                } else {
+                    "Timing & Style"
+                }
+                TvButton(
+                    label = styleLabel,
+                    onClick = onOpenSubtitleStyle,
+                    variant = TvButtonVariant.Secondary,
+                    icon = Icons.Rounded.Tune,
+                    compact = true,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "Back to close",
+                    color = TvColors.textFaint,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Subtitle Timing Offset + Text Size / Background / Margin drawer opened from Audio & Subtitles.
+ */
+@Composable
+internal fun SubtitleStyleDrawer(
+    selectedSubtitleTrack: PlayerSubtitleTrack?,
+    subtitleOffsetMs: Long,
+    applyingOffset: Boolean,
+    prefs: PlayerPreferences,
+    onAdjustOffset: (Long) -> Unit,
+    onResetOffset: () -> Unit,
+    onSelectSize: (Float) -> Unit,
+    onSelectBgStyle: (SubtitleBgStyle) -> Unit,
+    onSelectMarginPct: (Int) -> Unit,
+    onBackToAudioSubtitles: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val firstFocus = remember { FocusRequester() }
+    val offsetEnabled = selectedSubtitleTrack != null && !selectedSubtitleTrack.isBitmapSubtitle
+
+    LaunchedEffect(Unit) {
+        runCatching { firstFocus.requestFocus() }
+    }
+
+    DrawerScaffold(title = "Timing & Style", widthDp = 440, onClose = onClose) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                item(key = "sub_offset_section") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DrawerSectionLabel("Subtitle timing offset")
+                        val sign = if (subtitleOffsetMs > 0L) "+" else ""
+                        val formatted = String.format(Locale.US, "%s%.2fs", sign, subtitleOffsetMs / 1000.0)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                text = "${sign}${prefs.audioDelayMs} ms",
-                                color = if (prefs.audioDelayMs != 0L) TvColors.accent else TvColors.text,
-                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                            )
-                        }
-                        TvButton(
-                            label = "+25ms",
-                            onClick = { onAdjustDelay(25L) },
-                            variant = TvButtonVariant.Secondary,
-                            icon = Icons.Rounded.Add,
-                            compact = true,
-                        )
-                        if (prefs.audioDelayMs != 0L) {
                             TvButton(
-                                label = "0",
-                                onClick = onResetDelay,
-                                variant = TvButtonVariant.Ghost,
+                                label = "-0.25s",
+                                onClick = { onAdjustOffset(-250L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled,
+                                compact = true,
+                                modifier = if (offsetEnabled) Modifier.focusRequester(firstFocus) else Modifier,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(TvColors.surfaceRaised)
+                                    .border(1.dp, TvColors.hairline, RoundedCornerShape(8.dp))
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (applyingOffset) "Applying…" else formatted,
+                                    color = if (subtitleOffsetMs != 0L) TvColors.accent else TvColors.text,
+                                    style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                                )
+                            }
+                            TvButton(
+                                label = "+0.25s",
+                                onClick = { onAdjustOffset(250L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled,
                                 compact = true,
                             )
+                            if (subtitleOffsetMs != 0L) {
+                                TvButton(
+                                    label = "0",
+                                    onClick = onResetOffset,
+                                    variant = TvButtonVariant.Ghost,
+                                    compact = true,
+                                )
+                            }
+                        }
+                        when {
+                            selectedSubtitleTrack == null -> {
+                                Text(
+                                    text = "Select a subtitle track first to adjust timing.",
+                                    color = TvColors.textFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            selectedSubtitleTrack.isBitmapSubtitle -> {
+                                Text(
+                                    text = "Timing offset applies to text subtitles (SRT / ASS / VTT).",
+                                    color = TvColors.textFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
                         }
                     }
-                    Text(
-                        text = "Negative values compensate for Bluetooth speaker / soundbar lag.",
-                        color = TvColors.textFaint,
-                        fontSize = 11.5.sp,
-                    )
                 }
-            }
 
-            if (!syncPlayJoined) {
-                item(key = "speed_section") {
+                item(key = "sub_divider_1") { DrawerDivider() }
+
+                item(key = "sub_size_section") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DrawerSectionLabel("Playback speed")
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(PLAYBACK_SPEED_PRESETS) { spd ->
-                                val label = if (spd == spd.toInt().toFloat()) "${spd.toInt()}x" else "${spd}x"
-                                val active = kotlin.math.abs(playbackRate - spd) < 0.02f
+                        DrawerSectionLabel("Text size")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SUBTITLE_SIZE_PRESETS.forEachIndexed { idx, (label, scale) ->
+                                val active = abs(prefs.subtitleSizeScale - scale) < 0.08f
                                 TvNavPill(
                                     label = label,
                                     selected = active,
                                     highlightAccent = active,
-                                    onClick = { onSelectSpeed(spd) },
+                                    onClick = { onSelectSize(scale) },
+                                    modifier = if (!offsetEnabled && idx == 0) {
+                                        Modifier.focusRequester(firstFocus)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "sub_bg_section") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DrawerSectionLabel("Background")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(SubtitleBgStyle.entries) { style ->
+                                val active = prefs.subtitleBgStyle == style
+                                TvNavPill(
+                                    label = style.label,
+                                    selected = active,
+                                    highlightAccent = active,
+                                    onClick = { onSelectBgStyle(style) },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "sub_margin_section") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DrawerSectionLabel("Bottom margin")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SUBTITLE_MARGIN_PRESETS.forEach { pct ->
+                                val active = prefs.subtitleBottomMarginPct == pct
+                                TvNavPill(
+                                    label = "$pct%",
+                                    selected = active,
+                                    highlightAccent = active,
+                                    onClick = { onSelectMarginPct(pct) },
                                 )
                             }
                         }
                     }
                 }
             }
-        }
-    }
-}
 
-@Composable
-internal fun SubtitlesSettingsDrawer(
-    subtitleTracks: List<PlayerSubtitleTrack>,
-    selectedSubtitleId: String?,
-    subtitleOffsetMs: Long,
-    applyingOffset: Boolean,
-    prefs: PlayerPreferences,
-    onSelectTrack: (String?) -> Unit,
-    onAdjustOffset: (Long) -> Unit,
-    onResetOffset: () -> Unit,
-    onSelectSize: (Float) -> Unit,
-    onSelectBgStyle: (SubtitleBgStyle) -> Unit,
-    onSelectMarginPct: (Int) -> Unit,
-    onOpenRemoteSearch: () -> Unit,
-    onClose: () -> Unit,
-) {
-    val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
-    val selectedTrack = subtitleTracks.firstOrNull { it.id == selectedSubtitleId }
-
-    DrawerScaffold(title = "Subtitles", widthDp = 430, onClose = onClose) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "sub_search_cta") {
-                TvButton(
-                    label = "Search & Download Online Subtitles",
-                    onClick = onOpenRemoteSearch,
-                    variant = TvButtonVariant.Primary,
-                    icon = Icons.Rounded.Search,
-                    compact = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(firstFocus),
-                )
-            }
-
-            item(key = "sub_tracks_hdr") {
-                DrawerSectionLabel("Track")
-            }
-
-            item(key = "sub_off") {
-                SelectableRow(
-                    label = "Off",
-                    selected = selectedSubtitleId == null,
-                    onClick = { onSelectTrack(null) },
-                )
-            }
-
-            items(subtitleTracks, key = { it.id }) { sub ->
-                SelectableRow(
-                    label = sub.label,
-                    selected = sub.id == selectedSubtitleId,
-                    onClick = { onSelectTrack(sub.id) },
-                )
-            }
-
-            item(key = "sub_offset_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Subtitle timing offset")
-                    val sign = if (subtitleOffsetMs > 0L) "+" else ""
-                    val formatted = String.format(Locale.US, "%s%.2fs", sign, subtitleOffsetMs / 1000.0)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TvButton(
-                            label = "-0.25s",
-                            onClick = { onAdjustOffset(-250L) },
-                            variant = TvButtonVariant.Secondary,
-                            enabled = selectedTrack != null && !selectedTrack.isBitmapSubtitle,
-                            compact = true,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(TvColors.surfaceRaised)
-                                .border(1.dp, TvColors.hairline, RoundedCornerShape(8.dp))
-                                .padding(vertical = 9.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (applyingOffset) "Applying…" else formatted,
-                                color = if (subtitleOffsetMs != 0L) TvColors.accent else TvColors.text,
-                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                            )
-                        }
-                        TvButton(
-                            label = "+0.25s",
-                            onClick = { onAdjustOffset(250L) },
-                            variant = TvButtonVariant.Secondary,
-                            enabled = selectedTrack != null && !selectedTrack.isBitmapSubtitle,
-                            compact = true,
-                        )
-                        if (subtitleOffsetMs != 0L) {
-                            TvButton(
-                                label = "0",
-                                onClick = onResetOffset,
-                                variant = TvButtonVariant.Ghost,
-                                compact = true,
-                            )
-                        }
-                    }
-                    if (selectedTrack?.isBitmapSubtitle == true) {
-                        Text(
-                            text = "Timing offset applies to text subtitles (SRT / ASS / VTT).",
-                            color = TvColors.textFaint,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-                }
-            }
-
-            item(key = "sub_size_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Text size")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SUBTITLE_SIZE_PRESETS.forEach { (label, scale) ->
-                            val active = kotlin.math.abs(prefs.subtitleSizeScale - scale) < 0.08f
-                            TvNavPill(
-                                label = label,
-                                selected = active,
-                                highlightAccent = active,
-                                onClick = { onSelectSize(scale) },
-                            )
-                        }
-                    }
-                }
-            }
-
-            item(key = "sub_bg_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Background")
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(SubtitleBgStyle.entries) { style ->
-                            val active = prefs.subtitleBgStyle == style
-                            TvNavPill(
-                                label = style.label,
-                                selected = active,
-                                highlightAccent = active,
-                                onClick = { onSelectBgStyle(style) },
-                            )
-                        }
-                    }
-                }
-            }
-
-            item(key = "sub_margin_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Bottom margin")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SUBTITLE_MARGIN_PRESETS.forEach { pct ->
-                            val active = prefs.subtitleBottomMarginPct == pct
-                            TvNavPill(
-                                label = "$pct%",
-                                selected = active,
-                                highlightAccent = active,
-                                onClick = { onSelectMarginPct(pct) },
-                            )
-                        }
-                    }
-                }
-            }
+            TvButton(
+                label = "Back to Audio & Subtitles",
+                onClick = onBackToAudioSubtitles,
+                variant = TvButtonVariant.Secondary,
+                compact = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
@@ -402,7 +489,7 @@ internal fun RemoteSubtitleSearchDrawer(
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    DrawerScaffold(title = "Download Subtitles", widthDp = 460, onClose = onClose) {
+    DrawerScaffold(title = "Search Subtitles", widthDp = 460, onClose = onClose) {
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -530,7 +617,7 @@ internal fun RemoteSubtitleSearchDrawer(
             }
 
             TvButton(
-                label = "Back to Subtitles",
+                label = "Back to Audio & Subtitles",
                 onClick = onBackToSubtitles,
                 variant = TvButtonVariant.Secondary,
                 compact = true,
@@ -544,109 +631,315 @@ internal fun RemoteSubtitleSearchDrawer(
 internal fun ChaptersDrawer(
     chapters: List<MediaChapter>,
     activeChapterIndex: Int,
+    nextEpisode: MediaItem?,
     onJumpToChapter: (MediaChapter) -> Unit,
+    onPlayNextEpisode: () -> Unit,
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    val initialIdx = remember(chapters, activeChapterIndex) {
+        if (chapters.isEmpty()) 0 else activeChapterIndex.coerceIn(0, chapters.lastIndex)
+    }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIdx)
+
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    DrawerScaffold(title = "Chapters", widthDp = 420, onClose = onClose) {
-        LazyColumn(
+    DrawerScaffold(title = "Chapters", widthDp = 430, onClose = onClose) {
+        Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            itemsIndexed(chapters, key = { idx, ch -> "ch_${idx}_${ch.startMs}" }) { idx, ch ->
-                val isCurrent = idx == activeChapterIndex
-                val shape = RoundedCornerShape(10.dp)
-                Surface(
-                    onClick = { onJumpToChapter(ch) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier),
-                    shape = ClickableSurfaceDefaults.shape(shape = shape),
-                    colors = ClickableSurfaceDefaults.colors(
-                        containerColor = if (isCurrent) TvColors.accentSoft else TvColors.surfaceRaised,
-                        focusedContainerColor = TvColors.surfaceFocused,
-                    ),
-                    border = ClickableSurfaceDefaults.border(
-                        border = Border(
-                            BorderStroke(
-                                1.dp,
-                                if (isCurrent) TvColors.accent.copy(alpha = 0.6f) else TvColors.hairline,
-                            ),
-                            shape = shape,
-                        ),
-                        focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
-                    ),
-                ) {
-                    Row(
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(chapters, key = { idx, ch -> "ch_${idx}_${ch.startMs}" }) { idx, ch ->
+                    val isCurrent = idx == activeChapterIndex
+                    val shape = RoundedCornerShape(10.dp)
+                    Surface(
+                        onClick = { onJumpToChapter(ch) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            .then(if (idx == initialIdx) Modifier.focusRequester(firstFocus) else Modifier),
+                        shape = ClickableSurfaceDefaults.shape(shape = shape),
+                        colors = ClickableSurfaceDefaults.colors(
+                            containerColor = if (isCurrent) TvColors.accentSoft else TvColors.surfaceRaised,
+                            focusedContainerColor = TvColors.surfaceFocused,
+                        ),
+                        border = ClickableSurfaceDefaults.border(
+                            border = Border(
+                                BorderStroke(
+                                    1.dp,
+                                    if (isCurrent) TvColors.accent.copy(alpha = 0.6f) else TvColors.hairline,
+                                ),
+                                shape = shape,
+                            ),
+                            focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
+                        ),
                     ) {
-                        if (!ch.imageUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = ch.imageUrl,
-                                contentDescription = ch.name,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .width(88.dp)
-                                    .aspectRatio(16f / 9f)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(TvColors.bg),
-                            )
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text(
-                                text = ch.name,
-                                color = if (isCurrent) TvColors.accent else TvColors.text,
-                                fontSize = 14.sp,
-                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = Formatters.formatDurationMs(ch.startMs),
-                                color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 12.sp),
-                            )
+                            if (!ch.imageUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = ch.imageUrl,
+                                    contentDescription = ch.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .width(88.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(TvColors.bg),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = ch.name,
+                                    color = if (isCurrent) TvColors.accent else TvColors.text,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = Formatters.formatDurationMs(ch.startMs),
+                                    color = TvColors.textDim,
+                                    style = TabularNumStyle.copy(fontSize = 12.sp),
+                                )
+                            }
                         }
                     }
                 }
+            }
+
+            if (nextEpisode != null) {
+                DrawerDivider()
+                TvButton(
+                    label = "Next: ${nextEpisode.name}",
+                    onClick = onPlayNextEpisode,
+                    variant = TvButtonVariant.Secondary,
+                    icon = Icons.Rounded.SkipNext,
+                    compact = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     }
 }
 
+/**
+ * Single tidy Settings drawer housing all infrequent playback tweaks cleanly grouped:
+ * Aspect/Zoom, Playback Speed, Audio Boost, Bluetooth Audio Sync, and Stream / Version.
+ */
 @Composable
-internal fun VersionsDrawer(
+internal fun PlaybackSettingsDrawer(
+    aspectMode: AspectMode,
+    playbackRate: Float,
+    syncPlayJoined: Boolean,
+    prefs: PlayerPreferences,
+    isHls: Boolean,
+    streamSpecsSummary: String,
     sources: List<MediaSourceInfo>,
     selectedSourceId: String,
+    onSelectAspect: (AspectMode) -> Unit,
+    onSelectSpeed: (Float) -> Unit,
+    onSelectBoost: (AudioBoostMode) -> Unit,
+    onAdjustAudioDelay: (Long) -> Unit,
+    onResetAudioDelay: () -> Unit,
+    onSelectDirectPlay: () -> Unit,
+    onSelectHls: () -> Unit,
     onSelectSource: (MediaSourceInfo) -> Unit,
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    DrawerScaffold(title = "Video Version", widthDp = 420, onClose = onClose) {
+    DrawerScaffold(title = "Settings", widthDp = 460, onClose = onClose) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            itemsIndexed(sources, key = { _, src -> src.id }) { idx, src ->
-                val selected = src.id.equals(selectedSourceId, ignoreCase = true)
-                SelectableRow(
-                    label = src.label,
-                    subtitle = src.name.takeIf { it.isNotBlank() && it != src.label },
-                    selected = selected,
-                    onClick = { onSelectSource(src) },
-                    modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
-                )
+            // 1. Aspect / Zoom
+            item(key = "settings_aspect") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DrawerSectionLabel("Aspect / Zoom")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AspectMode.entries.forEachIndexed { idx, mode ->
+                            val active = aspectMode == mode
+                            TvNavPill(
+                                label = mode.label,
+                                selected = active,
+                                highlightAccent = active,
+                                onClick = { onSelectAspect(mode) },
+                                modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Playback Speed
+            item(key = "settings_speed") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DrawerSectionLabel("Playback speed")
+                    if (syncPlayJoined) {
+                        Text(
+                            text = "Locked to group speed during SyncPlay.",
+                            color = TvColors.textFaint,
+                            fontSize = 12.5.sp,
+                        )
+                    } else {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(PLAYBACK_SPEED_PRESETS) { spd ->
+                                val label = if (spd == spd.toInt().toFloat()) "${spd.toInt()}x" else "${spd}x"
+                                val active = abs(playbackRate - spd) < 0.02f
+                                TvNavPill(
+                                    label = label,
+                                    selected = active,
+                                    highlightAccent = active,
+                                    onClick = { onSelectSpeed(spd) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "settings_div_1") { DrawerDivider() }
+
+            // 3. Audio Boost
+            item(key = "settings_boost") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DrawerSectionLabel("Audio boost")
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(AudioBoostMode.entries) { mode ->
+                            val active = prefs.audioBoostMode == mode
+                            TvNavPill(
+                                label = mode.label,
+                                selected = active,
+                                highlightAccent = active,
+                                onClick = { onSelectBoost(mode) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4. Bluetooth Audio Sync
+            item(key = "settings_bt_sync") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val sign = if (prefs.audioDelayMs > 0L) "+" else ""
+                    DrawerSectionLabel("Bluetooth audio sync")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TvButton(
+                            label = "-25ms",
+                            onClick = { onAdjustAudioDelay(-25L) },
+                            variant = TvButtonVariant.Secondary,
+                            icon = Icons.Rounded.Remove,
+                            compact = true,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(TvColors.surfaceRaised)
+                                .border(1.dp, TvColors.hairline, RoundedCornerShape(8.dp))
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "${sign}${prefs.audioDelayMs} ms",
+                                color = if (prefs.audioDelayMs != 0L) TvColors.accent else TvColors.text,
+                                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                        TvButton(
+                            label = "+25ms",
+                            onClick = { onAdjustAudioDelay(25L) },
+                            variant = TvButtonVariant.Secondary,
+                            icon = Icons.Rounded.Add,
+                            compact = true,
+                        )
+                        if (prefs.audioDelayMs != 0L) {
+                            TvButton(
+                                label = "0",
+                                onClick = onResetAudioDelay,
+                                variant = TvButtonVariant.Ghost,
+                                compact = true,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Negative values compensate for Bluetooth speaker or soundbar lag.",
+                        color = TvColors.textFaint,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            }
+
+            item(key = "settings_div_2") { DrawerDivider() }
+
+            // 5. Stream & Version
+            item(key = "settings_stream_mode") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        DrawerSectionLabel("Stream mode")
+                        if (streamSpecsSummary.isNotBlank()) {
+                            Text(
+                                text = streamSpecsSummary,
+                                color = TvColors.textFaint,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvNavPill(
+                            label = "Direct Play",
+                            selected = !isHls,
+                            highlightAccent = !isHls,
+                            onClick = onSelectDirectPlay,
+                        )
+                        TvNavPill(
+                            label = "HLS Transcode",
+                            selected = isHls,
+                            highlightAccent = isHls,
+                            onClick = onSelectHls,
+                        )
+                    }
+                }
+            }
+
+            if (sources.size > 1) {
+                item(key = "settings_versions_hdr") {
+                    DrawerSectionLabel("Video version")
+                }
+                items(sources, key = { "ver_${it.id}" }) { src ->
+                    val selected = src.id.equals(selectedSourceId, ignoreCase = true)
+                    SelectableRow(
+                        label = src.label,
+                        subtitle = src.name.takeIf { it.isNotBlank() && it != src.label },
+                        selected = selected,
+                        onClick = { onSelectSource(src) },
+                    )
+                }
             }
         }
     }
@@ -672,7 +965,7 @@ private fun DrawerScaffold(
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline)
                 .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -701,12 +994,33 @@ private fun DrawerScaffold(
 }
 
 @Composable
+private fun DrawerColumnHeader(text: String) {
+    Text(
+        text = text,
+        color = TvColors.textFaint,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 1.sp,
+    )
+}
+
+@Composable
 private fun DrawerSectionLabel(text: String) {
     Text(
         text = text,
         color = TvColors.textDim,
         fontSize = 12.5.sp,
         fontWeight = FontWeight.Medium,
+    )
+}
+
+@Composable
+private fun DrawerDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(TvColors.hairline),
     )
 }
 

@@ -38,11 +38,11 @@ import java.util.UUID
 
 enum class PlayerDrawer {
     NONE,
-    AUDIO,
-    SUBTITLES,
+    AUDIO_SUBTITLES,
+    SUBTITLE_STYLE,
     SUBTITLE_SEARCH,
     CHAPTERS,
-    VERSIONS,
+    SETTINGS,
     SYNCPLAY,
 }
 
@@ -257,7 +257,7 @@ class PlayerViewModel(
                         )
                     }
                     is SyncPlayPlayerCommand.RemoteSetAudioStream -> {
-                        selectAudioTrack(cmd.streamIndex)
+                        selectAudioTrack(cmd.streamIndex, closeAfter = false)
                     }
                     is SyncPlayPlayerCommand.RemoteSetSubtitleStream -> {
                         handleRemoteSubtitleSelection(cmd.streamIndex)
@@ -574,6 +574,12 @@ class PlayerViewModel(
         }
     }
 
+    fun setAspectMode(mode: AspectMode) {
+        if (_uiState.value.aspectMode == mode) return
+        _uiState.update { it.copy(aspectMode = mode) }
+        showToast("Aspect: ${mode.label}")
+    }
+
     fun cycleAspectMode() {
         val next = _uiState.value.aspectMode.next()
         _uiState.update { it.copy(aspectMode = next) }
@@ -590,11 +596,11 @@ class PlayerViewModel(
 
     // ------------------------------------------------------------------ Audio Track, Boost & Delay
 
-    fun selectAudioTrack(streamIndex: Int) {
+    fun selectAudioTrack(streamIndex: Int, closeAfter: Boolean = true) {
         val st = _uiState.value
         val item = st.item ?: return
         if (st.selectedAudioIndex == streamIndex) {
-            closeDrawer()
+            if (closeAfter) closeDrawer()
             return
         }
         if (st.isHls) {
@@ -615,11 +621,16 @@ class PlayerViewModel(
                     streamVersion = cur.streamVersion + 1,
                     startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
                     isBuffering = true,
-                    activeDrawer = PlayerDrawer.NONE,
+                    activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
                 )
             }
         } else {
-            _uiState.update { it.copy(selectedAudioIndex = streamIndex, activeDrawer = PlayerDrawer.NONE) }
+            _uiState.update { cur ->
+                cur.copy(
+                    selectedAudioIndex = streamIndex,
+                    activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
+                )
+            }
         }
         showToast("Audio track updated")
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
