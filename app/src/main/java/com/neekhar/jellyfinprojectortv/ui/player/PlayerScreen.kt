@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.view.KeyEvent as AndroidKeyEvent
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -209,6 +210,7 @@ fun PlayerScreen(
     val settingsFocusRequester = remember { FocusRequester() }
     val skipPillFocusRequester = remember { FocusRequester() }
     val nextEpPlayFocusRequester = remember { FocusRequester() }
+    val errorFocusRequester = remember { FocusRequester() }
 
     val trickplayTileCache = remember(okHttpClient, jellyfinApi) {
         TrickplayTileCache(
@@ -666,6 +668,7 @@ fun PlayerScreen(
             delay(10_000L)
             if (!latestState.controlsVisible && latestState.activeSegment?.startMs == activeSeg.startMs) {
                 autoFadedSegmentStartMs = activeSeg.startMs
+                delay(50L)
                 runCatching { rootFocusRequester.requestFocus() }
             }
         }
@@ -717,15 +720,22 @@ fun PlayerScreen(
             isScrubBarFocused = false
             isActionRowFocused = false
             hudFocusTarget = HudFocusTarget.SCRUB_BAR
+            delay(50L)
             if (latestState.showNextEpisodeCard) {
-                delay(50L)
                 runCatching { nextEpPlayFocusRequester.requestFocus() }
             } else if (latestSkipPillVisible) {
-                delay(50L)
                 runCatching { skipPillFocusRequester.requestFocus() }
             } else {
                 runCatching { rootFocusRequester.requestFocus() }
             }
+        }
+    }
+
+    // Focus primary error action whenever a playback error overlay appears
+    LaunchedEffect(state.error) {
+        if (!state.error.isNullOrBlank()) {
+            delay(60L)
+            runCatching { errorFocusRequester.requestFocus() }
         }
     }
 
@@ -744,6 +754,7 @@ fun PlayerScreen(
                 runCatching { skipPillFocusRequester.requestFocus() }
             }
             else -> {
+                delay(50L)
                 runCatching { rootFocusRequester.requestFocus() }
             }
         }
@@ -758,26 +769,33 @@ fun PlayerScreen(
         }
     }
 
-    BackHandler {
-        when {
-            state.activeDrawer == PlayerDrawer.SUBTITLE_SEARCH ||
-                state.activeDrawer == PlayerDrawer.SUBTITLE_STYLE -> {
+    val handlePlayerBack: () -> Unit = {
+        val cur = latestState
+        when (
+            resolvePlayerBackAction(
+                activeDrawer = cur.activeDrawer,
+                hasPendingSeek = pendingSeekTargetMs != null,
+                controlsVisible = cur.controlsVisible,
+                isPlaying = cur.isPlaying,
+                hasError = !cur.error.isNullOrBlank(),
+            )
+        ) {
+            PlayerBackAction.RETURN_TO_AUDIO_SUBTITLES -> {
                 viewModel.openDrawer(PlayerDrawer.AUDIO_SUBTITLES)
             }
-            state.activeDrawer != PlayerDrawer.NONE -> viewModel.closeDrawer()
-            pendingSeekTargetMs != null -> cancelPendingSeek()
-            state.controlsVisible && state.isPlaying -> {
+            PlayerBackAction.CLOSE_DRAWER -> {
+                viewModel.closeDrawer()
+            }
+            PlayerBackAction.CANCEL_PENDING_SEEK -> {
+                cancelPendingSeek()
+                if (cur.isPlaying) {
+                    viewModel.setControlsVisible(false)
+                }
+            }
+            PlayerBackAction.HIDE_CONTROLS -> {
                 viewModel.setControlsVisible(false)
             }
-            !state.controlsVisible && skipPillVisible && activeSeg != null -> {
-                viewModel.dismissSegment(activeSeg.startMs)
-                runCatching { rootFocusRequester.requestFocus() }
-            }
-            !state.controlsVisible && state.showNextEpisodeCard -> {
-                viewModel.dismissNextEpisode()
-                runCatching { rootFocusRequester.requestFocus() }
-            }
-            else -> {
+            PlayerBackAction.EXIT_PLAYER -> {
                 scheduledUnpauseJob?.cancel()
                 exoPlayer.pause()
                 viewModel.reportStopSync(exoPlayer.currentPosition.coerceAtLeast(0L))
@@ -786,17 +804,26 @@ fun PlayerScreen(
         }
     }
 
+    BackHandler(onBack = handlePlayerBack)
+
     var progressBarWidthPx by remember { mutableIntStateOf(0) }
 
+    // IMPORTANT: Keep .focusable() OFF this parent Box. Having a focusable ancestor above
+    // interactive children causes AndroidComposeView's Key.Back -> FocusDirection.Exit to
+    // move focus up ("unselect") and swallow the first Back click before BackHandler runs.
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(TvColors.bg)
-            .focusRequester(rootFocusRequester)
-            .focusable()
             .onPreviewKeyEvent { keyEvent ->
-                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 val code = keyEvent.nativeKeyEvent.keyCode
+                if (code == AndroidKeyEvent.KEYCODE_ESCAPE) {
+                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
+                        handlePlayerBack()
+                    }
+                    return@onPreviewKeyEvent true
+                }
+                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 val repeat = keyEvent.nativeKeyEvent.repeatCount
 
                 // Global hardware media remote keys work regardless of HUD state
@@ -908,7 +935,9 @@ fun PlayerScreen(
                         }
                     }
                 } else {
-                    interactionTick++
+                    if (code != AndroidKeyEvent.KEYCODE_BACK) {
+                        interactionTick++
+                    }
                     // Guard against rapid Left/Right taps during the brief 50ms focus transfer onto the Scrub Bar
                     if (!isActionRowFocused && !isScrubBarFocused && pendingSeekTargetMs != null) {
                         when (code) {
@@ -932,6 +961,21 @@ fun PlayerScreen(
                 false
             },
     ) {
+        // Dedicated leaf focus sink when HUD and drawers are hidden.
+        // Sibling (not ancestor) of all interactive UI so Back never unselects before closing.
+        Box(
+            modifier = Modifier
+                .size(1.dp)
+                .focusRequester(rootFocusRequester)
+                .focusProperties {
+                    canFocus = !state.controlsVisible &&
+                        state.activeDrawer == PlayerDrawer.NONE &&
+                        state.error == null &&
+                        !state.showNextEpisodeCard
+                }
+                .focusable(),
+        )
+
         // Video surface with live AspectMode & SubtitleView styling
         val targetResizeMode = aspectModeToResizeMode(state.aspectMode)
         AndroidView(
@@ -942,6 +986,9 @@ fun PlayerScreen(
                     resizeMode = targetResizeMode
                     keepScreenOn = idleStage != IdleStage.AUTO_SLEEP
                     setBackgroundColor(AndroidColor.BLACK)
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                     subtitleView?.let { applySubtitleViewPrefs(it, state.playerPrefs) }
                 }
             },
@@ -1010,11 +1057,13 @@ fun PlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(TvColors.scrim),
+                    .background(TvColors.scrim)
+                    .padding(32.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
                     modifier = Modifier
+                        .widthIn(max = 640.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(TvColors.surface)
                         .border(1.dp, TvColors.hairline, RoundedCornerShape(16.dp))
@@ -1040,6 +1089,7 @@ fun PlayerScreen(
                                 onClick = { viewModel.switchToHlsFallback() },
                                 variant = TvButtonVariant.Primary,
                                 icon = Icons.Rounded.HighQuality,
+                                modifier = Modifier.focusRequester(errorFocusRequester),
                             )
                         }
                         TvButton(
@@ -1055,6 +1105,7 @@ fun PlayerScreen(
                             },
                             variant = TvButtonVariant.Secondary,
                             icon = Icons.Rounded.Refresh,
+                            modifier = if (state.isHls) Modifier.focusRequester(errorFocusRequester) else Modifier,
                         )
                         TvButton(
                             label = "Back",
@@ -1873,7 +1924,7 @@ private fun HudActionPill(
             border = Border(BorderStroke(1.dp, borderColor), shape = shape),
             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),

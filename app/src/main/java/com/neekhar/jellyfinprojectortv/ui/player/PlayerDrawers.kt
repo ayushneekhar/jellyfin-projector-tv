@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -130,23 +131,26 @@ internal fun AudioSubtitlesOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(TvColors.overlay),
+            .background(TvColors.overlay)
+            .padding(horizontal = 32.dp, vertical = 24.dp),
     ) {
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
-                .fillMaxWidth(0.78f)
+                .fillMaxWidth(0.88f)
                 .widthIn(max = 820.dp)
-                .fillMaxHeight(0.78f)
+                .fillMaxHeight(0.88f)
                 .clip(panelShape)
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
-                .padding(horizontal = 28.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // Header
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -170,21 +174,25 @@ internal fun AudioSubtitlesOverlay(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 // Left column: Audio
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    DrawerColumnHeader("AUDIO")
+                    DrawerColumnHeader(
+                        text = "AUDIO",
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
                     if (audioTracks.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f),
+                                .weight(1f)
+                                .padding(horizontal = 12.dp),
                             contentAlignment = Alignment.CenterStart,
                         ) {
                             Text(
@@ -197,6 +205,7 @@ internal fun AudioSubtitlesOverlay(
                         LazyColumn(
                             state = audioListState,
                             modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             itemsIndexed(audioTracks, key = { _, tr -> "aud_${tr.streamIndex}" }) { idx, tr ->
@@ -228,12 +237,16 @@ internal fun AudioSubtitlesOverlay(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    DrawerColumnHeader("SUBTITLES")
+                    DrawerColumnHeader(
+                        text = "SUBTITLES",
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
                     LazyColumn(
                         state = subListState,
                         modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         item(key = "sub_off") {
@@ -264,11 +277,13 @@ internal fun AudioSubtitlesOverlay(
                 }
             }
 
-            DrawerDivider()
+            DrawerDivider(modifier = Modifier.padding(horizontal = 12.dp))
 
             // Footer secondary actions
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -327,22 +342,32 @@ internal fun SubtitleStyleDrawer(
         runCatching { firstFocus.requestFocus() }
     }
 
-    DrawerScaffold(title = "Timing & Style", widthDp = 440, onClose = onClose) {
+    DrawerScaffold(title = "Timing & Style", widthDp = 480, onClose = onClose) {
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             LazyColumn(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 item(key = "sub_offset_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         DrawerSectionLabel("Subtitle timing offset")
                         val sign = if (subtitleOffsetMs > 0L) "+" else ""
                         val formatted = String.format(Locale.US, "%s%.2fs", sign, subtitleOffsetMs / 1000.0)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -404,12 +429,22 @@ internal fun SubtitleStyleDrawer(
                     }
                 }
 
-                item(key = "sub_divider_1") { DrawerDivider() }
+                item(key = "sub_divider_1") {
+                    DrawerDivider(modifier = Modifier.padding(horizontal = 20.dp))
+                }
 
                 item(key = "sub_size_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         DrawerSectionLabel("Text size")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             SUBTITLE_SIZE_PRESETS.forEachIndexed { idx, (label, scale) ->
                                 val active = abs(prefs.subtitleSizeScale - scale) < 0.08f
                                 TvNavPill(
@@ -429,9 +464,19 @@ internal fun SubtitleStyleDrawer(
                 }
 
                 item(key = "sub_bg_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DrawerSectionLabel("Background")
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        DrawerSectionLabel(
+                            text = "Background",
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             items(SubtitleBgStyle.entries) { style ->
                                 val active = prefs.subtitleBgStyle == style
                                 TvNavPill(
@@ -446,9 +491,17 @@ internal fun SubtitleStyleDrawer(
                 }
 
                 item(key = "sub_margin_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         DrawerSectionLabel("Bottom margin")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             SUBTITLE_MARGIN_PRESETS.forEach { pct ->
                                 val active = prefs.subtitleBottomMarginPct == pct
                                 TvNavPill(
@@ -463,13 +516,19 @@ internal fun SubtitleStyleDrawer(
                 }
             }
 
-            TvButton(
-                label = "Back to Audio & Subtitles",
-                onClick = onBackToAudioSubtitles,
-                variant = TvButtonVariant.Secondary,
-                compact = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+            ) {
+                TvButton(
+                    label = "Back to Audio & Subtitles",
+                    onClick = onBackToAudioSubtitles,
+                    variant = TvButtonVariant.Secondary,
+                    compact = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 }
@@ -489,12 +548,16 @@ internal fun RemoteSubtitleSearchDrawer(
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    DrawerScaffold(title = "Search Subtitles", widthDp = 460, onClose = onClose) {
+    DrawerScaffold(title = "Search Subtitles", widthDp = 480, onClose = onClose) {
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 itemsIndexed(REMOTE_SUB_LANGUAGES) { idx, (code, label) ->
                     val active = language.equals(code, ignoreCase = true)
                     TvNavPill(
@@ -512,7 +575,8 @@ internal fun RemoteSubtitleSearchDrawer(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         CircularProgressIndicator(
@@ -526,7 +590,8 @@ internal fun RemoteSubtitleSearchDrawer(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(text = error, color = TvColors.textDim, fontSize = 13.5.sp)
@@ -534,7 +599,10 @@ internal fun RemoteSubtitleSearchDrawer(
                 }
                 else -> {
                     LazyColumn(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(results, key = { it.id }) { sub ->
@@ -559,6 +627,7 @@ internal fun RemoteSubtitleSearchDrawer(
                                     ),
                                     focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
                                 ),
+                                scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -616,13 +685,19 @@ internal fun RemoteSubtitleSearchDrawer(
                 }
             }
 
-            TvButton(
-                label = "Back to Audio & Subtitles",
-                onClick = onBackToSubtitles,
-                variant = TvButtonVariant.Secondary,
-                compact = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+            ) {
+                TvButton(
+                    label = "Back to Audio & Subtitles",
+                    onClick = onBackToSubtitles,
+                    variant = TvButtonVariant.Secondary,
+                    compact = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 }
@@ -644,14 +719,17 @@ internal fun ChaptersDrawer(
 
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    DrawerScaffold(title = "Chapters", widthDp = 430, onClose = onClose) {
+    DrawerScaffold(title = "Chapters", widthDp = 460, onClose = onClose) {
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 itemsIndexed(chapters, key = { idx, ch -> "ch_${idx}_${ch.startMs}" }) { idx, ch ->
@@ -677,6 +755,7 @@ internal fun ChaptersDrawer(
                             ),
                             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
                         ),
+                        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
                     ) {
                         Row(
                             modifier = Modifier
@@ -721,15 +800,21 @@ internal fun ChaptersDrawer(
             }
 
             if (nextEpisode != null) {
-                DrawerDivider()
-                TvButton(
-                    label = "Next: ${nextEpisode.name}",
-                    onClick = onPlayNextEpisode,
-                    variant = TvButtonVariant.Secondary,
-                    icon = Icons.Rounded.SkipNext,
-                    compact = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DrawerDivider(modifier = Modifier.padding(horizontal = 20.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                ) {
+                    TvButton(
+                        label = "Next: ${nextEpisode.name}",
+                        onClick = onPlayNextEpisode,
+                        variant = TvButtonVariant.Secondary,
+                        icon = Icons.Rounded.SkipNext,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }
@@ -762,16 +847,25 @@ internal fun PlaybackSettingsDrawer(
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    DrawerScaffold(title = "Settings", widthDp = 460, onClose = onClose) {
+    DrawerScaffold(title = "Settings", widthDp = 480, onClose = onClose) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 1. Aspect / Zoom
             item(key = "settings_aspect") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     DrawerSectionLabel("Aspect / Zoom")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         AspectMode.entries.forEachIndexed { idx, mode ->
                             val active = aspectMode == mode
                             TvNavPill(
@@ -788,16 +882,27 @@ internal fun PlaybackSettingsDrawer(
 
             // 2. Playback Speed
             item(key = "settings_speed") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Playback speed")
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    DrawerSectionLabel(
+                        text = "Playback speed",
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
                     if (syncPlayJoined) {
                         Text(
                             text = "Locked to group speed during SyncPlay.",
                             color = TvColors.textFaint,
                             fontSize = 12.5.sp,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                         )
                     } else {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             items(PLAYBACK_SPEED_PRESETS) { spd ->
                                 val label = if (spd == spd.toInt().toFloat()) "${spd.toInt()}x" else "${spd}x"
                                 val active = abs(playbackRate - spd) < 0.02f
@@ -813,13 +918,25 @@ internal fun PlaybackSettingsDrawer(
                 }
             }
 
-            item(key = "settings_div_1") { DrawerDivider() }
+            item(key = "settings_div_1") {
+                DrawerDivider(modifier = Modifier.padding(horizontal = 20.dp))
+            }
 
             // 3. Audio Boost
             item(key = "settings_boost") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DrawerSectionLabel("Audio boost")
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    DrawerSectionLabel(
+                        text = "Audio boost",
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         items(AudioBoostMode.entries) { mode ->
                             val active = prefs.audioBoostMode == mode
                             TvNavPill(
@@ -835,11 +952,18 @@ internal fun PlaybackSettingsDrawer(
 
             // 4. Bluetooth Audio Sync
             item(key = "settings_bt_sync") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     val sign = if (prefs.audioDelayMs > 0L) "+" else ""
                     DrawerSectionLabel("Bluetooth audio sync")
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -889,11 +1013,18 @@ internal fun PlaybackSettingsDrawer(
                 }
             }
 
-            item(key = "settings_div_2") { DrawerDivider() }
+            item(key = "settings_div_2") {
+                DrawerDivider(modifier = Modifier.padding(horizontal = 20.dp))
+            }
 
             // 5. Stream & Version
             item(key = "settings_stream_mode") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -901,16 +1032,21 @@ internal fun PlaybackSettingsDrawer(
                     ) {
                         DrawerSectionLabel("Stream mode")
                         if (streamSpecsSummary.isNotBlank()) {
+                            Spacer(Modifier.width(12.dp))
                             Text(
                                 text = streamSpecsSummary,
                                 color = TvColors.textFaint,
                                 fontSize = 11.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         TvNavPill(
                             label = "Direct Play",
                             selected = !isHls,
@@ -929,7 +1065,10 @@ internal fun PlaybackSettingsDrawer(
 
             if (sources.size > 1) {
                 item(key = "settings_versions_hdr") {
-                    DrawerSectionLabel("Video version")
+                    DrawerSectionLabel(
+                        text = "Video version",
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
                 }
                 items(sources, key = { "ver_${it.id}" }) { src ->
                     val selected = src.id.equals(selectedSourceId, ignoreCase = true)
@@ -938,6 +1077,7 @@ internal fun PlaybackSettingsDrawer(
                         subtitle = src.name.takeIf { it.isNotBlank() && it != src.label },
                         selected = selected,
                         onClick = { onSelectSource(src) },
+                        modifier = Modifier.padding(horizontal = 20.dp),
                     )
                 }
             }
@@ -952,23 +1092,28 @@ private fun DrawerScaffold(
     onClose: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val panelShape = RoundedCornerShape(18.dp)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(TvColors.overlay),
+            .background(TvColors.overlay)
+            .padding(horizontal = 28.dp, vertical = 24.dp),
     ) {
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
                 .width(widthDp.dp)
+                .clip(panelShape)
                 .background(TvColors.surface)
-                .border(1.dp, TvColors.hairline)
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .border(1.dp, TvColors.hairline, panelShape)
+                .padding(top = 20.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -986,7 +1131,11 @@ private fun DrawerScaffold(
                     compact = true,
                 )
             }
-            Box(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
                 content()
             }
         }
@@ -994,30 +1143,38 @@ private fun DrawerScaffold(
 }
 
 @Composable
-private fun DrawerColumnHeader(text: String) {
+private fun DrawerColumnHeader(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
     Text(
         text = text,
         color = TvColors.textFaint,
         fontSize = 11.5.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 1.sp,
+        modifier = modifier,
     )
 }
 
 @Composable
-private fun DrawerSectionLabel(text: String) {
+private fun DrawerSectionLabel(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
     Text(
         text = text,
         color = TvColors.textDim,
         fontSize = 12.5.sp,
         fontWeight = FontWeight.Medium,
+        modifier = modifier,
     )
 }
 
 @Composable
-private fun DrawerDivider() {
+private fun DrawerDivider(modifier: Modifier = Modifier) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(1.dp)
             .background(TvColors.hairline),
@@ -1051,6 +1208,7 @@ private fun SelectableRow(
             ),
             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
         ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
     ) {
         Row(
             modifier = Modifier

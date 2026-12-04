@@ -46,6 +46,37 @@ enum class PlayerDrawer {
     SYNCPLAY,
 }
 
+enum class PlayerBackAction {
+    RETURN_TO_AUDIO_SUBTITLES,
+    CLOSE_DRAWER,
+    CANCEL_PENDING_SEEK,
+    HIDE_CONTROLS,
+    EXIT_PLAYER,
+}
+
+/**
+ * Deterministic 1-click Back resolution for the player:
+ * - Sub-drawers (Timing & Style / Search Subtitles) return to Audio & Subtitles in 1 click.
+ * - Any top-level drawer/overlay closes in 1 click.
+ * - Pending scrub cancels in 1 click.
+ * - Visible HUD while actively playing hides in 1 click (next click exits).
+ * - Hidden HUD (even if Skip Intro or Next Episode is shown), paused, loading, or error exits in 1 click.
+ */
+internal fun resolvePlayerBackAction(
+    activeDrawer: PlayerDrawer,
+    hasPendingSeek: Boolean,
+    controlsVisible: Boolean,
+    isPlaying: Boolean,
+    hasError: Boolean,
+): PlayerBackAction = when {
+    activeDrawer == PlayerDrawer.SUBTITLE_SEARCH ||
+        activeDrawer == PlayerDrawer.SUBTITLE_STYLE -> PlayerBackAction.RETURN_TO_AUDIO_SUBTITLES
+    activeDrawer != PlayerDrawer.NONE -> PlayerBackAction.CLOSE_DRAWER
+    hasPendingSeek -> PlayerBackAction.CANCEL_PENDING_SEEK
+    controlsVisible && isPlaying && !hasError -> PlayerBackAction.HIDE_CONTROLS
+    else -> PlayerBackAction.EXIT_PLAYER
+}
+
 enum class AspectMode(val label: String) {
     FIT("Fit"),
     FILL("Fill"),

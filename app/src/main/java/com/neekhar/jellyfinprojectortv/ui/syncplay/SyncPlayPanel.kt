@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -77,24 +78,30 @@ fun SyncPlaySidePanel(
         runCatching { primaryFocus.requestFocus() }
     }
 
+    val panelShape = RoundedCornerShape(18.dp)
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(TvColors.overlay),
+            .background(TvColors.overlay)
+            .padding(horizontal = 28.dp, vertical = 24.dp),
     ) {
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .width(440.dp)
+                .width(460.dp)
+                .clip(panelShape)
                 .background(TvColors.surface)
-                .border(1.dp, TvColors.hairline)
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .border(1.dp, TvColors.hairline, panelShape)
+                .padding(top = 20.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // Header
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -137,6 +144,7 @@ fun SyncPlaySidePanel(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(TvColors.badSoft)
                         .border(1.dp, TvColors.bad.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
@@ -155,6 +163,7 @@ fun SyncPlaySidePanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(TvColors.surfaceRaised)
                         .border(1.dp, TvColors.hairline, RoundedCornerShape(12.dp))
@@ -204,14 +213,17 @@ fun SyncPlaySidePanel(
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp),
                 )
 
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
+                        .padding(horizontal = 20.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(TvColors.surfaceRaised),
+                    contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     itemsIndexed(
                         items = syncPlayState.participants,
@@ -267,7 +279,12 @@ fun SyncPlaySidePanel(
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     if (onQueueCurrentItem != null && !currentItemId.isNullOrBlank()) {
                         TvButton(
                             label = if (!currentItemTitle.isNullOrBlank()) {
@@ -292,20 +309,26 @@ fun SyncPlaySidePanel(
                 }
             } else {
                 // Not joined yet
-                TvButton(
-                    label = if (!currentItemId.isNullOrBlank()) {
-                        "Start SyncPlay for this video"
-                    } else {
-                        "Create SyncPlay group"
-                    },
-                    onClick = onCreateGroup,
-                    variant = TvButtonVariant.Primary,
-                    icon = Icons.Rounded.Add,
-                    busy = syncPlayState.busy,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(primaryFocus),
-                )
+                        .padding(horizontal = 20.dp, vertical = 2.dp),
+                ) {
+                    TvButton(
+                        label = if (!currentItemId.isNullOrBlank()) {
+                            "Start SyncPlay for this video"
+                        } else {
+                            "Create SyncPlay group"
+                        },
+                        onClick = onCreateGroup,
+                        variant = TvButtonVariant.Primary,
+                        icon = Icons.Rounded.Add,
+                        busy = syncPlayState.busy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(primaryFocus),
+                    )
+                }
 
                 Text(
                     text = "OPEN GROUPS",
@@ -313,6 +336,7 @@ fun SyncPlaySidePanel(
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp),
                 )
 
                 when {
@@ -320,7 +344,8 @@ fun SyncPlaySidePanel(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f),
+                                .weight(1f)
+                                .padding(horizontal = 20.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             CircularProgressIndicator(
@@ -334,7 +359,8 @@ fun SyncPlaySidePanel(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f),
+                                .weight(1f)
+                                .padding(horizontal = 20.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -350,6 +376,7 @@ fun SyncPlaySidePanel(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f),
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             items(syncPlayState.openGroups, key = { it.groupId }) { grp ->
@@ -372,7 +399,7 @@ fun SyncPlaySidePanel(
                                         border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
                                         focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
                                     ),
-                                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+                                    scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
                                 ) {
                                     Row(
                                         modifier = Modifier

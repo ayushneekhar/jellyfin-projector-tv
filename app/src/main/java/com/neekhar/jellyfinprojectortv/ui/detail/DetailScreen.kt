@@ -305,7 +305,10 @@ fun DetailScreen(
                                             fontSize = 12.5.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
-                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
                                             items(playable.mediaSources, key = { it.id }) { src ->
                                                 val isChosen = src.id.equals(selectedSourceId, ignoreCase = true)
                                                 TvNavPill(
@@ -395,7 +398,10 @@ fun DetailScreen(
                     // Season tabs (if series)
                     if (state.seasons.isNotEmpty()) {
                         item(key = "seasons") {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 items(state.seasons, key = { it.id }) { season ->
                                     TvNavPill(
                                         label = season.name,
@@ -458,7 +464,7 @@ private fun EpisodeRowCard(
             border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.015f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
     ) {
         Row(
             modifier = Modifier

@@ -2,9 +2,11 @@ package com.neekhar.jellyfinprojectortv.ui
 
 import android.content.Context
 import android.media.AudioManager
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +46,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -334,6 +340,7 @@ private fun SignedInShell(
 
     val openPlayer: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit =
         { item, startMs, mediaSourceId ->
+            showSyncPlayPanel = false
             if (syncPlayState.joined) {
                 container.syncPlayManager.queueItemInGroup(item.id, startMs)
                 backStack.add(
@@ -358,6 +365,7 @@ private fun SignedInShell(
 
     val startSyncPlayForItem: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit =
         { item, startMs, mediaSourceId ->
+            showSyncPlayPanel = false
             if (syncPlayState.joined) {
                 container.syncPlayManager.queueItemInGroup(item.id, startMs)
             } else {
@@ -385,7 +393,8 @@ private fun SignedInShell(
     val hasPendingUpdate = updateState is ApkUpdateState.UpdateAvailable ||
         updateState is ApkUpdateState.ReadyToInstall
 
-    BackHandler(enabled = showSyncPlayPanel || backStack.size > 1 || activeTab != MainTab.HOME) {
+    val canHandleShellBack = showSyncPlayPanel || backStack.size > 1 || activeTab != MainTab.HOME
+    val handleShellBack: () -> Unit = {
         when {
             showSyncPlayPanel -> showSyncPlayPanel = false
             backStack.size > 1 -> {
@@ -398,11 +407,38 @@ private fun SignedInShell(
         }
     }
 
+    BackHandler(enabled = canHandleShellBack, onBack = handleShellBack)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(TvColors.bg),
+            .background(TvColors.bg)
+            .onPreviewKeyEvent { keyEvent ->
+                if (currentRoute !is AppRoute.Player &&
+                    canHandleShellBack &&
+                    keyEvent.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_ESCAPE
+                ) {
+                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
+                        handleShellBack()
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .focusProperties {
+                    onEnter = {
+                        if (showSyncPlayPanel && currentRoute !is AppRoute.Player) {
+                            cancelFocusChange()
+                        }
+                    }
+                }
+                .focusGroup(),
+        ) {
         when (currentRoute) {
             is AppRoute.Main -> {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -545,6 +581,7 @@ private fun SignedInShell(
                     },
                 )
             }
+        }
         }
 
         // Global SyncPlay panel overlay (for Home / Library / Search / Detail)
@@ -842,24 +879,27 @@ private fun AccountSettingsView(
 
             Spacer(Modifier.height(4.dp))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvButton(
                     label = "Refresh Library",
                     onClick = onRefreshHome,
                     variant = TvButtonVariant.Secondary,
                     icon = Icons.Rounded.Refresh,
+                    compact = true,
                 )
                 TvButton(
                     label = "SyncPlay",
                     onClick = onOpenSyncPlay,
                     variant = TvButtonVariant.Secondary,
                     icon = Icons.Rounded.Group,
+                    compact = true,
                 )
                 TvButton(
                     label = "Sign Out",
                     onClick = onSignOut,
                     variant = TvButtonVariant.Danger,
                     icon = Icons.AutoMirrored.Rounded.Logout,
+                    compact = true,
                 )
             }
         }

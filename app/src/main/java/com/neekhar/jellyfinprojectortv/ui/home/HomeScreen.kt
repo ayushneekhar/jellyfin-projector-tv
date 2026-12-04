@@ -132,7 +132,7 @@ fun HomeScreen(
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
                                 items(state.feed.continueWatching, key = { "cw_${it.id}" }) { item ->
@@ -155,7 +155,7 @@ fun HomeScreen(
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
                                 items(state.feed.nextUp, key = { "nu_${it.id}" }) { item ->
@@ -178,7 +178,7 @@ fun HomeScreen(
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
                                 items(state.feed.recentlyAdded, key = { "ra_${it.id}" }) { item ->
@@ -201,7 +201,7 @@ fun HomeScreen(
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
                                 items(state.feed.libraries, key = { "lib_${it.id}" }) { lib ->
@@ -366,7 +366,7 @@ private fun LibraryTile(
             border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
         Row(
             modifier = Modifier

@@ -54,6 +54,7 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             LazyRow(
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.weight(1f),
             ) {
@@ -131,7 +132,7 @@ fun LibraryScreen(
             else -> {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 142.dp),
-                    contentPadding = PaddingValues(horizontal = 40.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 40.dp, vertical = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                     modifier = Modifier.fillMaxSize(),

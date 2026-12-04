@@ -8,7 +8,10 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
+import com.neekhar.jellyfinprojectortv.ui.player.PlayerBackAction
+import com.neekhar.jellyfinprojectortv.ui.player.PlayerDrawer
 import com.neekhar.jellyfinprojectortv.ui.player.WebVttShifter
+import com.neekhar.jellyfinprojectortv.ui.player.resolvePlayerBackAction
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -208,5 +211,105 @@ class CinemaAndUpdaterTest {
         assertEquals(30_000L, segs[0].startMs)
         assertEquals(120_000L, segs[0].endMs)
         assertEquals(MediaSegmentType.OUTRO, segs[1].type)
+    }
+
+    @Test
+    fun `resolvePlayerBackAction closes popups and exits player in single click without traps`() {
+        // Sub-drawers step back to Audio & Subtitles in 1 click
+        assertEquals(
+            PlayerBackAction.RETURN_TO_AUDIO_SUBTITLES,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.SUBTITLE_STYLE,
+                hasPendingSeek = false,
+                controlsVisible = true,
+                isPlaying = true,
+                hasError = false,
+            ),
+        )
+        assertEquals(
+            PlayerBackAction.RETURN_TO_AUDIO_SUBTITLES,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.SUBTITLE_SEARCH,
+                hasPendingSeek = false,
+                controlsVisible = true,
+                isPlaying = true,
+                hasError = false,
+            ),
+        )
+
+        // Every top-level drawer closes in 1 click
+        for (drawer in listOf(
+            PlayerDrawer.AUDIO_SUBTITLES,
+            PlayerDrawer.CHAPTERS,
+            PlayerDrawer.SETTINGS,
+            PlayerDrawer.SYNCPLAY,
+        )) {
+            assertEquals(
+                PlayerBackAction.CLOSE_DRAWER,
+                resolvePlayerBackAction(
+                    activeDrawer = drawer,
+                    hasPendingSeek = false,
+                    controlsVisible = true,
+                    isPlaying = true,
+                    hasError = false,
+                ),
+            )
+        }
+
+        // Pending scrub cancels in 1 click
+        assertEquals(
+            PlayerBackAction.CANCEL_PENDING_SEEK,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = true,
+                controlsVisible = true,
+                isPlaying = true,
+                hasError = false,
+            ),
+        )
+
+        // Visible HUD while playing hides in 1 click; next Back (HUD hidden) exits in 1 click
+        assertEquals(
+            PlayerBackAction.HIDE_CONTROLS,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = true,
+                isPlaying = true,
+                hasError = false,
+            ),
+        )
+        assertEquals(
+            PlayerBackAction.EXIT_PLAYER,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = false,
+                isPlaying = true,
+                hasError = false,
+            ),
+        )
+
+        // Paused or error exits in 1 click even when HUD is visible
+        assertEquals(
+            PlayerBackAction.EXIT_PLAYER,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = true,
+                isPlaying = false,
+                hasError = false,
+            ),
+        )
+        assertEquals(
+            PlayerBackAction.EXIT_PLAYER,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = true,
+                isPlaying = true,
+                hasError = true,
+            ),
+        )
     }
 }

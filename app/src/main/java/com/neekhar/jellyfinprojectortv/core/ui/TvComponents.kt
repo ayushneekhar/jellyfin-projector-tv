@@ -137,7 +137,7 @@ fun TvButton(
                 shape = shape,
             ),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
         Row(
             modifier = Modifier.padding(pad),
@@ -221,7 +221,7 @@ fun TvNavPill(
                 shape = shape,
             ),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -324,7 +324,7 @@ fun TvPosterCard(
                 border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
                 focusedBorder = Border(BorderStroke(2.5.dp, TvColors.accent), shape = shape),
             ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 val imgUrl = item.posterUrl ?: item.thumbUrl ?: item.backdropUrl
@@ -444,7 +444,7 @@ fun TvLandscapeCard(
                 border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
                 focusedBorder = Border(BorderStroke(2.5.dp, TvColors.accent), shape = shape),
             ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 val imgUrl = item.thumbUrl ?: item.backdropUrl ?: item.posterUrl

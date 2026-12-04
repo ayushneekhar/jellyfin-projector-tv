@@ -42,6 +42,9 @@ class MainActivity : ComponentActivity() {
             swallowedWakeKeyCode = null
             return true
         }
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            swallowedWakeKeyCode = null
+        }
         tracker.recordUserActivity()
         return super.dispatchKeyEvent(event)
     }
