@@ -48,6 +48,9 @@ class SyncPlayManager(
     private val _volumeCommands = MutableSharedFlow<RemoteVolumeCommand>(extraBufferCapacity = 16)
     val volumeCommands: SharedFlow<RemoteVolumeCommand> = _volumeCommands.asSharedFlow()
 
+    private val _deviceAudioChanges = MutableSharedFlow<DeviceAudioState>(extraBufferCapacity = 16)
+    val deviceAudioChanges: SharedFlow<DeviceAudioState> = _deviceAudioChanges.asSharedFlow()
+
     private val _remoteActivitySignals = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     val remoteActivitySignals: SharedFlow<Unit> = _remoteActivitySignals.asSharedFlow()
 
@@ -136,6 +139,15 @@ class SyncPlayManager(
 
     fun updateLoadedItem(jellyfinItemId: String) {
         currentLoadedItemId = jellyfinItemId.trim()
+    }
+
+    fun notifyDeviceAudioStateChanged(volumeLevel: Int, isMuted: Boolean) {
+        _deviceAudioChanges.tryEmit(
+            DeviceAudioState(
+                volumeLevel = volumeLevel.coerceIn(0, 100),
+                isMuted = isMuted,
+            ),
+        )
     }
 
     fun refreshOpenGroups() {

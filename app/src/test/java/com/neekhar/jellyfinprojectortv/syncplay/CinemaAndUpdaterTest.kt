@@ -8,10 +8,17 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
+import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerBackAction
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerDrawer
+import com.neekhar.jellyfinprojectortv.ui.player.VolumeChangeDebouncer
 import com.neekhar.jellyfinprojectortv.ui.player.WebVttShifter
+import com.neekhar.jellyfinprojectortv.ui.player.canReportVolumeChange
 import com.neekhar.jellyfinprojectortv.ui.player.resolvePlayerBackAction
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -309,6 +316,134 @@ class CinemaAndUpdaterTest {
                 controlsVisible = true,
                 isPlaying = true,
                 hasError = true,
+            ),
+        )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `VolumeChangeDebouncer seeds silently, coalesces rapid taps, and reports single changes within 120ms`() = runTest {
+        val reported = mutableListOf<DeviceAudioState>()
+        val debouncer = VolumeChangeDebouncer(
+            scope = this,
+            debounceMs = VolumeChangeDebouncer.VOLUME_CHANGE_DEBOUNCE_MS,
+            onReport = { reported += it },
+        )
+
+        // Initial seed does not emit a spurious VolumeChange
+        debouncer.onAudioState(volumeLevel = 40, isMuted = false, forceReport = false)
+        assertEquals(40, debouncer.lastVolumeLevel)
+        assertFalse(debouncer.lastIsMuted)
+        advanceTimeBy(500L)
+        runCurrent()
+        assertTrue(reported.isEmpty())
+
+        // Identical polling ticks do not emit
+        debouncer.onAudioState(volumeLevel = 40, isMuted = false, forceReport = false)
+        advanceTimeBy(500L)
+        runCurrent()
+        assertTrue(reported.isEmpty())
+
+        // Rapid Vol+ taps coalesce into a single VolumeChange report with the final level
+        for (lvl in listOf(47, 53, 60, 67, 73)) {
+            debouncer.onAudioState(volumeLevel = lvl, isMuted = false, forceReport = true)
+            advanceTimeBy(50L)
+            runCurrent()
+        }
+        assertTrue(reported.isEmpty())
+
+        // Follow-up OS broadcast with the same level must not reset the timer or duplicate the report
+        debouncer.onAudioState(volumeLevel = 73, isMuted = false, forceReport = false)
+        advanceTimeBy(70L) // 50ms + 70ms = 120ms since last tap
+        runCurrent()
+        assertEquals(listOf(DeviceAudioState(volumeLevel = 73, isMuted = false)), reported)
+
+        // Mute toggle at same volumeLevel triggers a debounced report
+        debouncer.onAudioState(volumeLevel = 73, isMuted = true, forceReport = false)
+        advanceTimeBy(120L)
+        runCurrent()
+        assertEquals(
+            listOf(
+                DeviceAudioState(volumeLevel = 73, isMuted = false),
+                DeviceAudioState(volumeLevel = 73, isMuted = true),
+            ),
+            reported,
+        )
+
+        // Remote command at clamped level (forceReport = true) still reports once
+        debouncer.onAudioState(volumeLevel = 100, isMuted = false, forceReport = false)
+        advanceTimeBy(120L)
+        runCurrent()
+        assertEquals(3, reported.size)
+        debouncer.onAudioState(volumeLevel = 100, isMuted = false, forceReport = true)
+        advanceTimeBy(120L)
+        runCurrent()
+        assertEquals(4, reported.size)
+        assertEquals(DeviceAudioState(volumeLevel = 100, isMuted = false), reported.last())
+
+        // cancelPending suppresses in-flight reports (e.g., on playback stop)
+        debouncer.onAudioState(volumeLevel = 80, isMuted = false, forceReport = true)
+        advanceTimeBy(60L)
+        debouncer.cancelPending()
+        advanceTimeBy(200L)
+        runCurrent()
+        assertEquals(4, reported.size)
+    }
+
+    @Test
+    fun `canReportVolumeChange allows playing and paused sessions while guarding loading, ended, and stopped`() {
+        assertTrue(
+            canReportVolumeChange(
+                loading = false,
+                hasItem = true,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+            ),
+        )
+        assertFalse(
+            canReportVolumeChange(
+                loading = true,
+                hasItem = true,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+            ),
+        )
+        assertFalse(
+            canReportVolumeChange(
+                loading = false,
+                hasItem = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+            ),
+        )
+        assertFalse(
+            canReportVolumeChange(
+                loading = false,
+                hasItem = true,
+                playSessionId = "",
+                stopReportedForSessionId = "",
+                isEnded = false,
+            ),
+        )
+        assertFalse(
+            canReportVolumeChange(
+                loading = false,
+                hasItem = true,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "sess1",
+                isEnded = false,
+            ),
+        )
+        assertFalse(
+            canReportVolumeChange(
+                loading = false,
+                hasItem = true,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = true,
             ),
         )
     }

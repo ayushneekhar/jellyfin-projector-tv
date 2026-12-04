@@ -75,6 +75,7 @@ import com.neekhar.jellyfinprojectortv.core.update.ApkRelease
 import com.neekhar.jellyfinprojectortv.core.update.ApkUpdateState
 import com.neekhar.jellyfinprojectortv.core.update.InstallLaunchResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeAction
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeCommand
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayNavigationEvent
@@ -89,6 +90,7 @@ import com.neekhar.jellyfinprojectortv.ui.login.LoginScreen
 import com.neekhar.jellyfinprojectortv.ui.login.LoginViewModel
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerScreen
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerViewModel
+import com.neekhar.jellyfinprojectortv.ui.player.readDeviceAudioState
 import com.neekhar.jellyfinprojectortv.ui.search.SearchScreen
 import com.neekhar.jellyfinprojectortv.ui.search.SearchViewModel
 import com.neekhar.jellyfinprojectortv.ui.syncplay.SyncPlaySidePanel
@@ -256,8 +258,14 @@ private fun SignedInShell(
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         container.syncPlayManager.volumeCommands.collect { cmd ->
             if (audioManager != null) {
-                val msg = applyRemoteVolumeCommand(audioManager, cmd)
-                if (msg != null) showToast(msg)
+                val applied = applyRemoteVolumeCommand(audioManager, cmd)
+                if (applied != null) {
+                    container.syncPlayManager.notifyDeviceAudioStateChanged(
+                        volumeLevel = applied.audioState.volumeLevel,
+                        isMuted = applied.audioState.isMuted,
+                    )
+                    showToast(applied.toastMessage)
+                }
             }
         }
     }
@@ -630,13 +638,18 @@ private fun SignedInShell(
     }
 }
 
+private data class AppliedRemoteVolume(
+    val toastMessage: String,
+    val audioState: DeviceAudioState,
+)
+
 private fun applyRemoteVolumeCommand(
     audioManager: AudioManager,
     cmd: RemoteVolumeCommand,
-): String? {
+): AppliedRemoteVolume? {
     val stream = AudioManager.STREAM_MUSIC
     val maxVol = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
-    return when (cmd.action) {
+    val toast = when (cmd.action) {
         RemoteVolumeAction.UP -> {
             audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, 0)
             val pct = ((audioManager.getStreamVolume(stream) * 100f) / maxVol).roundToInt().coerceIn(0, 100)
@@ -671,6 +684,10 @@ private fun applyRemoteVolumeCommand(
             "Volume $pct%"
         }
     }
+    return AppliedRemoteVolume(
+        toastMessage = toast,
+        audioState = readDeviceAudioState(audioManager),
+    )
 }
 
 @Composable

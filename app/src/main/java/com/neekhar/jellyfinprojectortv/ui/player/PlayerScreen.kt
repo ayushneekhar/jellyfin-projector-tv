@@ -1,17 +1,25 @@
 package com.neekhar.jellyfinprojectortv.ui.player
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -136,6 +144,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem as JfMediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
+import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemotePlaystateAction
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayChipTone
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayConnectionStatus
@@ -151,6 +160,19 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+private const val ACTION_STREAM_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION"
+private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+
+internal fun readDeviceAudioState(audioManager: AudioManager): DeviceAudioState {
+    val stream = AudioManager.STREAM_MUSIC
+    val maxVol = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+    val curVol = audioManager.getStreamVolume(stream)
+    val pct = ((curVol * 100f) / maxVol.toFloat()).roundToInt().coerceIn(0, 100)
+    val muted = audioManager.isStreamMute(stream) || curVol == 0
+    return DeviceAudioState(volumeLevel = pct, isMuted = muted)
+}
 
 private enum class HudFocusTarget {
     SCRUB_BAR,
@@ -191,6 +213,74 @@ fun PlayerScreen(
     var pendingSeekDeltaMs by remember { mutableLongStateOf(0L) }
     var seekCommitJob by remember { mutableStateOf<Job?>(null) }
     var scheduledUnpauseJob by remember { mutableStateOf<Job?>(null) }
+    var volumeKeySyncJob by remember { mutableStateOf<Job?>(null) }
+
+    // Seed initial device volume/mute and observe physical remote / OS volume changes immediately
+    DisposableEffect(context, audioManager, viewModel) {
+        val am = audioManager
+        if (am == null) {
+            onDispose { }
+        } else {
+            val initial = readDeviceAudioState(am)
+            viewModel.updateDeviceAudioState(
+                volumeLevel = initial.volumeLevel,
+                isMuted = initial.isMuted,
+            )
+
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val action = intent?.action ?: return
+                    if (action != ACTION_VOLUME_CHANGED && action != ACTION_STREAM_MUTE_CHANGED) return
+                    val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+                    if (streamType != -1 && streamType != AudioManager.STREAM_MUSIC) return
+                    val updated = readDeviceAudioState(am)
+                    viewModel.onDeviceAudioStateChanged(
+                        volumeLevel = updated.volumeLevel,
+                        isMuted = updated.isMuted,
+                    )
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(ACTION_VOLUME_CHANGED)
+                addAction(ACTION_STREAM_MUTE_CHANGED)
+            }
+            val receiverRegistered = runCatching {
+                ContextCompat.registerReceiver(
+                    context,
+                    receiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            }.isSuccess
+
+            val contentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    val updated = readDeviceAudioState(am)
+                    viewModel.onDeviceAudioStateChanged(
+                        volumeLevel = updated.volumeLevel,
+                        isMuted = updated.isMuted,
+                    )
+                }
+            }
+            val observerRegistered = runCatching {
+                context.contentResolver.registerContentObserver(
+                    Settings.System.CONTENT_URI,
+                    true,
+                    contentObserver,
+                )
+            }.isSuccess
+
+            onDispose {
+                volumeKeySyncJob?.cancel()
+                if (receiverRegistered) {
+                    runCatching { context.unregisterReceiver(receiver) }
+                }
+                if (observerRegistered) {
+                    runCatching { context.contentResolver.unregisterContentObserver(contentObserver) }
+                }
+            }
+        }
+    }
 
     var hudFocusTarget by remember { mutableStateOf(HudFocusTarget.SCRUB_BAR) }
     var isScrubBarFocused by remember { mutableStateOf(false) }
@@ -627,11 +717,11 @@ fun PlayerScreen(
         if (state.streamUrl == null) return@LaunchedEffect
         while (true) {
             audioManager?.let { am ->
-                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                val pct = ((curVol * 100f) / maxVol.toFloat()).roundToInt().coerceIn(0, 100)
-                val muted = am.isStreamMute(AudioManager.STREAM_MUSIC) || curVol == 0
-                viewModel.updateDeviceAudioState(volumeLevel = pct, isMuted = muted)
+                val audioState = readDeviceAudioState(am)
+                viewModel.updateDeviceAudioState(
+                    volumeLevel = audioState.volumeLevel,
+                    isMuted = audioState.isMuted,
+                )
             }
 
             val dur = if (exoPlayer.duration != C.TIME_UNSET) exoPlayer.duration else 0L
@@ -817,6 +907,23 @@ fun PlayerScreen(
             .background(TvColors.bg)
             .onPreviewKeyEvent { keyEvent ->
                 val code = keyEvent.nativeKeyEvent.keyCode
+                if (code == AndroidKeyEvent.KEYCODE_VOLUME_UP ||
+                    code == AndroidKeyEvent.KEYCODE_VOLUME_DOWN ||
+                    code == AndroidKeyEvent.KEYCODE_VOLUME_MUTE
+                ) {
+                    if (audioManager != null) {
+                        volumeKeySyncJob?.cancel()
+                        volumeKeySyncJob = scope.launch {
+                            delay(40L)
+                            val updated = readDeviceAudioState(audioManager)
+                            viewModel.onDeviceAudioStateChanged(
+                                volumeLevel = updated.volumeLevel,
+                                isMuted = updated.isMuted,
+                            )
+                        }
+                    }
+                    return@onPreviewKeyEvent false
+                }
                 if (code == AndroidKeyEvent.KEYCODE_ESCAPE) {
                     if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
                         handlePlayerBack()

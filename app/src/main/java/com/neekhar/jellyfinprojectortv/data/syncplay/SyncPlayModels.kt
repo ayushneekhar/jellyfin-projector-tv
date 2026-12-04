@@ -207,6 +207,11 @@ data class RemoteVolumeCommand(
     val level: Int? = null,
 )
 
+data class DeviceAudioState(
+    val volumeLevel: Int,
+    val isMuted: Boolean,
+)
+
 // ------------------------------------------------------------------ WebSocket parsed messages
 
 sealed interface SyncPlayWsMessage {

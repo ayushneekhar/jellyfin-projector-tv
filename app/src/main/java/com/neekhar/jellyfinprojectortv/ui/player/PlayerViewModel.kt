@@ -18,6 +18,7 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegment
 import com.neekhar.jellyfinprojectortv.data.jellyfin.RemoteSubtitleResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
+import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayManager
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayPlayerCommand
 import kotlinx.coroutines.CoroutineScope
@@ -75,6 +76,75 @@ internal fun resolvePlayerBackAction(
     hasPendingSeek -> PlayerBackAction.CANCEL_PENDING_SEEK
     controlsVisible && isPlaying && !hasError -> PlayerBackAction.HIDE_CONTROLS
     else -> PlayerBackAction.EXIT_PLAYER
+}
+
+/**
+ * Returns true when it is safe to send a Jellyfin `"VolumeChange"` progress report.
+ * Works both while actively playing AND while paused (does not skip when `isPaused == true`),
+ * while guarding against loading, ended, or already-stopped playback sessions.
+ */
+internal fun canReportVolumeChange(
+    loading: Boolean,
+    hasItem: Boolean,
+    playSessionId: String,
+    stopReportedForSessionId: String,
+    isEnded: Boolean,
+): Boolean = !loading &&
+    hasItem &&
+    playSessionId.isNotBlank() &&
+    stopReportedForSessionId != playSessionId &&
+    !isEnded
+
+internal class VolumeChangeDebouncer(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long = VOLUME_CHANGE_DEBOUNCE_MS,
+    private val onReport: (DeviceAudioState) -> Unit,
+) {
+    @Volatile
+    var lastVolumeLevel: Int? = null
+        private set
+
+    @Volatile
+    var lastIsMuted: Boolean = false
+        private set
+
+    private var reportJob: Job? = null
+
+    @Synchronized
+    fun onAudioState(
+        volumeLevel: Int?,
+        isMuted: Boolean,
+        forceReport: Boolean = false,
+    ) {
+        val clamped = volumeLevel?.coerceIn(0, 100)
+        val prevLevel = lastVolumeLevel
+        val prevMuted = lastIsMuted
+        lastVolumeLevel = clamped
+        lastIsMuted = isMuted
+
+        if (clamped == null) return
+
+        val wasSeeded = prevLevel != null
+        val changed = !wasSeeded || prevLevel != clamped || prevMuted != isMuted
+        if (!forceReport && (!wasSeeded || !changed)) return
+
+        val snapshot = DeviceAudioState(volumeLevel = clamped, isMuted = isMuted)
+        reportJob?.cancel()
+        reportJob = scope.launch {
+            delay(debounceMs)
+            onReport(snapshot)
+        }
+    }
+
+    @Synchronized
+    fun cancelPending() {
+        reportJob?.cancel()
+        reportJob = null
+    }
+
+    companion object {
+        const val VOLUME_CHANGE_DEBOUNCE_MS: Long = 120L
+    }
 }
 
 enum class AspectMode(val label: String) {
@@ -234,11 +304,10 @@ class PlayerViewModel(
     private var hasStartedOrSeeked = false
     private var stopReportedForSessionId: String = ""
 
-    @Volatile
-    private var lastVolumeLevel: Int? = null
-
-    @Volatile
-    private var lastIsMuted: Boolean = false
+    private val volumeDebouncer = VolumeChangeDebouncer(
+        scope = viewModelScope,
+        onReport = { audio -> sendVolumeChangeNow(audio) },
+    )
 
     // Raw VTT cache keyed by "<itemId>:<mediaSourceId>:<streamIndex>" for instant subtitle offset shifts
     private val rawVttCache = mutableMapOf<String, String>()
@@ -305,6 +374,15 @@ class PlayerViewModel(
                 showToast(msg)
             }
         }
+        viewModelScope.launch {
+            syncPlayManager.deviceAudioChanges.collect { audio ->
+                onDeviceAudioStateChanged(
+                    volumeLevel = audio.volumeLevel,
+                    isMuted = audio.isMuted,
+                    forceReport = true,
+                )
+            }
+        }
         loadItem(
             itemId = initialItemId,
             overrideStartMs = initialStartPositionMs.takeIf { it >= 0L },
@@ -316,8 +394,23 @@ class PlayerViewModel(
     }
 
     fun updateDeviceAudioState(volumeLevel: Int?, isMuted: Boolean) {
-        lastVolumeLevel = volumeLevel
-        lastIsMuted = isMuted
+        volumeDebouncer.onAudioState(
+            volumeLevel = volumeLevel,
+            isMuted = isMuted,
+            forceReport = false,
+        )
+    }
+
+    fun onDeviceAudioStateChanged(
+        volumeLevel: Int,
+        isMuted: Boolean,
+        forceReport: Boolean = false,
+    ) {
+        volumeDebouncer.onAudioState(
+            volumeLevel = volumeLevel,
+            isMuted = isMuted,
+            forceReport = forceReport,
+        )
     }
 
     fun loadItem(
@@ -333,6 +426,7 @@ class PlayerViewModel(
         progressJob?.cancel()
         nextEpCountdownJob?.cancel()
         subOffsetJob?.cancel()
+        volumeDebouncer.cancelPending()
 
         startedReported = false
         hlsFallbackAttempted = false
@@ -1119,8 +1213,8 @@ class PlayerViewModel(
             playSessionId = st.playSessionId,
             positionTicks = Formatters.msToTicks(st.currentPositionMs),
             isPaused = !st.isPlaying,
-            isMuted = lastIsMuted,
-            volumeLevel = lastVolumeLevel,
+            isMuted = volumeDebouncer.lastIsMuted,
+            volumeLevel = volumeDebouncer.lastVolumeLevel,
             playbackRate = st.playbackRate.toDouble(),
             playMethod = if (st.isHls) "Transcode" else "DirectPlay",
             audioStreamIndex = st.selectedAudioIndex,
@@ -1143,11 +1237,45 @@ class PlayerViewModel(
             playSessionId = st.playSessionId,
             positionTicks = Formatters.msToTicks(st.currentPositionMs),
             isPaused = isPaused,
-            isMuted = lastIsMuted,
-            volumeLevel = lastVolumeLevel,
+            isMuted = volumeDebouncer.lastIsMuted,
+            volumeLevel = volumeDebouncer.lastVolumeLevel,
             playbackRate = st.playbackRate.toDouble(),
             playMethod = if (st.isHls) "Transcode" else "DirectPlay",
             eventName = eventName,
+            audioStreamIndex = st.selectedAudioIndex,
+            subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
+        )
+        reportingScope.launch {
+            withContext(NonCancellable) {
+                runCatching { jellyfinApi.reportPlaybackProgress(req) }
+            }
+        }
+    }
+
+    private fun sendVolumeChangeNow(audio: DeviceAudioState) {
+        val st = _uiState.value
+        val item = st.item ?: return
+        if (!canReportVolumeChange(
+                loading = st.loading,
+                hasItem = true,
+                playSessionId = st.playSessionId,
+                stopReportedForSessionId = stopReportedForSessionId,
+                isEnded = st.isEnded,
+            )
+        ) {
+            return
+        }
+        val req = JfPlaybackProgressRequest(
+            itemId = item.id,
+            mediaSourceId = item.mediaSourceId,
+            playSessionId = st.playSessionId,
+            positionTicks = Formatters.msToTicks(st.currentPositionMs),
+            isPaused = !st.isPlaying,
+            isMuted = audio.isMuted,
+            volumeLevel = audio.volumeLevel,
+            playbackRate = st.playbackRate.toDouble(),
+            playMethod = if (st.isHls) "Transcode" else "DirectPlay",
+            eventName = "VolumeChange",
             audioStreamIndex = st.selectedAudioIndex,
             subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
         )
@@ -1164,6 +1292,7 @@ class PlayerViewModel(
         if (st.playSessionId.isBlank() || stopReportedForSessionId == st.playSessionId) return
         if (!startedReported && !hasStartedOrSeeked && explicitPositionMs == null) return
         stopReportedForSessionId = st.playSessionId
+        volumeDebouncer.cancelPending()
         val posMs = (explicitPositionMs ?: st.currentPositionMs).coerceAtLeast(0L)
         val stopReq = JfPlaybackStopRequest(
             itemId = item.id,
@@ -1193,6 +1322,7 @@ class PlayerViewModel(
     }
 
     override fun onCleared() {
+        volumeDebouncer.cancelPending()
         reportStopSync()
         syncPlayManager.setPlayerActive(false)
         super.onCleared()
