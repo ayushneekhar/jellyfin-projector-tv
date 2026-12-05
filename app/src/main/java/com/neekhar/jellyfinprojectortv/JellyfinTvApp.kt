@@ -11,6 +11,7 @@ import com.neekhar.jellyfinprojectortv.core.update.ApkUpdater
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayClient
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayManager
+import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,6 +34,10 @@ class AppContainer(application: Application) {
     val apkUpdater: ApkUpdater = ApkUpdater(application, okHttpClient)
     val idleTracker: IdleTracker = IdleTracker()
     val jellyfinApi: JellyfinApiClient = JellyfinApiClient(okHttpClient)
+    val trailerResolver: TrailerResolver = TrailerResolver(
+        jellyfinApi = jellyfinApi,
+        baseOkHttpClient = okHttpClient,
+    )
     val syncPlayClient: SyncPlayClient = SyncPlayClient(
         jellyfinApi = jellyfinApi,
         baseOkHttpClient = okHttpClient,

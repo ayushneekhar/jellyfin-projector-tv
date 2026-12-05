@@ -158,6 +158,12 @@ data class JfRemoteSubtitleDto(
 )
 
 @Serializable
+data class JfRemoteTrailerDto(
+    @SerialName("Url") val url: String? = null,
+    @SerialName("Name") val name: String? = null,
+)
+
+@Serializable
 data class JfBaseItemDto(
     @SerialName("Id") val id: String = "",
     @SerialName("Name") val name: String = "",
@@ -195,6 +201,7 @@ data class JfBaseItemDto(
     @SerialName("MediaStreams") val mediaStreams: List<JfMediaStreamDto> = emptyList(),
     @SerialName("Chapters") val chapters: List<JfChapterDto> = emptyList(),
     @SerialName("Trickplay") val trickplay: Map<String, Map<String, JfTrickplayResolutionDto>> = emptyMap(),
+    @SerialName("RemoteTrailers") val remoteTrailers: List<JfRemoteTrailerDto> = emptyList(),
 )
 
 @Serializable
@@ -629,6 +636,7 @@ data class MediaItem(
     val childCount: Int? = null,
     val recursiveItemCount: Int? = null,
     val sizeBytes: Long? = null,
+    val remoteTrailerUrls: List<String> = emptyList(),
 ) {
     val isMovie: Boolean get() = type.equals("Movie", ignoreCase = true)
     val isSeries: Boolean get() = type.equals("Series", ignoreCase = true)

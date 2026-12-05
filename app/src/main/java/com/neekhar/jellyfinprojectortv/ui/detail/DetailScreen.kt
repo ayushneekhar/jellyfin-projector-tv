@@ -1,8 +1,10 @@
 package com.neekhar.jellyfinprojectortv.ui.detail
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,9 +22,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,8 +41,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,6 +77,8 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
 import com.neekhar.jellyfinprojectortv.core.ui.TvSectionHeader
+import com.neekhar.jellyfinprojectortv.core.ui.rememberNetflixPivotBringIntoViewSpec
+import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.PersonCredit
@@ -80,7 +88,7 @@ import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun DetailScreen(
     viewModel: DetailViewModel,
@@ -95,11 +103,16 @@ fun DetailScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
     val playFocus = remember { FocusRequester() }
     val backFallbackFocus = remember { FocusRequester() }
     val errorRetryFocus = remember { FocusRequester() }
     var hasFocusedPlay by remember(state.item?.id) { mutableStateOf(false) }
     var detailHasFocus by remember { mutableStateOf(false) }
+    var playButtonFocused by remember(state.item?.id) { mutableStateOf(false) }
+    var topBarHasFocus by remember { mutableStateOf(false) }
+    var heroHasFocus by remember { mutableStateOf(false) }
+    var heroFocusTick by remember { mutableIntStateOf(0) }
 
     Box(
         modifier = modifier
@@ -220,7 +233,7 @@ fun DetailScreen(
                     if (!hasFocusedPlay) {
                         when {
                             playable != null -> {
-                                if (playFocus.requestFocusWithRetry(isTargetFocused = { detailHasFocus })) {
+                                if (playFocus.requestFocusWithRetry(isTargetFocused = { playButtonFocused })) {
                                     hasFocusedPlay = true
                                 }
                             }
@@ -233,20 +246,49 @@ fun DetailScreen(
                 LaunchedEffect(focusRestoreKey) {
                     if (focusRestoreKey > 0) {
                         val target = if (playable != null) playFocus else backFallbackFocus
-                        target.requestFocusWithRetry(isTargetFocused = { detailHasFocus })
+                        target.requestFocusWithRetry(
+                            isTargetFocused = { if (playable != null) playButtonFocused else detailHasFocus },
+                        )
                     }
                 }
 
+                // Keep Detail Hero (backdrop + ClearLogo + metadata) 100% locked at (0, 0) whenever
+                // the top bar or primary hero actions hold focus — never cuts off the top!
+                val lockHeroAtTop = topBarHasFocus || heroHasFocus
+                LaunchedEffect(
+                    lockHeroAtTop,
+                    heroFocusTick,
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset,
+                ) {
+                    if (lockHeroAtTop && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
+                        listState.animateScrollToItem(0, 0)
+                    }
+                }
+
+                val detailVerticalSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+                    topClearance = 28.dp,
+                    bottomClearance = 36.dp,
+                    suppressScroll = { topBarHasFocus || heroHasFocus },
+                )
+                val detailRailPivotSpec = rememberNetflixPivotBringIntoViewSpec(pivotOffset = 44.dp)
+
+                CompositionLocalProvider(LocalBringIntoViewSpec provides detailVerticalSpec) {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 24.dp, bottom = 52.dp),
-                    verticalArrangement = Arrangement.spacedBy(26.dp),
+                    contentPadding = PaddingValues(top = 20.dp, bottom = 52.dp),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
                 ) {
                     // Top bar with Back + SyncPlay status
                     item(key = "topbar") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onFocusChanged { fs ->
+                                    topBarHasFocus = fs.hasFocus
+                                    if (fs.hasFocus) heroFocusTick++
+                                }
                                 .padding(horizontal = 44.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -291,8 +333,12 @@ fun DetailScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onFocusChanged { fs ->
+                                    heroHasFocus = fs.hasFocus
+                                    if (fs.hasFocus) heroFocusTick++
+                                }
                                 .padding(horizontal = 44.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             // ClearLogo title art (fallback to bold title)
                             if (!item.logoUrl.isNullOrBlank() && !logoFailed) {
@@ -468,7 +514,9 @@ fun DetailScreen(
                                         onClick = { onPlay(playable, resumeMs, selectedSourceId) },
                                         variant = TvButtonVariant.Primary,
                                         icon = Icons.Rounded.PlayArrow,
-                                        modifier = Modifier.focusRequester(playFocus),
+                                        modifier = Modifier
+                                            .focusRequester(playFocus)
+                                            .onFocusChanged { playButtonFocused = it.isFocused },
                                     )
 
                                     if (resumeMs > 0L && !playable.played) {
@@ -530,18 +578,24 @@ fun DetailScreen(
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
-                                    LazyRow(
-                                        contentPadding = PaddingValues(vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        items(playable.mediaSources, key = { it.id }) { src ->
-                                            val isChosen = src.id.equals(selectedSourceId, ignoreCase = true)
-                                            TvNavPill(
-                                                label = src.label,
-                                                selected = isChosen,
-                                                highlightAccent = isChosen,
-                                                onClick = { viewModel.selectMediaSource(src.id) },
-                                            )
+                                    val versionRailPivotSpec = rememberNetflixPivotBringIntoViewSpec(pivotOffset = 0.dp)
+                                    CompositionLocalProvider(LocalBringIntoViewSpec provides versionRailPivotSpec) {
+                                        LazyRow(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .wrapContentHeight(),
+                                            contentPadding = PaddingValues(end = 260.dp, top = 4.dp, bottom = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            items(playable.mediaSources, key = { it.id }) { src ->
+                                                val isChosen = src.id.equals(selectedSourceId, ignoreCase = true)
+                                                TvNavPill(
+                                                    label = src.label,
+                                                    selected = isChosen,
+                                                    highlightAccent = isChosen,
+                                                    onClick = { viewModel.selectMediaSource(src.id) },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -579,27 +633,42 @@ fun DetailScreen(
                     // Cast & Crew Horizontal TV Rail
                     if (castAndCrew.isNotEmpty()) {
                         item(key = "cast_and_crew") {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 TvSectionHeader(
                                     title = "Cast & Crew",
                                     trailing = "${castAndCrew.size} people",
                                     modifier = Modifier.padding(horizontal = 44.dp),
                                 )
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 44.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                ) {
-                                    items(
-                                        items = castAndCrew,
-                                        key = { person -> "cast_${person.id.ifBlank { person.name }}_${person.type}" },
-                                    ) { person ->
-                                        CastPortraitCard(
-                                            person = person,
-                                            onClick = {
-                                                val rolePart = person.displaySubtitle?.let { " — $it" }.orEmpty()
-                                                viewModel.showToast("${person.name}$rolePart")
-                                            },
-                                        )
+                                CompositionLocalProvider(LocalBringIntoViewSpec provides detailRailPivotSpec) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .wrapContentHeight(),
+                                        contentPadding = PaddingValues(
+                                            start = 44.dp,
+                                            end = 480.dp,
+                                            top = 6.dp,
+                                            bottom = 10.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        items(
+                                            items = castAndCrew,
+                                            key = { person -> "cast_${person.id.ifBlank { person.name }}_${person.type}" },
+                                        ) { person ->
+                                            CastPortraitCard(
+                                                person = person,
+                                                onClick = {
+                                                    val rolePart = person.displaySubtitle?.let { " — $it" }.orEmpty()
+                                                    viewModel.showToast("${person.name}$rolePart")
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -609,23 +678,38 @@ fun DetailScreen(
                     // Seasons & Episodes (for TV series / episodes)
                     if (state.seasons.isNotEmpty()) {
                         item(key = "seasons") {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 TvSectionHeader(
                                     title = "Episodes",
                                     trailing = state.episodes.size.takeIf { it > 0 }?.let { "$it episodes" },
                                     modifier = Modifier.padding(horizontal = 44.dp),
                                 )
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 44.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    items(state.seasons, key = { it.id }) { season ->
-                                        TvNavPill(
-                                            label = season.name,
-                                            selected = state.selectedSeasonId == season.id,
-                                            highlightAccent = state.selectedSeasonId == season.id,
-                                            onClick = { viewModel.selectSeason(season.id) },
-                                        )
+                                CompositionLocalProvider(LocalBringIntoViewSpec provides detailRailPivotSpec) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .wrapContentHeight(),
+                                        contentPadding = PaddingValues(
+                                            start = 44.dp,
+                                            end = 360.dp,
+                                            top = 6.dp,
+                                            bottom = 8.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        items(state.seasons, key = { it.id }) { season ->
+                                            TvNavPill(
+                                                label = season.name,
+                                                selected = state.selectedSeasonId == season.id,
+                                                highlightAccent = state.selectedSeasonId == season.id,
+                                                onClick = { viewModel.selectSeason(season.id) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -663,25 +747,41 @@ fun DetailScreen(
                     // Related / More Like This Rail
                     if (state.similarItems.isNotEmpty()) {
                         item(key = "similar_items") {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 TvSectionHeader(
                                     title = "More Like This",
                                     modifier = Modifier.padding(horizontal = 44.dp),
                                 )
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 44.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                ) {
-                                    items(state.similarItems, key = { "sim_${it.id}" }) { sim ->
-                                        TvPosterCard(
-                                            item = sim,
-                                            onClick = { onOpenItem(sim) },
-                                        )
+                                CompositionLocalProvider(LocalBringIntoViewSpec provides detailRailPivotSpec) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .wrapContentHeight(),
+                                        contentPadding = PaddingValues(
+                                            start = 44.dp,
+                                            end = 480.dp,
+                                            top = 8.dp,
+                                            bottom = 12.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    ) {
+                                        items(state.similarItems, key = { "sim_${it.id}" }) { sim ->
+                                            TvPosterCard(
+                                                item = sim,
+                                                onClick = { onOpenItem(sim) },
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                }
                 }
             }
         }

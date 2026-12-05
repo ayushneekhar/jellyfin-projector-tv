@@ -1,9 +1,11 @@
 package com.neekhar.jellyfinprojectortv.ui.syncplay
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,13 +36,18 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +61,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
+import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayGroupState
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayHelpers
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
@@ -61,6 +69,7 @@ import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
 /**
  * Full TV-friendly SyncPlay side panel usable from Home, Detail, and Player.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SyncPlaySidePanel(
     syncPlayState: SyncPlayUiState,
@@ -76,6 +85,7 @@ fun SyncPlaySidePanel(
 ) {
     val primaryFocus = remember { FocusRequester() }
     val closeFocus = remember { FocusRequester() }
+    var panelHasFocus by remember { mutableStateOf(false) }
     val canQueueCurrent = syncPlayState.joined && onQueueCurrentItem != null && !currentItemId.isNullOrBlank()
     val useCloseFallback = !syncPlayState.joined && syncPlayState.busy
 
@@ -89,8 +99,13 @@ fun SyncPlaySidePanel(
         key1 = syncPlayState.joined,
         key2 = syncPlayState.busy,
         key3 = canQueueCurrent,
+        isTargetFocused = { panelHasFocus },
     )
 
+    val listBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+        topClearance = 14.dp,
+        bottomClearance = 18.dp,
+    )
     val panelShape = RoundedCornerShape(18.dp)
 
     Box(
@@ -108,6 +123,7 @@ fun SyncPlaySidePanel(
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
                 .focusGroup()
+                .onFocusChanged { panelHasFocus = it.hasFocus }
                 .padding(top = 20.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -389,6 +405,7 @@ fun SyncPlaySidePanel(
                         }
                     }
                     else -> {
+                        CompositionLocalProvider(LocalBringIntoViewSpec provides listBringIntoViewSpec) {
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -484,6 +501,7 @@ fun SyncPlaySidePanel(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }

@@ -4,12 +4,35 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Geometric cinema projection cone bounded inside the aperture arc -->
     <path
-        android:fillColor="#141414"
+        android:fillColor="#223DDC97"
+        android:pathData="M47,54L73.7,38.61A25,25 0,0 1,73.7 69.39Z" />
+
+    <!-- Precision open cinema-lens arc in signature mint -->
+    <path
+        android:fillColor="#00000000"
         android:strokeColor="#3DDC97"
-        android:strokeWidth="3.5"
-        android:pathData="M54,54m-26,0a26,26 0,1 1,52 0a26,26 0,1 1,-52 0" />
+        android:strokeLineCap="round"
+        android:strokeWidth="3.4"
+        android:pathData="M73.7,38.61A25,25 0,1 0,73.7 69.39" />
+
+    <!-- Subtle inner optical lens element on left -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#33F5F5F5"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.4"
+        android:pathData="M40.56,67.44A19,19 0,0 1,40.56 40.56" />
+
+    <!-- Crisp rounded play prism in pure cinema white -->
+    <path
+        android:fillColor="#F5F5F5"
+        android:pathData="M45.5,43.8Q45.5,41 47.88,42.47L64.12,52.53Q66.5,54 64.12,55.47L47.88,65.53Q45.5,67 45.5,64.2Z" />
+
+    <!-- Mint focal aperture node -->
     <path
         android:fillColor="#3DDC97"
-        android:pathData="M46,40L70,54L46,68Z" />
+        android:pathData="M77.5,51.4A2.6,2.6 0,1 1,77.5 56.6A2.6,2.6 0,1 1,77.5 51.4Z" />
 </vector>

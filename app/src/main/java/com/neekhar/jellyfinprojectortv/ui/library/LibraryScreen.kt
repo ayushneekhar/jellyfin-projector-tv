@@ -1,5 +1,7 @@
 package com.neekhar.jellyfinprojectortv.ui.library
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -19,6 +22,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,10 +42,13 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
+import com.neekhar.jellyfinprojectortv.core.ui.rememberNetflixPivotBringIntoViewSpec
+import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibrarySort
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     viewModel: LibraryViewModel,
@@ -56,6 +63,7 @@ fun LibraryScreen(
 
     var hasFocusedInitialGrid by remember { mutableStateOf(false) }
     var libraryHasFocus by remember { mutableStateOf(false) }
+    var gridHasFocus by remember { mutableStateOf(false) }
 
     val selectedLibExists = state.selectedLibraryId != null &&
         state.libraries.any { it.id == state.selectedLibraryId }
@@ -63,7 +71,7 @@ fun LibraryScreen(
     LaunchedEffect(state.loading, state.items.firstOrNull()?.id, state.error) {
         when {
             !state.loading && state.items.isNotEmpty() && !hasFocusedInitialGrid -> {
-                if (firstGridItemFocus.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })) {
+                if (firstGridItemFocus.requestFocusWithRetry(isTargetFocused = { gridHasFocus })) {
                     hasFocusedInitialGrid = true
                 }
             }
@@ -78,20 +86,31 @@ fun LibraryScreen(
 
     LaunchedEffect(focusRestoreKey) {
         if (focusRestoreKey > 0) {
-            val target = when {
-                !state.loading && state.items.isNotEmpty() -> firstGridItemFocus
-                !state.loading && !state.error.isNullOrBlank() -> errorRetryFocus
-                else -> selectedFilterFocus
+            when {
+                !state.loading && state.items.isNotEmpty() -> {
+                    firstGridItemFocus.requestFocusWithRetry(isTargetFocused = { gridHasFocus })
+                }
+                !state.loading && !state.error.isNullOrBlank() -> {
+                    errorRetryFocus.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })
+                }
+                else -> {
+                    selectedFilterFocus.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })
+                }
             }
-            target.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })
         }
     }
+
+    val filterPivotSpec = rememberNetflixPivotBringIntoViewSpec(pivotOffset = 6.dp)
+    val gridBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+        topClearance = 24.dp,
+        bottomClearance = 40.dp,
+    )
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .onFocusChanged { libraryHasFocus = it.hasFocus },
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Library filter & sort bar
         Row(
@@ -101,34 +120,38 @@ fun LibraryScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                item(key = "all") {
-                    TvNavPill(
-                        label = "All",
-                        selected = state.selectedLibraryId == null,
-                        onClick = { viewModel.selectLibrary(null) },
-                        modifier = if (!selectedLibExists) {
-                            Modifier.focusRequester(selectedFilterFocus)
-                        } else {
-                            Modifier
-                        },
-                    )
-                }
-                items(state.libraries, key = { it.id }) { lib ->
-                    TvNavPill(
-                        label = lib.name,
-                        selected = state.selectedLibraryId == lib.id,
-                        onClick = { viewModel.selectLibrary(lib.id) },
-                        modifier = if (state.selectedLibraryId == lib.id) {
-                            Modifier.focusRequester(selectedFilterFocus)
-                        } else {
-                            Modifier
-                        },
-                    )
+            CompositionLocalProvider(LocalBringIntoViewSpec provides filterPivotSpec) {
+                LazyRow(
+                    contentPadding = PaddingValues(start = 6.dp, end = 120.dp, top = 4.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .wrapContentHeight(),
+                ) {
+                    item(key = "all") {
+                        TvNavPill(
+                            label = "All",
+                            selected = state.selectedLibraryId == null,
+                            onClick = { viewModel.selectLibrary(null) },
+                            modifier = if (!selectedLibExists) {
+                                Modifier.focusRequester(selectedFilterFocus)
+                            } else {
+                                Modifier
+                            },
+                        )
+                    }
+                    items(state.libraries, key = { it.id }) { lib ->
+                        TvNavPill(
+                            label = lib.name,
+                            selected = state.selectedLibraryId == lib.id,
+                            onClick = { viewModel.selectLibrary(lib.id) },
+                            modifier = if (state.selectedLibraryId == lib.id) {
+                                Modifier.focusRequester(selectedFilterFocus)
+                            } else {
+                                Modifier
+                            },
+                        )
+                    }
                 }
             }
 
@@ -162,6 +185,7 @@ fun LibraryScreen(
                     enabled = true,
                     key1 = "library_error",
                     key2 = focusRestoreKey,
+                    isTargetFocused = { libraryHasFocus },
                 )
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -195,20 +219,24 @@ fun LibraryScreen(
                 }
             }
             else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 142.dp),
-                    contentPadding = PaddingValues(horizontal = 40.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    itemsIndexed(state.items, key = { _, it -> it.id }) { idx, item ->
-                        TvPosterCard(
-                            item = item,
-                            onClick = { onOpenItem(item) },
-                            width = 148.dp,
-                            focusRequester = if (idx == 0) firstGridItemFocus else null,
-                        )
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 142.dp),
+                        contentPadding = PaddingValues(horizontal = 40.dp, vertical = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onFocusChanged { gridHasFocus = it.hasFocus },
+                    ) {
+                        itemsIndexed(state.items, key = { _, it -> it.id }) { idx, item ->
+                            TvPosterCard(
+                                item = item,
+                                onClick = { onOpenItem(item) },
+                                width = 148.dp,
+                                focusRequester = if (idx == 0) firstGridItemFocus else null,
+                            )
+                        }
                     }
                 }
             }

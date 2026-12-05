@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -22,7 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
@@ -48,10 +48,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
@@ -74,11 +76,16 @@ import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.AmbientScreensaverOverlay
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
+import com.neekhar.jellyfinprojectortv.core.ui.IdleStage
 import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
+import com.neekhar.jellyfinprojectortv.core.ui.computeTopBarVisualMetrics
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.neekhar.jellyfinprojectortv.core.update.ApkRelease
 import com.neekhar.jellyfinprojectortv.core.update.ApkUpdateState
 import com.neekhar.jellyfinprojectortv.core.update.InstallLaunchResult
@@ -493,6 +500,9 @@ private fun SignedInShell(
                     Box(modifier = Modifier.fillMaxSize()) {
                         HomeScreen(
                             viewModel = homeVm,
+                            jellyfinApi = container.jellyfinApi,
+                            trailerResolver = container.trailerResolver,
+                            okHttpClient = container.okHttpClient,
                             syncPlayState = syncPlayState,
                             onOpenItem = { item ->
                                 backStack.add(AppRoute.Detail(item.id))
@@ -524,6 +534,7 @@ private fun SignedInShell(
                             },
                             onOpenSyncPlayPanel = { showSyncPlayPanel = true },
                             onJoinGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
+                            trailersEnabled = !showSyncPlayPanel && idleStage == IdleStage.ACTIVE,
                             primaryFocusRequester = homePrimaryFocusRequester,
                             topBarFocusRequester = topBarHomeFocusRequester,
                             onScrollStateChanged = { isHomeScrolled = it },
@@ -548,7 +559,13 @@ private fun SignedInShell(
                                 } else {
                                     null
                                 },
-                                onSelectTab = { tab -> activeTab = tab },
+                                onSelectTab = { tab ->
+                                    if (tab == activeTab) {
+                                        focusRestoreNonce++
+                                    } else {
+                                        activeTab = tab
+                                    }
+                                },
                                 onOpenSyncPlay = { showSyncPlayPanel = true },
                             )
 
@@ -577,7 +594,13 @@ private fun SignedInShell(
                             overlayOverHero = false,
                             isScrolled = false,
                             homeTabFocusRequester = topBarHomeFocusRequester,
-                            onSelectTab = { tab -> activeTab = tab },
+                            onSelectTab = { tab ->
+                                if (tab == activeTab) {
+                                    focusRestoreNonce++
+                                } else {
+                                    activeTab = tab
+                                }
+                            },
                             onOpenSyncPlay = { showSyncPlayPanel = true },
                         )
 
@@ -875,15 +898,50 @@ private fun TopNavigationBar(
     onSelectTab: (MainTab) -> Unit,
     onOpenSyncPlay: () -> Unit,
 ) {
+    var topBarHasFocus by remember { mutableStateOf(false) }
+
+    // Smoothly expand from minimal unfocused strip (~28dp pills, subtle alpha) to crisp focused bar (~38dp pills)
+    val expandProgress by animateFloatAsState(
+        targetValue = if (topBarHasFocus) 1f else 0f,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "topBarFocusExpand",
+    )
     val scrollFraction by animateFloatAsState(
-        targetValue = if (overlayOverHero && isScrolled) 1f else 0f,
-        animationSpec = tween(durationMillis = 220),
+        targetValue = if (overlayOverHero && (isScrolled || topBarHasFocus)) 1f else 0f,
+        animationSpec = tween(durationMillis = 200),
         label = "topBarScrimFraction",
     )
+
+    val collapsed = remember { computeTopBarVisualMetrics(hasFocus = false) }
+    val expanded = remember { computeTopBarVisualMetrics(hasFocus = true) }
+
+    fun lerpFloat(start: Float, end: Float, t: Float): Float = start + (end - start) * t
+
+    val pillHeight = lerpFloat(collapsed.pillHeightDp, expanded.pillHeightDp, expandProgress).dp
+    val iconSize = lerpFloat(collapsed.iconSizeDp, expanded.iconSizeDp, expandProgress).dp
+    val fontSize = lerpFloat(collapsed.fontSizeSp, expanded.fontSizeSp, expandProgress).sp
+    val pillHorizPadding = lerpFloat(collapsed.horizontalPaddingDp, expanded.horizontalPaddingDp, expandProgress).dp
+    val iconSpacing = lerpFloat(4.5f, 7f, expandProgress).dp
+    val pillGap = lerpFloat(3f, 6f, expandProgress).dp
+    val stripPadH = lerpFloat(5f, 8f, expandProgress).dp
+    val stripPadV = lerpFloat(3f, 5f, expandProgress).dp
+    val barPadV = lerpFloat(8f, 12f, expandProgress).dp
+    val barAlpha = lerpFloat(collapsed.barAlpha, expanded.barAlpha, expandProgress)
+
+    // Subtle live clock displayed top-right (non-focusable)
+    var clockText by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        while (true) {
+            clockText = fmt.format(Date())
+            delay(30_000L)
+        }
+    }
+
     val barBackgroundModifier = if (overlayOverHero) {
-        val topAlpha = 0.80f + (0.88f - 0.80f) * scrollFraction
-        val midAlpha = 0.34f + (0.88f - 0.34f) * scrollFraction
-        val bottomAlpha = 0.0f + (0.88f - 0.0f) * scrollFraction
+        val topAlpha = 0.72f + (0.90f - 0.72f) * scrollFraction
+        val midAlpha = 0.24f + (0.86f - 0.24f) * scrollFraction
+        val bottomAlpha = 0.0f + (0.82f - 0.0f) * scrollFraction
         Modifier.background(
             Brush.verticalGradient(
                 0.0f to Color.Black.copy(alpha = topAlpha),
@@ -900,22 +958,44 @@ private fun TopNavigationBar(
         Modifier
     }
 
-    Row(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .then(barBackgroundModifier)
-            .padding(horizontal = 40.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .padding(horizontal = 36.dp, vertical = barPadV),
     ) {
+        // Horizontally centered Netflix-style focus-expanding pill strip
+        val stripShape = RoundedCornerShape(999.dp)
         Row(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .alpha(barAlpha)
+                .clip(stripShape)
+                .background(Color(0xFF0A0A0A).copy(alpha = lerpFloat(0.62f, 0.92f, expandProgress)))
+                .border(
+                    width = 1.dp,
+                    color = if (topBarHasFocus) {
+                        TvColors.hairline.copy(alpha = 0.95f)
+                    } else {
+                        TvColors.hairline.copy(alpha = 0.45f)
+                    },
+                    shape = stripShape,
+                )
+                .focusGroup()
+                .onFocusChanged { topBarHasFocus = it.hasFocus }
+                .padding(horizontal = stripPadH, vertical = stripPadV),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(pillGap),
         ) {
             TvNavPill(
                 label = "Home",
                 selected = activeTab == MainTab.HOME,
                 icon = Icons.Rounded.Home,
+                height = pillHeight,
+                horizontalPadding = pillHorizPadding,
+                iconSize = iconSize,
+                fontSize = fontSize,
+                iconSpacing = iconSpacing,
                 onClick = { onSelectTab(MainTab.HOME) },
                 modifier = Modifier
                     .then(
@@ -931,6 +1011,11 @@ private fun TopNavigationBar(
                 label = "Library",
                 selected = activeTab == MainTab.LIBRARY,
                 icon = Icons.Rounded.VideoLibrary,
+                height = pillHeight,
+                horizontalPadding = pillHorizPadding,
+                iconSize = iconSize,
+                fontSize = fontSize,
+                iconSpacing = iconSpacing,
                 onClick = { onSelectTab(MainTab.LIBRARY) },
                 modifier = pillDownModifier,
             )
@@ -938,24 +1023,25 @@ private fun TopNavigationBar(
                 label = "Search",
                 selected = activeTab == MainTab.SEARCH,
                 icon = Icons.Rounded.Search,
+                height = pillHeight,
+                horizontalPadding = pillHorizPadding,
+                iconSize = iconSize,
+                fontSize = fontSize,
+                iconSpacing = iconSpacing,
                 onClick = { onSelectTab(MainTab.SEARCH) },
                 modifier = pillDownModifier,
             )
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            syncPlayState.statusChip?.let { chip ->
-                SyncPlayStatusBadge(chip = chip)
-            }
             TvNavPill(
                 label = if (syncPlayState.joined) "SyncPlay" else "Watch Together",
                 selected = false,
                 icon = Icons.Rounded.Group,
                 badgeCount = if (!syncPlayState.joined) syncPlayState.openGroups.size else 0,
                 highlightAccent = syncPlayState.joined || syncPlayState.openGroups.isNotEmpty(),
+                height = pillHeight,
+                horizontalPadding = pillHorizPadding,
+                iconSize = iconSize,
+                fontSize = fontSize,
+                iconSpacing = iconSpacing,
                 onClick = onOpenSyncPlay,
                 modifier = pillDownModifier,
             )
@@ -965,9 +1051,35 @@ private fun TopNavigationBar(
                 icon = Icons.Rounded.Person,
                 badgeCount = if (hasUpdateBadge) 1 else 0,
                 highlightAccent = hasUpdateBadge && activeTab != MainTab.ACCOUNT,
+                height = pillHeight,
+                horizontalPadding = pillHorizPadding,
+                iconSize = iconSize,
+                fontSize = fontSize,
+                iconSpacing = iconSpacing,
+                maxLabelWidth = 96.dp,
                 onClick = { onSelectTab(MainTab.ACCOUNT) },
                 modifier = pillDownModifier,
             )
+        }
+
+        // Subtle top-right SyncPlay status badge & ambient clock (non-focusable)
+        Row(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .alpha(lerpFloat(0.60f, 0.90f, expandProgress)),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            syncPlayState.statusChip?.let { chip ->
+                SyncPlayStatusBadge(chip = chip)
+            }
+            if (clockText.isNotEmpty() && syncPlayState.statusChip == null) {
+                Text(
+                    text = clockText,
+                    color = TvColors.textDim,
+                    style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                )
+            }
         }
     }
 }
@@ -987,6 +1099,7 @@ private fun AccountSettingsView(
 ) {
     val refreshFocus = remember { FocusRequester() }
     val updateCtaFocus = remember { FocusRequester() }
+    var accountHasFocus by remember { mutableStateOf(false) }
     val hasUpdateCta = updateState is ApkUpdateState.UpdateAvailable ||
         updateState is ApkUpdateState.ReadyToInstall
 
@@ -996,11 +1109,13 @@ private fun AccountSettingsView(
         key1 = focusRestoreKey,
         key2 = hasUpdateCta,
         key3 = updateState is ApkUpdateState.ReadyToInstall,
+        isTargetFocused = { accountHasFocus },
     )
 
     Row(
         modifier = Modifier
             .fillMaxSize()
+            .onFocusChanged { accountHasFocus = it.hasFocus }
             .padding(horizontal = 40.dp, vertical = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(24.dp),
         verticalAlignment = Alignment.Top,

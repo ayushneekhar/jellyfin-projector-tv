@@ -13,7 +13,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -87,31 +87,41 @@ import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
-import com.neekhar.jellyfinprojectortv.core.ui.TvLandscapeCard
-import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
+import com.neekhar.jellyfinprojectortv.core.ui.TvNetflixRailCard
 import com.neekhar.jellyfinprojectortv.core.ui.TvSectionHeader
+import com.neekhar.jellyfinprojectortv.core.ui.rememberNetflixPivotBringIntoViewSpec
+import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
+import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibraryView
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayHelpers
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
+import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
 import kotlinx.coroutines.delay
+import okhttp3.OkHttpClient
 import java.util.Locale
 
 private const val HERO_AUTO_ADVANCE_MS = 7_000
 private const val HERO_INTERACTION_COOLDOWN_MS = 1_500L
 private val HERO_INACTIVE_PILL_COLOR = Color(0xFF404040)
+private val RAIL_START_PADDING = 40.dp
+private val RAIL_TRAILING_PIVOT_PADDING = 640.dp
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
+    jellyfinApi: JellyfinApiClient,
+    trailerResolver: TrailerResolver,
+    okHttpClient: OkHttpClient,
     syncPlayState: SyncPlayUiState,
     onOpenItem: (MediaItem) -> Unit,
     onPlayItemDirect: (MediaItem) -> Unit,
     onOpenLibrary: (LibraryView) -> Unit,
     onOpenSyncPlayPanel: () -> Unit,
     onJoinGroup: (String) -> Unit,
+    trailersEnabled: Boolean = true,
     primaryFocusRequester: FocusRequester = remember { FocusRequester() },
     topBarFocusRequester: FocusRequester? = null,
     onScrollStateChanged: (Boolean) -> Unit = {},
@@ -128,6 +138,8 @@ fun HomeScreen(
     var heroHasFocus by remember { mutableStateOf(false) }
     var playButtonHasFocus by remember { mutableStateOf(false) }
     var heroFocusTick by remember { mutableIntStateOf(0) }
+    var activeHeroSlideItem by remember { mutableStateOf<MediaItem?>(null) }
+    var focusedRailTarget by remember { mutableStateOf<TrailerFocusTarget?>(null) }
 
     val heroSlides = state.heroSlides
     val hasAnyRail = heroSlides.isNotEmpty() ||
@@ -135,6 +147,33 @@ fun HomeScreen(
         state.feed.nextUp.isNotEmpty() ||
         state.feed.recentlyAdded.isNotEmpty() ||
         state.feed.libraries.isNotEmpty()
+
+    val knownItems = remember(state.feed) {
+        state.feed.recentlyAdded + state.feed.continueWatching + state.feed.nextUp
+    }
+
+    val effectiveTrailerTarget: TrailerFocusTarget? = remember(
+        trailersEnabled,
+        homeContentHasFocus,
+        heroHasFocus,
+        activeHeroSlideItem?.id,
+        focusedRailTarget?.slotKey,
+    ) {
+        when {
+            !trailersEnabled || !homeContentHasFocus -> null
+            heroHasFocus -> activeHeroSlideItem?.let { TrailerFocusTarget("hero_${it.id}", it) }
+            else -> focusedRailTarget
+        }
+    }
+
+    val trailerController = rememberTrailerPreviewController(
+        trailerResolver = trailerResolver,
+        jellyfinApi = jellyfinApi,
+        okHttpClient = okHttpClient,
+        focusedTarget = effectiveTrailerTarget,
+        knownItems = knownItems,
+        enabled = trailersEnabled && homeContentHasFocus,
+    )
 
     val initialTargetKey = remember(
         heroSlides.firstOrNull()?.id,
@@ -277,162 +316,290 @@ fun HomeScreen(
                 }
             }
 
-            val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
-            val heroSafeBringIntoViewSpec = remember(defaultBringIntoViewSpec) {
-                object : BringIntoViewSpec {
-                    override fun calculateScrollDistance(
-                        offset: Float,
-                        size: Float,
-                        containerSize: Float,
-                    ): Float {
-                        if (heroHasFocus) return 0f
-                        return defaultBringIntoViewSpec.calculateScrollDistance(offset, size, containerSize)
-                    }
-                }
-            }
+            val verticalBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+                topClearance = 62.dp,
+                bottomClearance = 36.dp,
+                suppressScroll = { heroHasFocus },
+            )
+            val railPivotSpec = rememberNetflixPivotBringIntoViewSpec(pivotOffset = RAIL_START_PADDING)
 
-            CompositionLocalProvider(LocalBringIntoViewSpec provides heroSafeBringIntoViewSpec) {
-            LazyColumn(
-                state = listState,
-                modifier = modifier
-                    .fillMaxSize()
-                    .onFocusChanged { homeContentHasFocus = it.hasFocus },
-                contentPadding = PaddingValues(
-                    top = if (heroSlides.isNotEmpty()) 0.dp else 74.dp,
-                    bottom = 36.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                // Cinematic Full-Bleed Hero Carousel
-                if (heroSlides.isNotEmpty()) {
-                    item(key = "hero_carousel") {
-                        HomeHeroCarousel(
-                            slides = heroSlides,
-                            paused = !isHeroVisibleAtTop || isNavigatingRails,
-                            playButtonFocusRequester = if (initialTargetKey == "hero") primaryFocusRequester else null,
-                            topBarFocusRequester = topBarFocusRequester,
-                            onHeroFocusChanged = { heroHasFocus = it },
-                            onPlayButtonFocusChanged = { playButtonHasFocus = it },
-                            onHeroControlFocused = { heroFocusTick++ },
-                            onPlaySlide = { slide -> onPlayItemDirect(slide.item) },
-                            onOpenSlideDetails = { slide -> onOpenItem(slide.item) },
-                        )
+            CompositionLocalProvider(LocalBringIntoViewSpec provides verticalBringIntoViewSpec) {
+                LazyColumn(
+                    state = listState,
+                    modifier = modifier
+                        .fillMaxSize()
+                        .onFocusChanged { fs ->
+                            homeContentHasFocus = fs.hasFocus
+                            if (!fs.hasFocus) {
+                                focusedRailTarget = null
+                            }
+                        },
+                    contentPadding = PaddingValues(
+                        top = if (heroSlides.isNotEmpty()) 0.dp else 64.dp,
+                        bottom = 44.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // Cinematic Full-Bleed Hero Carousel
+                    if (heroSlides.isNotEmpty()) {
+                        item(key = "hero_carousel") {
+                            HomeHeroCarousel(
+                                slides = heroSlides,
+                                trailerController = trailerController,
+                                paused = !isHeroVisibleAtTop || isNavigatingRails,
+                                playButtonFocusRequester = if (initialTargetKey == "hero") primaryFocusRequester else null,
+                                topBarFocusRequester = topBarFocusRequester,
+                                onActiveSlideChanged = { slide -> activeHeroSlideItem = slide.item },
+                                onHeroFocusChanged = { focused ->
+                                    heroHasFocus = focused
+                                    if (focused) focusedRailTarget = null
+                                },
+                                onPlayButtonFocusChanged = { playButtonHasFocus = it },
+                                onHeroControlFocused = { heroFocusTick++ },
+                                onPlaySlide = { slide ->
+                                    trailerController.stop()
+                                    onPlayItemDirect(slide.item)
+                                },
+                                onOpenSlideDetails = { slide ->
+                                    trailerController.stop()
+                                    onOpenItem(slide.item)
+                                },
+                            )
+                        }
                     }
-                }
 
-                // Active SyncPlay status or Open Groups quick-join banner
-                if (syncPlayState.joined || syncPlayState.openGroups.isNotEmpty()) {
-                    item(key = "syncplay_banner") {
-                        HomeSyncPlayBanner(
-                            syncPlayState = syncPlayState,
-                            onOpenSyncPlayPanel = onOpenSyncPlayPanel,
-                            onJoinGroup = onJoinGroup,
-                            primaryFocusRequester = if (initialTargetKey == "syncplay") primaryFocusRequester else null,
-                            modifier = Modifier.padding(horizontal = 40.dp),
-                        )
+                    // Active SyncPlay status or Open Groups quick-join banner
+                    if (syncPlayState.joined || syncPlayState.openGroups.isNotEmpty()) {
+                        item(key = "syncplay_banner") {
+                            HomeSyncPlayBanner(
+                                syncPlayState = syncPlayState,
+                                onOpenSyncPlayPanel = {
+                                    trailerController.stop()
+                                    onOpenSyncPlayPanel()
+                                },
+                                onJoinGroup = { gid ->
+                                    trailerController.stop()
+                                    onJoinGroup(gid)
+                                },
+                                primaryFocusRequester = if (initialTargetKey == "syncplay") primaryFocusRequester else null,
+                                modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
+                            )
+                        }
                     }
-                }
 
-                // Continue Watching
-                if (state.feed.continueWatching.isNotEmpty()) {
-                    item(key = "continue_watching") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TvSectionHeader(
+                    // Continue Watching — Netflix leading-edge pivot + widening focus preview + 5s trailer
+                    if (state.feed.continueWatching.isNotEmpty()) {
+                        item(key = "continue_watching") {
+                            NetflixMediaRail(
                                 title = "Continue Watching",
                                 trailing = "Select to resume",
-                                modifier = Modifier.padding(horizontal = 40.dp),
+                                rowKeyPrefix = "cw",
+                                items = state.feed.continueWatching,
+                                preferPosterWhenCompact = false,
+                                pivotSpec = railPivotSpec,
+                                trailerController = trailerController,
+                                firstItemFocusRequester = if (initialTargetKey == "cw") primaryFocusRequester else null,
+                                onItemFocused = { slotKey, item ->
+                                    focusedRailTarget = TrailerFocusTarget(slotKey, item)
+                                },
+                                onItemUnfocused = { slotKey ->
+                                    if (focusedRailTarget?.slotKey == slotKey) {
+                                        focusedRailTarget = null
+                                    }
+                                },
+                                onItemClick = { item ->
+                                    trailerController.stop()
+                                    onPlayItemDirect(item)
+                                },
                             )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                itemsIndexed(state.feed.continueWatching, key = { _, it -> "cw_${it.id}" }) { idx, item ->
-                                    TvLandscapeCard(
-                                        item = item,
-                                        width = 228.dp,
-                                        onClick = { onPlayItemDirect(item) },
-                                        focusRequester = if (initialTargetKey == "cw" && idx == 0) primaryFocusRequester else null,
-                                    )
-                                }
-                            }
                         }
                     }
-                }
 
-                // Next Up
-                if (state.feed.nextUp.isNotEmpty()) {
-                    item(key = "next_up") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TvSectionHeader(
+                    // Next Up — Netflix leading-edge pivot + widening focus preview + 5s trailer
+                    if (state.feed.nextUp.isNotEmpty()) {
+                        item(key = "next_up") {
+                            NetflixMediaRail(
                                 title = "Next Up",
-                                modifier = Modifier.padding(horizontal = 40.dp),
+                                rowKeyPrefix = "nu",
+                                items = state.feed.nextUp,
+                                preferPosterWhenCompact = false,
+                                pivotSpec = railPivotSpec,
+                                trailerController = trailerController,
+                                firstItemFocusRequester = if (initialTargetKey == "nu") primaryFocusRequester else null,
+                                onItemFocused = { slotKey, item ->
+                                    focusedRailTarget = TrailerFocusTarget(slotKey, item)
+                                },
+                                onItemUnfocused = { slotKey ->
+                                    if (focusedRailTarget?.slotKey == slotKey) {
+                                        focusedRailTarget = null
+                                    }
+                                },
+                                onItemClick = { item ->
+                                    trailerController.stop()
+                                    onPlayItemDirect(item)
+                                },
                             )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                itemsIndexed(state.feed.nextUp, key = { _, it -> "nu_${it.id}" }) { idx, item ->
-                                    TvLandscapeCard(
-                                        item = item,
-                                        width = 228.dp,
-                                        onClick = { onPlayItemDirect(item) },
-                                        focusRequester = if (initialTargetKey == "nu" && idx == 0) primaryFocusRequester else null,
-                                    )
-                                }
-                            }
                         }
                     }
-                }
 
-                // Recently Added
-                if (state.feed.recentlyAdded.isNotEmpty()) {
-                    item(key = "recently_added") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TvSectionHeader(
+                    // Recently Added — Netflix leading-edge pivot + widening focus preview + 5s trailer
+                    if (state.feed.recentlyAdded.isNotEmpty()) {
+                        item(key = "recently_added") {
+                            NetflixMediaRail(
                                 title = "Recently Added",
-                                modifier = Modifier.padding(horizontal = 40.dp),
+                                rowKeyPrefix = "ra",
+                                items = state.feed.recentlyAdded,
+                                preferPosterWhenCompact = true,
+                                pivotSpec = railPivotSpec,
+                                trailerController = trailerController,
+                                firstItemFocusRequester = if (initialTargetKey == "ra") primaryFocusRequester else null,
+                                onItemFocused = { slotKey, item ->
+                                    focusedRailTarget = TrailerFocusTarget(slotKey, item)
+                                },
+                                onItemUnfocused = { slotKey ->
+                                    if (focusedRailTarget?.slotKey == slotKey) {
+                                        focusedRailTarget = null
+                                    }
+                                },
+                                onItemClick = { item ->
+                                    trailerController.stop()
+                                    onOpenItem(item)
+                                },
                             )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                itemsIndexed(state.feed.recentlyAdded, key = { _, it -> "ra_${it.id}" }) { idx, item ->
-                                    TvPosterCard(
-                                        item = item,
-                                        width = 132.dp,
-                                        onClick = { onOpenItem(item) },
-                                        focusRequester = if (initialTargetKey == "ra" && idx == 0) primaryFocusRequester else null,
-                                    )
-                                }
-                            }
                         }
                     }
-                }
 
-                // Libraries quick row
-                if (state.feed.libraries.isNotEmpty()) {
-                    item(key = "libraries") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TvSectionHeader(
-                                title = "Libraries",
-                                modifier = Modifier.padding(horizontal = 40.dp),
-                            )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    // Libraries quick row (with leading-edge pivot)
+                    if (state.feed.libraries.isNotEmpty()) {
+                        item(key = "libraries") {
+                            val libRowState = rememberLazyListState()
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .wrapContentHeight(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                itemsIndexed(state.feed.libraries, key = { _, it -> "lib_${it.id}" }) { idx, lib ->
-                                    LibraryTile(
-                                        library = lib,
-                                        onClick = { onOpenLibrary(lib) },
-                                        focusRequester = if (initialTargetKey == "lib" && idx == 0) primaryFocusRequester else null,
-                                    )
+                                TvSectionHeader(
+                                    title = "Libraries",
+                                    modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
+                                )
+                                CompositionLocalProvider(LocalBringIntoViewSpec provides railPivotSpec) {
+                                    LazyRow(
+                                        state = libRowState,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .wrapContentHeight(),
+                                        contentPadding = PaddingValues(
+                                            start = RAIL_START_PADDING,
+                                            end = RAIL_TRAILING_PIVOT_PADDING,
+                                            top = 6.dp,
+                                            bottom = 10.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        itemsIndexed(state.feed.libraries, key = { _, it -> "lib_${it.id}" }) { idx, lib ->
+                                            LibraryTile(
+                                                library = lib,
+                                                onClick = {
+                                                    trailerController.stop()
+                                                    onOpenLibrary(lib)
+                                                },
+                                                focusRequester = if (initialTargetKey == "lib" && idx == 0) {
+                                                    primaryFocusRequester
+                                                } else {
+                                                    null
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun NetflixMediaRail(
+    title: String,
+    rowKeyPrefix: String,
+    items: List<MediaItem>,
+    preferPosterWhenCompact: Boolean,
+    pivotSpec: androidx.compose.foundation.gestures.BringIntoViewSpec,
+    trailerController: TrailerPreviewController,
+    firstItemFocusRequester: FocusRequester?,
+    onItemFocused: (slotKey: String, item: MediaItem) -> Unit,
+    onItemUnfocused: (slotKey: String) -> Unit,
+    onItemClick: (MediaItem) -> Unit,
+    trailing: String? = null,
+) {
+    val rowState = rememberLazyListState()
+    var focusedIndex by remember(items.size) { mutableIntStateOf(-1) }
+
+    // Keep the focused card anchored squarely at the leading 40dp pivot even while the
+    // previous card to its left shrinks smoothly back to compact width.
+    LaunchedEffect(focusedIndex) {
+        if (focusedIndex in items.indices) {
+            rowState.animateScrollToItem(index = focusedIndex, scrollOffset = 0)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .wrapContentHeight(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        TvSectionHeader(
+            title = title,
+            trailing = trailing,
+            modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
+        )
+        CompositionLocalProvider(LocalBringIntoViewSpec provides pivotSpec) {
+            LazyRow(
+                state = rowState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight(),
+                contentPadding = PaddingValues(
+                    start = RAIL_START_PADDING,
+                    end = RAIL_TRAILING_PIVOT_PADDING,
+                    top = 8.dp,
+                    bottom = 12.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                itemsIndexed(items, key = { _, it -> "${rowKeyPrefix}_${it.id}" }) { idx, item ->
+                    val slotKey = "${rowKeyPrefix}_${item.id}"
+                    val isTrailerPlaying = trailerController.isPlayingFor(slotKey)
+                    TvNetflixRailCard(
+                        item = item,
+                        onClick = { onItemClick(item) },
+                        focusRequester = if (idx == 0) firstItemFocusRequester else null,
+                        preferPosterWhenCompact = preferPosterWhenCompact,
+                        isTrailerPlaying = isTrailerPlaying,
+                        onFocusedChanged = { focused ->
+                            if (focused) {
+                                focusedIndex = idx
+                                onItemFocused(slotKey, item)
+                            } else {
+                                onItemUnfocused(slotKey)
+                            }
+                        },
+                        trailerOverlay = {
+                            TrailerPreviewSurface(
+                                controller = trailerController,
+                                slotKey = slotKey,
+                                showBadge = true,
+                            )
+                        },
+                    )
+                }
             }
         }
     }
@@ -441,9 +608,11 @@ fun HomeScreen(
 @Composable
 private fun HomeHeroCarousel(
     slides: List<HeroSlide>,
+    trailerController: TrailerPreviewController,
     paused: Boolean,
     playButtonFocusRequester: FocusRequester?,
     topBarFocusRequester: FocusRequester?,
+    onActiveSlideChanged: (HeroSlide) -> Unit,
     onHeroFocusChanged: (Boolean) -> Unit,
     onPlayButtonFocusChanged: (Boolean) -> Unit,
     onHeroControlFocused: () -> Unit,
@@ -457,14 +626,20 @@ private fun HomeHeroCarousel(
     var needsCooldown by remember { mutableStateOf(false) }
     val safeIndex = activeIndex.coerceIn(0, (slides.size - 1).coerceAtLeast(0))
     val activeSlide = slides[safeIndex]
+    val heroSlotKey = "hero_${activeSlide.item.id}"
+    val isHeroTrailerActive = trailerController.isPreparingOrPlayingFor(heroSlotKey)
     val progress = remember { Animatable(0f) }
 
-    LaunchedEffect(safeIndex, slides.size, paused, interactionTick) {
+    LaunchedEffect(activeSlide.id) {
+        onActiveSlideChanged(activeSlide)
+    }
+
+    LaunchedEffect(safeIndex, slides.size, paused, isHeroTrailerActive, interactionTick) {
         if (slides.size <= 1) {
             progress.snapTo(1f)
             return@LaunchedEffect
         }
-        if (paused) {
+        if (paused || isHeroTrailerActive) {
             return@LaunchedEffect
         }
         progress.snapTo(0f)
@@ -511,7 +686,7 @@ private fun HomeHeroCarousel(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(320.dp)
+            .height(306.dp)
             .background(TvColors.bg)
             .onFocusChanged { onHeroFocusChanged(it.hasFocus) },
     ) {
@@ -530,6 +705,14 @@ private fun HomeHeroCarousel(
             )
         }
 
+        // 5-second hover inline trailer preview right in the Hero backdrop
+        TrailerPreviewSurface(
+            controller = trailerController,
+            slotKey = heroSlotKey,
+            showBadge = false,
+            modifier = Modifier.fillMaxSize(),
+        )
+
         // Left-side dark readability scrim
         Box(
             modifier = Modifier
@@ -544,7 +727,7 @@ private fun HomeHeroCarousel(
                 ),
         )
 
-        // Bottom dark readability scrim melting cleanly into #000000 canvas (top scrim is provided by overlaid Top Bar)
+        // Bottom dark readability scrim melting cleanly into #000000 canvas
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -557,11 +740,11 @@ private fun HomeHeroCarousel(
                 ),
         )
 
-        // Foreground content column (top padding clears the overlaid translucent Top Bar)
+        // Foreground content column (top padding clears the centered floating Top Bar)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 40.dp, end = 40.dp, top = 66.dp, bottom = 14.dp),
+                .padding(start = 40.dp, end = 40.dp, top = 56.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             // Animated slide metadata & typography (kept separate from action row so focus never drops)
@@ -579,7 +762,7 @@ private fun HomeHeroCarousel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 580.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     // Compact restrained uppercase eyebrow label + optional episode/tagline subtitle
                     Row(
@@ -587,9 +770,13 @@ private fun HomeHeroCarousel(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = slide.badgeLabel.uppercase(Locale.US),
+                            text = if (trailerController.isPlayingFor(heroSlotKey)) {
+                                "${slide.badgeLabel.uppercase(Locale.US)}  ·  TRAILER"
+                            } else {
+                                slide.badgeLabel.uppercase(Locale.US)
+                            },
                             color = TvColors.accent,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = 1.1.sp,
                             maxLines = 1,
@@ -604,7 +791,7 @@ private fun HomeHeroCarousel(
                             Text(
                                 text = sub,
                                 color = TvColors.textDim,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -621,16 +808,16 @@ private fun HomeHeroCarousel(
                             alignment = Alignment.CenterStart,
                             onError = { logoFailed = true },
                             modifier = Modifier
-                                .heightIn(max = 52.dp)
-                                .widthIn(max = 340.dp),
+                                .heightIn(max = 48.dp)
+                                .widthIn(max = 320.dp),
                         )
                     } else {
                         Text(
                             text = slide.title,
                             color = TvColors.text,
-                            fontSize = 28.sp,
+                            fontSize = 27.sp,
                             fontWeight = FontWeight.SemiBold,
-                            lineHeight = 33.sp,
+                            lineHeight = 32.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.widthIn(max = 560.dp),
@@ -651,7 +838,7 @@ private fun HomeHeroCarousel(
                             Text(
                                 text = basicMeta.joinToString(" · "),
                                 color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
                             )
                         }
                         slide.officialRating?.let { rating ->
@@ -669,7 +856,7 @@ private fun HomeHeroCarousel(
                             Text(
                                 text = slide.genres.joinToString(" · "),
                                 color = TvColors.textDim,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -681,8 +868,8 @@ private fun HomeHeroCarousel(
                         Text(
                             text = slide.overview,
                             color = TvColors.text.copy(alpha = 0.82f),
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.5.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.widthIn(max = 540.dp),
@@ -694,7 +881,7 @@ private fun HomeHeroCarousel(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.widthIn(max = 300.dp),
+                            modifier = Modifier.widthIn(max = 280.dp),
                         ) {
                             Box(
                                 modifier = Modifier
@@ -715,7 +902,7 @@ private fun HomeHeroCarousel(
                                 Text(
                                     text = "${rem}m left",
                                     color = TvColors.textDim,
-                                    style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                    style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
                                 )
                             }
                         }
@@ -734,7 +921,6 @@ private fun HomeHeroCarousel(
             } else {
                 Modifier
             }
-            val heroButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -750,9 +936,8 @@ private fun HomeHeroCarousel(
                         onClick = { onPlaySlide(activeSlide) },
                         variant = TvButtonVariant.Primary,
                         icon = Icons.Rounded.PlayArrow,
-                        contentPadding = heroButtonPadding,
+                        compact = true,
                         modifier = Modifier
-                            .height(38.dp)
                             .then(
                                 if (playButtonFocusRequester != null) {
                                     Modifier.focusRequester(playButtonFocusRequester)
@@ -784,9 +969,8 @@ private fun HomeHeroCarousel(
                         onClick = { onOpenSlideDetails(activeSlide) },
                         variant = TvButtonVariant.Secondary,
                         icon = Icons.Rounded.Info,
-                        contentPadding = heroButtonPadding,
+                        compact = true,
                         modifier = Modifier
-                            .height(38.dp)
                             .then(upFocusModifier)
                             .onPreviewKeyEvent { keyEvent ->
                                 if (slides.size > 1 && keyEvent.key == Key.DirectionRight) {
@@ -807,7 +991,7 @@ private fun HomeHeroCarousel(
                     )
                 }
 
-                // Animated Progress Indicator Pills (PC Control Watch Hero Carousel style)
+                // Animated Progress Indicator Pills
                 if (slides.size > 1) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -816,14 +1000,14 @@ private fun HomeHeroCarousel(
                         slides.forEachIndexed { idx, _ ->
                             val isActive = idx == safeIndex
                             val pillWidth by animateDpAsState(
-                                targetValue = if (isActive) 40.dp else 18.dp,
+                                targetValue = if (isActive) 38.dp else 16.dp,
                                 animationSpec = tween(durationMillis = 280),
                                 label = "heroPillWidth",
                             )
                             Box(
                                 modifier = Modifier
                                     .width(pillWidth)
-                                    .height(3.5.dp)
+                                    .height(3.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(HERO_INACTIVE_PILL_COLOR),
                             ) {
@@ -842,7 +1026,7 @@ private fun HomeHeroCarousel(
                         Text(
                             text = "${safeIndex + 1}/${slides.size}",
                             color = TvColors.textFaint,
-                            style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                            style = TabularNumStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
                         )
                     }
                 }
@@ -864,12 +1048,12 @@ private fun HeroMetaPill(
             .clip(shape)
             .background(bgColor)
             .border(1.dp, borderColor, shape)
-            .padding(horizontal = 7.dp, vertical = 2.dp),
+            .padding(horizontal = 6.dp, vertical = 1.5.dp),
     ) {
         Text(
             text = text,
             color = textColor,
-            style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+            style = TabularNumStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
             maxLines = 1,
         )
     }
@@ -891,13 +1075,13 @@ private fun HomeSyncPlayBanner(
                 .clip(shape)
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.accent.copy(alpha = 0.45f), shape)
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(10.dp)
+                    .size(9.dp)
                     .clip(CircleShape)
                     .background(TvColors.accent),
             )
@@ -907,12 +1091,12 @@ private fun HomeSyncPlayBanner(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = syncPlayState.groupName.orEmpty().ifBlank { "SyncPlay Active" },
                         color = TvColors.text,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     syncPlayState.statusChip?.let { SyncPlayStatusBadge(chip = it) }
@@ -924,7 +1108,7 @@ private fun HomeSyncPlayBanner(
                     Text(
                         text = "Watching with: $members",
                         color = TvColors.textDim,
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -951,15 +1135,15 @@ private fun HomeSyncPlayBanner(
                 .clip(shape)
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, shape)
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Group,
                 contentDescription = null,
                 tint = TvColors.accent,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(20.dp),
             )
             Column(
                 modifier = Modifier.weight(1f),
@@ -968,7 +1152,7 @@ private fun HomeSyncPlayBanner(
                 Text(
                     text = "Live SyncPlay: ${firstGroup.groupName}",
                     color = TvColors.text,
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -976,7 +1160,7 @@ private fun HomeSyncPlayBanner(
                 Text(
                     text = SyncPlayHelpers.formatGroupSubtitle(firstGroup, syncPlayState.selfUserName),
                     color = TvColors.textDim,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1012,7 +1196,7 @@ private fun LibraryTile(
     onClick: () -> Unit,
     focusRequester: FocusRequester? = null,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(10.dp)
     val icon = when (library.collectionType.lowercase()) {
         "movies" -> Icons.Rounded.Movie
         "tvshows" -> Icons.Rounded.Tv
@@ -1021,8 +1205,8 @@ private fun LibraryTile(
     Surface(
         onClick = onClick,
         modifier = Modifier
-            .width(190.dp)
-            .height(74.dp)
+            .width(178.dp)
+            .height(64.dp)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = shape),
         colors = ClickableSurfaceDefaults.colors(
@@ -1040,20 +1224,20 @@ private fun LibraryTile(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 18.dp),
+                .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = TvColors.accent,
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(21.dp),
             )
             Text(
                 text = library.name,
                 color = TvColors.text,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

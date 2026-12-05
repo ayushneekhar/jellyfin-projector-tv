@@ -5,42 +5,86 @@
     android:viewportWidth="320"
     android:viewportHeight="180">
 
-    <!-- True dark card surface with crisp border -->
+    <!-- Pure matte cinema dark canvas -->
     <path
-        android:fillColor="#000000"
+        android:fillColor="#080A0C"
         android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Restrained ambient cinema projection beam cone -->
     <path
-        android:fillColor="#141414"
-        android:pathData="M12,12h296v156h-296z" />
+        android:fillColor="#0C3DDC97"
+        android:pathData="M82,90L320,16L320,164Z" />
+
+    <!-- Subtle hairline cinema frame -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#262626"
-        android:strokeWidth="2"
-        android:pathData="M12,12h296v156h-296z" />
+        android:strokeColor="#181D22"
+        android:strokeWidth="1.5"
+        android:pathData="M1,1h318v178h-318z" />
 
-    <!-- Left mint accent bar -->
+    <!-- Left Cinema Aperture Emblem (centered at 82, 90) -->
     <path
-        android:fillColor="#3DDC97"
-        android:pathData="M12,12h6v156h-6z" />
+        android:fillColor="#101418"
+        android:pathData="M82,46A44,44 0,1 1,82 134A44,44 0,1 1,82 46Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#1D2329"
+        android:strokeWidth="1.2"
+        android:pathData="M82,46A44,44 0,1 1,82 134A44,44 0,1 1,82 46Z" />
 
-    <!-- Geometric play + sync rings emblem -->
+    <path
+        android:fillColor="#223DDC97"
+        android:pathData="M72,90L108.79,69.06A34,34 0,0 1,108.79 110.94Z" />
+
     <path
         android:fillColor="#00000000"
         android:strokeColor="#3DDC97"
-        android:strokeWidth="4"
-        android:pathData="M108,90m-34,0a34,34 0,1 1,68 0a34,34 0,1 1,-68 0" />
-    <path
-        android:fillColor="#3DDC97"
-        android:pathData="M98,74L126,90L98,106Z" />
+        android:strokeLineCap="round"
+        android:strokeWidth="4.4"
+        android:pathData="M108.79,69.06A34,34 0,1 0,108.79 110.94" />
 
-    <!-- Minimalist wordmark bars representing title + sync subtitle -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#33F5F5F5"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.8"
+        android:pathData="M63.97,108.03A25.5,25.5 0,0 1,63.97 71.97" />
+
     <path
         android:fillColor="#F5F5F5"
-        android:pathData="M164,74h104v10h-104z" />
-    <path
-        android:fillColor="#A8A8A8"
-        android:pathData="M164,96h64v7h-64z" />
+        android:pathData="M70.5,76.1Q70.5,72.5 73.57,74.38L95.93,88.12Q99,90 95.93,91.88L73.57,105.62Q70.5,107.5 70.5,103.9Z" />
+
     <path
         android:fillColor="#3DDC97"
-        android:pathData="M236,96h32v7h-32z" />
+        android:pathData="M114,86.6A3.4,3.4 0,1 1,114 93.4A3.4,3.4 0,1 1,114 86.6Z" />
+
+    <!-- Geometric Monoline Wordmark: JELLYFIN -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F5F5F5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2"
+        android:pathData="M158,66L158,82A5.5,5.5 0,0 1,147 82 M176,66L165,66L165,88L176,88 M165,77L174,77 M183,66L183,88L193,88 M200,66L200,88L210,88 M215,66L221.5,77L228,66 M221.5,77L221.5,88 M245,66L234,66L234,88 M234,77L243,77 M252,66L252,88 M260,88L260,66L273,88L273,66" />
+
+    <!-- Geometric Subtitle: PROJECTOR -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A8A8A8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.6"
+        android:pathData="M148,113L148,104L152.5,104A2.5,2.5 0,0 1,152.5 109L148,109 M159,113L159,104L163.5,104A2.5,2.5 0,0 1,163.5 109L159,109 M162.5,109L165.5,113 M173.5,104A3.5,4.5 0,1 1,173.5 113A3.5,4.5 0,1 1,173.5 104 M186,104L186,110.5A2.5,2.5 0,0 1,181 110.5 M196,104L191,104L191,113L196,113 M191,108.5L195,108.5 M206.5,105.5A4.2,4.5 0,1 0,206.5 111.5 M211,104L218,104 M214.5,104L214.5,113 M225,104A3.5,4.5 0,1 1,225 113A3.5,4.5 0,1 1,225 104 M233,113L233,104L237.5,104A2.5,2.5 0,0 1,237.5 109L233,109 M236.5,109L239.5,113" />
+
+    <!-- Crisp Mint TV Badge Pill -->
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M251,100L270,100Q274,100 274,104L274,113Q274,117 270,117L251,117Q247,117 247,113L247,104Q247,100 251,100Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#080A0C"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.9"
+        android:pathData="M252,104.5L259,104.5 M255.5,104.5L255.5,112.5 M262.5,104.5L265.75,112.5L269,104.5" />
 </vector>

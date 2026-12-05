@@ -1,9 +1,11 @@
 package com.neekhar.jellyfinprojectortv.ui.player
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,12 +40,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +70,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
+import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaChapter
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
@@ -95,6 +103,7 @@ private val REMOTE_SUB_LANGUAGES = listOf(
  * Left column: Audio tracks | Right column: Subtitles (Off + tracks)
  * Footer: Search Subtitles & Subtitle Timing/Style.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun AudioSubtitlesOverlay(
     audioTracks: List<PlayerAudioTrack>,
@@ -109,6 +118,7 @@ internal fun AudioSubtitlesOverlay(
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    var overlayHasFocus by remember { mutableStateOf(false) }
     val initialAudioIndex = remember(audioTracks, selectedAudioIndex) {
         audioTracks.indexOfFirst { it.streamIndex == selectedAudioIndex }.coerceAtLeast(0)
     }
@@ -122,16 +132,22 @@ internal fun AudioSubtitlesOverlay(
     }
     val audioListState = rememberLazyListState(initialFirstVisibleItemIndex = initialAudioIndex)
     val subListState = rememberLazyListState(initialFirstVisibleItemIndex = initialSubIndex)
+    val drawerBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+        topClearance = 14.dp,
+        bottomClearance = 18.dp,
+    )
 
     RequestInitialFocus(
         focusRequester = firstFocus,
         enabled = true,
         key1 = audioTracks.size,
         key2 = subtitleTracks.size,
+        isTargetFocused = { overlayHasFocus },
     )
 
     val panelShape = RoundedCornerShape(18.dp)
 
+    CompositionLocalProvider(LocalBringIntoViewSpec provides drawerBringIntoViewSpec) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -148,6 +164,7 @@ internal fun AudioSubtitlesOverlay(
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
                 .focusGroup()
+                .onFocusChanged { overlayHasFocus = it.hasFocus }
                 .padding(horizontal = 20.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -321,6 +338,7 @@ internal fun AudioSubtitlesOverlay(
             }
         }
     }
+    }
 }
 
 /**
@@ -341,6 +359,7 @@ internal fun SubtitleStyleDrawer(
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    var drawerHasFocus by remember { mutableStateOf(false) }
     val offsetEnabled = selectedSubtitleTrack != null && !selectedSubtitleTrack.isBitmapSubtitle
     val activeSizeIdx = remember(prefs.subtitleSizeScale) {
         SUBTITLE_SIZE_PRESETS.indexOfFirst { (_, scale) ->
@@ -352,9 +371,15 @@ internal fun SubtitleStyleDrawer(
         focusRequester = firstFocus,
         enabled = true,
         key1 = offsetEnabled,
+        isTargetFocused = { drawerHasFocus },
     )
 
-    DrawerScaffold(title = "Timing & Style", widthDp = 480, onClose = onClose) {
+    DrawerScaffold(
+        title = "Timing & Style",
+        widthDp = 480,
+        onClose = onClose,
+        onDrawerFocusChanged = { drawerHasFocus = it },
+    ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -746,6 +771,7 @@ internal fun ChaptersDrawer(
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    var drawerHasFocus by remember { mutableStateOf(false) }
     val initialIdx = remember(chapters, activeChapterIndex) {
         if (chapters.isEmpty()) 0 else activeChapterIndex.coerceIn(0, chapters.lastIndex)
     }
@@ -756,6 +782,7 @@ internal fun ChaptersDrawer(
         enabled = true,
         key1 = chapters.size,
         key2 = nextEpisode != null,
+        isTargetFocused = { drawerHasFocus },
     )
 
     DrawerScaffold(
@@ -763,6 +790,7 @@ internal fun ChaptersDrawer(
         widthDp = 460,
         onClose = onClose,
         closeButtonFocusRequester = if (chapters.isEmpty() && nextEpisode == null) firstFocus else null,
+        onDrawerFocusChanged = { drawerHasFocus = it },
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -891,9 +919,18 @@ internal fun PlaybackSettingsDrawer(
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
-    RequestInitialFocus(focusRequester = firstFocus)
+    var drawerHasFocus by remember { mutableStateOf(false) }
+    RequestInitialFocus(
+        focusRequester = firstFocus,
+        isTargetFocused = { drawerHasFocus },
+    )
 
-    DrawerScaffold(title = "Settings", widthDp = 480, onClose = onClose) {
+    DrawerScaffold(
+        title = "Settings",
+        widthDp = 480,
+        onClose = onClose,
+        onDrawerFocusChanged = { drawerHasFocus = it },
+    ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(vertical = 12.dp),
@@ -1131,15 +1168,22 @@ internal fun PlaybackSettingsDrawer(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerScaffold(
     title: String,
     widthDp: Int,
     onClose: () -> Unit,
     closeButtonFocusRequester: FocusRequester? = null,
+    onDrawerFocusChanged: (Boolean) -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val panelShape = RoundedCornerShape(18.dp)
+    val drawerBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+        topClearance = 14.dp,
+        bottomClearance = 18.dp,
+    )
+    CompositionLocalProvider(LocalBringIntoViewSpec provides drawerBringIntoViewSpec) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1155,8 +1199,9 @@ private fun DrawerScaffold(
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
                 .focusGroup()
-                .padding(top = 20.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .onFocusChanged { onDrawerFocusChanged(it.hasFocus) }
+                .padding(top = 18.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier
@@ -1168,7 +1213,7 @@ private fun DrawerScaffold(
                 Text(
                     text = title,
                     color = TvColors.text,
-                    fontSize = 19.sp,
+                    fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 TvButton(
@@ -1192,6 +1237,7 @@ private fun DrawerScaffold(
                 content()
             }
         }
+    }
     }
 }
 
@@ -1266,7 +1312,7 @@ private fun SelectableRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -1274,7 +1320,7 @@ private fun SelectableRow(
                 Text(
                     text = label,
                     color = if (selected) TvColors.accent else TvColors.text,
-                    fontSize = 14.sp,
+                    fontSize = 13.5.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,

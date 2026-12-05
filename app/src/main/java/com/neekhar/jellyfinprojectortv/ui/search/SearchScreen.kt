@@ -1,5 +1,7 @@
 package com.neekhar.jellyfinprojectortv.ui.search
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,13 +25,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,10 +44,12 @@ import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
+import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.ui.login.tvTextFieldColors
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SearchScreen(
     viewModel: SearchViewModel,
@@ -52,26 +60,28 @@ fun SearchScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val searchFieldFocus = remember { FocusRequester() }
     val firstResultFocus = remember { FocusRequester() }
+    var searchFieldHasFocus by remember { mutableStateOf(false) }
 
+    // Always land initial focus directly on the Search input (never leave focus stuck in Top Nav Bar)
     LaunchedEffect(focusRestoreKey) {
-        val target = if (!state.searching && state.results.isNotEmpty()) {
-            firstResultFocus
-        } else {
-            searchFieldFocus
-        }
-        target.requestFocusWithRetry()
+        searchFieldFocus.requestFocusWithRetry(isTargetFocused = { searchFieldHasFocus })
     }
+
+    val gridBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
+        topClearance = 24.dp,
+        bottomClearance = 40.dp,
+    )
 
     Column(
         modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 40.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             OutlinedTextField(
                 value = state.query,
@@ -93,7 +103,8 @@ fun SearchScreen(
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
                     .weight(1f)
-                    .focusRequester(searchFieldFocus),
+                    .focusRequester(searchFieldFocus)
+                    .onFocusChanged { searchFieldHasFocus = it.hasFocus },
             )
             TvButton(
                 label = "Search",
@@ -157,20 +168,22 @@ fun SearchScreen(
                 }
             }
             else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 142.dp),
-                    contentPadding = PaddingValues(horizontal = 40.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    itemsIndexed(state.results, key = { _, it -> it.id }) { idx, item ->
-                        TvPosterCard(
-                            item = item,
-                            onClick = { onOpenItem(item) },
-                            width = 148.dp,
-                            focusRequester = if (idx == 0) firstResultFocus else null,
-                        )
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 142.dp),
+                        contentPadding = PaddingValues(horizontal = 40.dp, vertical = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        itemsIndexed(state.results, key = { _, it -> it.id }) { idx, item ->
+                            TvPosterCard(
+                                item = item,
+                                onClick = { onOpenItem(item) },
+                                width = 148.dp,
+                                focusRequester = if (idx == 0) firstResultFocus else null,
+                            )
+                        }
                     }
                 }
             }

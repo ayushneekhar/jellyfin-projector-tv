@@ -322,6 +322,18 @@ class JellyfinApiClient(
         }
     }
 
+    suspend fun getLocalTrailers(itemId: String): JfResult<List<MediaItem>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Ok(emptyList())
+        val path = "/Users/${enc(uid)}/Items/${enc(cleanId)}/LocalTrailers?Fields=MediaSources"
+        return when (val res = executeJson("GET", path, serializer = ListSerializer(JfBaseItemDto.serializer()))) {
+            is JfResult.Ok -> JfResult.Ok(res.data.map { mapItem(it) }, res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
     suspend fun setPlayed(itemId: String, played: Boolean): JfResult<Unit> {
         val uid = currentSession.userId
         if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
@@ -780,6 +792,10 @@ class JellyfinApiClient(
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
+        val remoteTrailerUrls = raw.remoteTrailers
+            .mapNotNull { it.url?.trim()?.takeIf { u -> u.isNotEmpty() } }
+            .distinct()
+
         return MediaItem(
             id = raw.id,
             name = raw.name.ifBlank { "Untitled" },
@@ -819,6 +835,7 @@ class JellyfinApiClient(
             childCount = raw.childCount,
             recursiveItemCount = raw.recursiveItemCount,
             sizeBytes = primarySource?.sizeBytes,
+            remoteTrailerUrls = remoteTrailerUrls,
         )
     }
 
@@ -934,12 +951,12 @@ class JellyfinApiClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         internal const val HOME_ITEM_FIELDS =
-            "Overview,MediaSources,Genres,OfficialRating,CommunityRating,CriticRating,Taglines"
+            "Overview,MediaSources,Genres,OfficialRating,CommunityRating,CriticRating,Taglines,RemoteTrailers"
 
         internal const val DETAIL_ITEM_FIELDS =
             "Overview,People,Genres,Studios,Taglines,MediaSources,MediaStreams," +
                 "OfficialRating,CommunityRating,CriticRating,ProductionYear," +
-                "RunTimeTicks,Path,DateCreated,ChildCount,RecursiveItemCount,Chapters,Trickplay"
+                "RunTimeTicks,Path,DateCreated,ChildCount,RecursiveItemCount,Chapters,Trickplay,RemoteTrailers"
 
         private fun enc(raw: String): String = URLEncoder.encode(raw, "UTF-8")
 
