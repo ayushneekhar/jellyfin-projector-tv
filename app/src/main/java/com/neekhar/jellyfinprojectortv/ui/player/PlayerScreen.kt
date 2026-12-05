@@ -21,6 +21,9 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -894,6 +897,22 @@ fun PlayerScreen(
     BackHandler(onBack = handlePlayerBack)
 
     var progressBarWidthPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    var measuredBottomHudHeightPx by remember { mutableIntStateOf(0) }
+    val hudOverlayVisible = state.controlsVisible &&
+        state.activeDrawer == PlayerDrawer.NONE &&
+        state.error == null
+    val hudBreathingRoomPx = with(density) { 16.dp.roundToPx() }
+    val hudClearancePx = if (measuredBottomHudHeightPx > 0) {
+        measuredBottomHudHeightPx + hudBreathingRoomPx
+    } else {
+        0
+    }
+    val hudLiftProgress by animateFloatAsState(
+        targetValue = if (hudOverlayVisible) 1f else 0f,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "subtitleHudLift",
+    )
 
     // IMPORTANT: Keep .focusable() OFF this parent Box. Having a focusable ancestor above
     // interactive children causes AndroidComposeView's Key.Back -> FocusDirection.Exit to
@@ -1084,6 +1103,8 @@ fun PlayerScreen(
         val targetResizeMode = aspectModeToResizeMode(state.aspectMode)
         val currentPlayerPrefs = state.playerPrefs
         val latestPlayerPrefs = rememberUpdatedState(currentPlayerPrefs)
+        val latestHudLiftProgress = rememberUpdatedState(hudLiftProgress)
+        val latestHudClearancePx = rememberUpdatedState(hudClearancePx)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -1096,7 +1117,13 @@ fun PlayerScreen(
                     isFocusableInTouchMode = false
                     descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                     subtitleView?.let { subView ->
-                        applySubtitleViewPrefs(subView, latestPlayerPrefs.value, height)
+                        applySubtitleViewPrefs(
+                            subtitleView = subView,
+                            prefs = latestPlayerPrefs.value,
+                            fallbackContainerHeightPx = height,
+                            hudLiftProgress = latestHudLiftProgress.value,
+                            hudClearancePx = latestHudClearancePx.value,
+                        )
                         subView.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
                             val newHeight = bottom - top
                             val oldHeight = oldBottom - oldTop
@@ -1106,6 +1133,8 @@ fun PlayerScreen(
                                         subtitleView = subView,
                                         prefs = latestPlayerPrefs.value,
                                         fallbackContainerHeightPx = this@apply.height,
+                                        hudLiftProgress = latestHudLiftProgress.value,
+                                        hudClearancePx = latestHudClearancePx.value,
                                     )
                                 }
                             }
@@ -1129,6 +1158,8 @@ fun PlayerScreen(
                         subtitleView = subView,
                         prefs = currentPlayerPrefs,
                         fallbackContainerHeightPx = view.height,
+                        hudLiftProgress = hudLiftProgress,
+                        hudClearancePx = hudClearancePx,
                     )
                 }
             },
@@ -1247,7 +1278,7 @@ fun PlayerScreen(
 
         // Clean, Restrained Netflix TV Cinema HUD
         AnimatedVisibility(
-            visible = state.controlsVisible && state.activeDrawer == PlayerDrawer.NONE && state.error == null,
+            visible = hudOverlayVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
@@ -1352,6 +1383,11 @@ fun PlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .onSizeChanged { size ->
+                            if (size.height > 0) {
+                                measuredBottomHudHeightPx = size.height
+                            }
+                        }
                         .padding(start = 48.dp, end = 48.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -2281,6 +2317,8 @@ private fun aspectModeToResizeMode(mode: AspectMode): Int = when (mode) {
 }
 
 private const val SUBTITLE_BASE_TEXT_SIZE_FRACTION = 0.054f
+private const val SUBTITLE_MAX_BOTTOM_PADDING_FRACTION = 0.45f
+private const val SUBTITLE_HUD_FALLBACK_CLEARANCE_FRACTION = 0.22f
 
 internal fun computeSubtitleBottomPaddingPx(
     containerHeightPx: Int,
@@ -2289,7 +2327,33 @@ internal fun computeSubtitleBottomPaddingPx(
     if (containerHeightPx <= 0) return 0
     val clampedPct = subtitleBottomMarginPct.coerceIn(0, 40)
     return (containerHeightPx * (clampedPct / 100f)).roundToInt()
-        .coerceIn(0, (containerHeightPx * 0.45f).roundToInt())
+        .coerceIn(0, (containerHeightPx * SUBTITLE_MAX_BOTTOM_PADDING_FRACTION).roundToInt())
+}
+
+internal fun computeEffectiveSubtitleBottomPaddingPx(
+    containerHeightPx: Int,
+    subtitleBottomMarginPct: Int,
+    hudLiftProgress: Float = 0f,
+    hudClearancePx: Int = 0,
+): Int {
+    if (containerHeightPx <= 0) return 0
+    val userBottomPaddingPx = computeSubtitleBottomPaddingPx(
+        containerHeightPx = containerHeightPx,
+        subtitleBottomMarginPct = subtitleBottomMarginPct,
+    )
+    val clampedProgress = hudLiftProgress.coerceIn(0f, 1f)
+    if (clampedProgress <= 0f) return userBottomPaddingPx
+
+    val maxPaddingPx = (containerHeightPx * SUBTITLE_MAX_BOTTOM_PADDING_FRACTION).roundToInt()
+    val resolvedHudClearancePx = if (hudClearancePx > 0) {
+        hudClearancePx
+    } else {
+        (containerHeightPx * SUBTITLE_HUD_FALLBACK_CLEARANCE_FRACTION).roundToInt()
+    }.coerceIn(0, maxPaddingPx)
+
+    val extraHudPaddingPx = (resolvedHudClearancePx - userBottomPaddingPx).coerceAtLeast(0)
+    return (userBottomPaddingPx + (extraHudPaddingPx * clampedProgress).roundToInt())
+        .coerceIn(0, maxPaddingPx)
 }
 
 internal fun computeCompensatedSubtitleTextSizeFraction(
@@ -2309,6 +2373,8 @@ private fun applySubtitleViewPrefs(
     subtitleView: SubtitleView,
     prefs: PlayerPreferences,
     fallbackContainerHeightPx: Int = 0,
+    hudLiftProgress: Float = 0f,
+    hudClearancePx: Int = 0,
 ) {
     val (bgColor, edgeType) = when (prefs.subtitleBgStyle) {
         SubtitleBgStyle.SEMI -> AndroidColor.argb(170, 0, 0, 0) to CaptionStyleCompat.EDGE_TYPE_OUTLINE
@@ -2317,9 +2383,11 @@ private fun applySubtitleViewPrefs(
         SubtitleBgStyle.NONE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
     }
     val containerHeightPx = subtitleView.height.takeIf { it > 0 } ?: fallbackContainerHeightPx
-    val bottomPaddingPx = computeSubtitleBottomPaddingPx(
+    val bottomPaddingPx = computeEffectiveSubtitleBottomPaddingPx(
         containerHeightPx = containerHeightPx,
         subtitleBottomMarginPct = prefs.subtitleBottomMarginPct,
+        hudLiftProgress = hudLiftProgress,
+        hudClearancePx = hudClearancePx,
     )
     val effectiveTextSizeFraction = computeCompensatedSubtitleTextSizeFraction(
         subtitleSizeScale = prefs.subtitleSizeScale,

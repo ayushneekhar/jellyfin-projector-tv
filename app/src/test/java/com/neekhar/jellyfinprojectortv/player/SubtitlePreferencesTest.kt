@@ -12,6 +12,7 @@ import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitlePreferenceMode
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerSubtitleTrack
 import com.neekhar.jellyfinprojectortv.ui.player.computeCompensatedSubtitleTextSizeFraction
+import com.neekhar.jellyfinprojectortv.ui.player.computeEffectiveSubtitleBottomPaddingPx
 import com.neekhar.jellyfinprojectortv.ui.player.computeSubtitleBottomPaddingPx
 import com.neekhar.jellyfinprojectortv.ui.player.normalizeSubtitleLanguage
 import com.neekhar.jellyfinprojectortv.ui.player.preferredRemoteSubSearchLang
@@ -318,5 +319,110 @@ class SubtitlePreferencesTest {
             computeCompensatedSubtitleTextSizeFraction(scale, containerHeightPx = 0, bottomPaddingPx = 0),
             0.0001f,
         )
+    }
+
+    @Test
+    fun `computeEffectiveSubtitleBottomPaddingPx reacts cleanly to HUD open, closed, animation, fallback, and clamping`() {
+        val height = 1080
+
+        // Unmeasured container returns 0
+        assertEquals(
+            0,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = 0,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = 1f,
+                hudClearancePx = 240,
+            ),
+        )
+
+        // HUD closed (or SubtitleStyleDrawer open): uses user's exact bottom margin
+        assertEquals(
+            86,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = 0f,
+                hudClearancePx = 240,
+            ),
+        )
+
+        // HUD open with measured clearance > user margin: lifts above seek bar
+        assertEquals(
+            240,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = 1f,
+                hudClearancePx = 240,
+            ),
+        )
+
+        // Mid-animation (50%): interpolates smoothly between 86 and 240 -> 86 + round(154 * 0.5) = 163
+        assertEquals(
+            163,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = 0.5f,
+                hudClearancePx = 240,
+            ),
+        )
+
+        // User margin already above HUD clearance (24% = 259px > 220px): stays at user margin
+        assertEquals(
+            259,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 24,
+                hudLiftProgress = 1f,
+                hudClearancePx = 220,
+            ),
+        )
+
+        // HUD open before first measurement (hudClearancePx == 0): uses 22% fallback (238px on 1080p)
+        assertEquals(
+            238,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = 1f,
+                hudClearancePx = 0,
+            ),
+        )
+
+        // Excessive HUD clearance is clamped to 45% (486px on 1080p) so subtitles never get squished off-screen
+        assertEquals(
+            486,
+            computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = 1f,
+                hudClearancePx = 900,
+            ),
+        )
+    }
+
+    @Test
+    fun `subtitle font size stays constant as HUD slides open and closed`() {
+        val height = 1080
+        val scale = 1.25f
+        val expectedPx = height * 0.054f * scale
+
+        for (progress in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
+            val effectiveBottomPx = computeEffectiveSubtitleBottomPaddingPx(
+                containerHeightPx = height,
+                subtitleBottomMarginPct = 8,
+                hudLiftProgress = progress,
+                hudClearancePx = 240,
+            )
+            val fraction = computeCompensatedSubtitleTextSizeFraction(
+                subtitleSizeScale = scale,
+                containerHeightPx = height,
+                bottomPaddingPx = effectiveBottomPx,
+            )
+            val renderedPx = fraction * (height - effectiveBottomPx)
+            assertEquals(expectedPx, renderedPx, 0.25f)
+        }
     }
 }
