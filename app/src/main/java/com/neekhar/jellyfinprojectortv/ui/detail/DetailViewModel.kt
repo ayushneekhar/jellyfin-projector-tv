@@ -6,6 +6,7 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +23,9 @@ data class DetailUiState(
     val episodes: List<MediaItem> = emptyList(),
     val allSeriesEpisodes: List<MediaItem> = emptyList(),
     val loadingEpisodes: Boolean = false,
+    val similarItems: List<MediaItem> = emptyList(),
+    val togglingWatched: Boolean = false,
+    val toastMessage: String? = null,
 ) {
     /**
      * Playable target for the hero Play / Watch Together button:
@@ -51,12 +55,14 @@ data class DetailUiState(
 class DetailViewModel(
     private val jellyfinApi: JellyfinApiClient,
     private val itemId: String,
+    private val onWatchedChanged: (() -> Unit)? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DetailUiState())
     val uiState: StateFlow<DetailUiState> = _uiState.asStateFlow()
 
     private var episodeJob: Job? = null
+    private var toastJob: Job? = null
 
     init {
         load()
@@ -72,12 +78,25 @@ class DetailViewModel(
                 is JfResult.Ok -> {
                     val item = res.data
                     _uiState.update { it.copy(loading = false, item = item, error = null) }
+                    loadSimilarItems(if (item.isEpisode && !item.seriesId.isNullOrBlank()) item.seriesId else item.id)
                     if (item.isSeries) {
                         loadSeriesStructure(item.id)
                     } else if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
                         loadSeriesStructure(item.seriesId, preferredSeasonId = item.seasonId)
                     }
                 }
+            }
+        }
+    }
+
+    private fun loadSimilarItems(targetId: String) {
+        viewModelScope.launch {
+            when (val res = jellyfinApi.getSimilarItems(targetId, limit = 12)) {
+                is JfResult.Ok -> {
+                    val filtered = res.data.filterNot { it.id.equals(itemId, ignoreCase = true) }
+                    _uiState.update { it.copy(similarItems = filtered) }
+                }
+                is JfResult.Err -> Unit
             }
         }
     }
@@ -116,6 +135,42 @@ class DetailViewModel(
 
     fun selectMediaSource(sourceId: String) {
         _uiState.update { it.copy(selectedMediaSourceId = sourceId) }
+    }
+
+    fun toggleWatched() {
+        val current = _uiState.value.item ?: return
+        if (_uiState.value.togglingWatched) return
+        val targetPlayed = !current.played
+        viewModelScope.launch {
+            _uiState.update { it.copy(togglingWatched = true) }
+            when (jellyfinApi.setPlayed(current.id, targetPlayed)) {
+                is JfResult.Ok -> {
+                    val updatedItem = current.copy(
+                        played = targetPlayed,
+                        playbackPositionTicks = if (targetPlayed) 0L else current.playbackPositionTicks,
+                    )
+                    _uiState.update { it.copy(item = updatedItem, togglingWatched = false) }
+                    if (current.isSeries) {
+                        loadSeriesStructure(current.id, preferredSeasonId = _uiState.value.selectedSeasonId)
+                    }
+                    showToast(if (targetPlayed) "Marked as watched" else "Marked as unwatched")
+                    onWatchedChanged?.invoke()
+                }
+                is JfResult.Err -> {
+                    _uiState.update { it.copy(togglingWatched = false) }
+                    showToast("Could not update watched status")
+                }
+            }
+        }
+    }
+
+    fun showToast(message: String) {
+        toastJob?.cancel()
+        toastJob = viewModelScope.launch {
+            _uiState.update { it.copy(toastMessage = message) }
+            delay(2_400L)
+            _uiState.update { if (it.toastMessage == message) it.copy(toastMessage = null) else it }
+        }
     }
 
     fun selectSeason(seasonId: String) {

@@ -78,6 +78,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.core.update.ApkRelease
 import com.neekhar.jellyfinprojectortv.core.update.ApkUpdateState
 import com.neekhar.jellyfinprojectortv.core.update.InstallLaunchResult
+import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeAction
@@ -505,6 +506,19 @@ private fun SignedInShell(
                                         if (item.isPlayable) {
                                             val startMs = if (item.played) 0L else Formatters.ticksToMs(item.playbackPositionTicks)
                                             openPlayer(item, startMs, item.mediaSources.firstOrNull()?.id)
+                                        } else if (item.isSeries) {
+                                            scope.launch {
+                                                val eps = (container.jellyfinApi.getEpisodes(item.id) as? JfResult.Ok)?.data.orEmpty()
+                                                val target = eps.firstOrNull { ep -> ep.playbackPositionTicks > 0L && !ep.played }
+                                                    ?: eps.firstOrNull { ep -> !ep.played }
+                                                    ?: eps.firstOrNull()
+                                                if (target != null) {
+                                                    val startMs = if (target.played) 0L else Formatters.ticksToMs(target.playbackPositionTicks)
+                                                    openPlayer(target, startMs, target.mediaSources.firstOrNull()?.id)
+                                                } else {
+                                                    backStack.add(AppRoute.Detail(item.id))
+                                                }
+                                            }
                                         } else {
                                             backStack.add(AppRoute.Detail(item.id))
                                         }
@@ -560,6 +574,7 @@ private fun SignedInShell(
                         DetailViewModel(
                             jellyfinApi = container.jellyfinApi,
                             itemId = currentRoute.itemId,
+                            onWatchedChanged = { homeVm.refresh() },
                         )
                     },
                 )
@@ -575,6 +590,7 @@ private fun SignedInShell(
                     },
                     onJoinSyncPlayGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
                     onOpenSyncPlayPanel = { showSyncPlayPanel = true },
+                    onOpenItem = { similar -> backStack.add(AppRoute.Detail(similar.id)) },
                     focusRestoreKey = focusRestoreNonce,
                 )
             }

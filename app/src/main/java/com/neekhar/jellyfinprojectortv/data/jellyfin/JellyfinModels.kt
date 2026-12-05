@@ -3,6 +3,7 @@ package com.neekhar.jellyfinprojectortv.data.jellyfin
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.util.Locale
 
 // ------------------------------------------------------------------ Result wrapper
 
@@ -73,6 +74,10 @@ data class JfMediaStreamDto(
     @SerialName("Width") val width: Int? = null,
     @SerialName("Height") val height: Int? = null,
     @SerialName("Channels") val channels: Int? = null,
+    @SerialName("ChannelLayout") val channelLayout: String? = null,
+    @SerialName("VideoRange") val videoRange: String? = null,
+    @SerialName("VideoRangeType") val videoRangeType: String? = null,
+    @SerialName("Profile") val profile: String? = null,
 )
 
 @Serializable
@@ -84,6 +89,27 @@ data class JfMediaSourceDto(
     @SerialName("Bitrate") val bitrate: Long? = null,
     @SerialName("RunTimeTicks") val runTimeTicks: Long? = null,
     @SerialName("MediaStreams") val mediaStreams: List<JfMediaStreamDto> = emptyList(),
+)
+
+@Serializable
+data class JfPlaybackInfoResponse(
+    @SerialName("MediaSources") val mediaSources: List<JfMediaSourceDto> = emptyList(),
+    @SerialName("PlaySessionId") val playSessionId: String? = null,
+)
+
+@Serializable
+data class JfPersonDto(
+    @SerialName("Id") val id: String = "",
+    @SerialName("Name") val name: String = "",
+    @SerialName("Role") val role: String? = null,
+    @SerialName("Type") val type: String = "",
+    @SerialName("PrimaryImageTag") val primaryImageTag: String? = null,
+)
+
+@Serializable
+data class JfStudioDto(
+    @SerialName("Id") val id: String? = null,
+    @SerialName("Name") val name: String = "",
 )
 
 @Serializable
@@ -140,6 +166,7 @@ data class JfBaseItemDto(
     @SerialName("Overview") val overview: String? = null,
     @SerialName("ProductionYear") val productionYear: Int? = null,
     @SerialName("CommunityRating") val communityRating: Double? = null,
+    @SerialName("CriticRating") val criticRating: Double? = null,
     @SerialName("OfficialRating") val officialRating: String? = null,
     @SerialName("RunTimeTicks") val runTimeTicks: Long? = null,
     @SerialName("SeriesId") val seriesId: String? = null,
@@ -156,8 +183,16 @@ data class JfBaseItemDto(
     @SerialName("ParentBackdropImageTags") val parentBackdropImageTags: List<String> = emptyList(),
     @SerialName("SeriesPrimaryImageTag") val seriesPrimaryImageTag: String? = null,
     @SerialName("Genres") val genres: List<String> = emptyList(),
+    @SerialName("Taglines") val taglines: List<String> = emptyList(),
+    @SerialName("People") val people: List<JfPersonDto> = emptyList(),
+    @SerialName("Studios") val studios: List<JfStudioDto> = emptyList(),
+    @SerialName("ChildCount") val childCount: Int? = null,
+    @SerialName("RecursiveItemCount") val recursiveItemCount: Int? = null,
+    @SerialName("DateCreated") val dateCreated: String? = null,
+    @SerialName("Path") val path: String? = null,
     @SerialName("UserData") val userData: JfUserDataDto? = null,
     @SerialName("MediaSources") val mediaSources: List<JfMediaSourceDto> = emptyList(),
+    @SerialName("MediaStreams") val mediaStreams: List<JfMediaStreamDto> = emptyList(),
     @SerialName("Chapters") val chapters: List<JfChapterDto> = emptyList(),
     @SerialName("Trickplay") val trickplay: Map<String, Map<String, JfTrickplayResolutionDto>> = emptyMap(),
 )
@@ -260,17 +295,193 @@ data class MediaStreamInfo(
     val width: Int? = null,
     val height: Int? = null,
     val channels: Int? = null,
+    val channelLayout: String? = null,
+    val videoRange: String? = null,
+    val videoRangeType: String? = null,
+    val profile: String? = null,
 ) {
     val label: String
         get() = displayTitle.ifBlank {
             val lang = Formatters.displayLanguageName(language)
-            val codecTag = codec.uppercase().takeIf { it.isNotBlank() }
+            val codecTag = codec.uppercase(Locale.US).takeIf { it.isNotBlank() }
             listOfNotNull(
                 lang.takeIf { it.isNotBlank() },
                 codecTag,
                 if (isForced) "Forced" else null,
             ).joinToString(" · ").ifBlank { "Track $index" }
         }
+}
+
+data class PersonCredit(
+    val id: String,
+    val name: String,
+    val role: String?,
+    val type: String,
+    val imageUrl: String?,
+) {
+    val isActor: Boolean get() = type.equals("Actor", ignoreCase = true)
+    val isDirector: Boolean get() = type.equals("Director", ignoreCase = true)
+    val isWriter: Boolean get() = type.equals("Writer", ignoreCase = true)
+
+    val displaySubtitle: String?
+        get() = role?.trim()?.takeIf { it.isNotEmpty() }
+            ?: type.trim().takeIf { it.isNotEmpty() && !isActor }
+
+    val initials: String
+        get() = name.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .take(2)
+            .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+            .joinToString("")
+            .ifEmpty { "?" }
+}
+
+data class MediaTechBadges(
+    val resolution: String? = null,
+    val hdr: String? = null,
+    val videoCodec: String? = null,
+    val audioCodec: String? = null,
+    val audioChannels: String? = null,
+    val fileSize: String? = null,
+) {
+    fun toDisplayList(): List<String> = listOfNotNull(
+        resolution,
+        hdr,
+        videoCodec,
+        audioCodec,
+        audioChannels,
+        fileSize,
+    )
+}
+
+fun extractMediaTechBadges(item: MediaItem): MediaTechBadges {
+    val videoStream = item.streams.firstOrNull { it.type.equals("Video", ignoreCase = true) }
+    val audioStream = item.streams.firstOrNull {
+        it.type.equals("Audio", ignoreCase = true) && it.isDefault
+    } ?: item.streams.firstOrNull { it.type.equals("Audio", ignoreCase = true) }
+
+    val resolution = Formatters.formatResolution(
+        width = videoStream?.width ?: item.width,
+        height = videoStream?.height ?: item.height,
+    ).takeIf { it.isNotEmpty() }
+
+    val hdr = detectHdrBadge(videoStream)
+    val videoCodec = normalizeVideoCodecBadge(videoStream?.codec ?: item.videoCodec)
+    val audioCodec = normalizeAudioCodecBadge(
+        codec = audioStream?.codec ?: item.audioCodec,
+        profile = audioStream?.profile,
+        displayTitle = audioStream?.displayTitle,
+    )
+    val audioChannels = normalizeAudioChannelsBadge(
+        channelLayout = audioStream?.channelLayout,
+        channels = audioStream?.channels,
+    )
+    val activeSource = item.mediaSources.firstOrNull {
+        it.id.equals(item.mediaSourceId, ignoreCase = true)
+    } ?: item.mediaSources.firstOrNull()
+    val fileSize = Formatters.formatFileSize(item.sizeBytes ?: activeSource?.sizeBytes)
+        .takeIf { it.isNotEmpty() }
+
+    return MediaTechBadges(
+        resolution = resolution,
+        hdr = hdr,
+        videoCodec = videoCodec,
+        audioCodec = audioCodec,
+        audioChannels = audioChannels,
+        fileSize = fileSize,
+    )
+}
+
+private fun detectHdrBadge(videoStream: MediaStreamInfo?): String? {
+    if (videoStream == null) return null
+    val rangeType = videoStream.videoRangeType?.trim()?.lowercase(Locale.US).orEmpty()
+    val range = videoStream.videoRange?.trim()?.lowercase(Locale.US).orEmpty()
+    val title = videoStream.displayTitle.trim().lowercase(Locale.US)
+
+    return when {
+        rangeType.contains("dovi") || rangeType.contains("dolby") -> "DV"
+        rangeType.contains("hdr10plus") || rangeType.contains("hdr10+") -> "HDR10+"
+        rangeType.contains("hdr10") -> "HDR10"
+        rangeType.contains("hlg") -> "HLG"
+        rangeType.contains("hdr") -> "HDR"
+        range.contains("dovi") || range.contains("dolby") -> "DV"
+        range.contains("hdr") -> "HDR"
+        title.contains("dolby vision") || title.contains("dovi") -> "DV"
+        title.contains("hdr10+") -> "HDR10+"
+        title.contains("hdr10") -> "HDR10"
+        title.contains("hdr") -> "HDR"
+        else -> null
+    }
+}
+
+private fun normalizeVideoCodecBadge(raw: String?): String? {
+    val clean = raw?.trim()?.lowercase(Locale.US).orEmpty()
+    if (clean.isEmpty()) return null
+    return when (clean) {
+        "hevc", "h265", "h.265", "x265" -> "HEVC"
+        "h264", "avc", "h.264", "x264" -> "H.264"
+        "av1", "av01" -> "AV1"
+        "vp9" -> "VP9"
+        "mpeg4", "mp4v" -> "MPEG-4"
+        "vc1", "vc-1" -> "VC-1"
+        else -> clean.uppercase(Locale.US)
+    }
+}
+
+private fun normalizeAudioCodecBadge(
+    codec: String?,
+    profile: String?,
+    displayTitle: String?,
+): String? {
+    val clean = codec?.trim()?.lowercase(Locale.US).orEmpty()
+    val meta = listOfNotNull(profile, displayTitle).joinToString(" ").lowercase(Locale.US)
+    val isAtmos = meta.contains("atmos")
+    if (clean.isEmpty()) return if (isAtmos) "Atmos" else null
+    return when (clean) {
+        "truehd" -> if (isAtmos) "TrueHD Atmos" else "TrueHD"
+        "eac3", "ec3", "e-ac-3" -> if (isAtmos) "EAC3 Atmos" else "EAC3"
+        "ac3", "ac-3" -> "AC3"
+        "dts" -> when {
+            meta.contains("dts:x") || meta.contains("dtsx") -> "DTS:X"
+            meta.contains("hd ma") || meta.contains("dts-hd") || meta.contains("ma") -> "DTS-HD"
+            else -> "DTS"
+        }
+        "aac" -> "AAC"
+        "flac" -> "FLAC"
+        "opus" -> "OPUS"
+        "pcm", "lpcm", "pcm_s16le", "pcm_s24le" -> "PCM"
+        "mp3" -> "MP3"
+        else -> clean.uppercase(Locale.US)
+    }
+}
+
+private fun normalizeAudioChannelsBadge(
+    channelLayout: String?,
+    channels: Int?,
+): String? {
+    val layout = channelLayout?.trim()?.lowercase(Locale.US).orEmpty()
+    if (layout.isNotEmpty()) {
+        return when {
+            layout.contains("7.1") -> "7.1"
+            layout.contains("5.1") -> "5.1"
+            layout.contains("6.1") -> "6.1"
+            layout.contains("2.0") || layout == "stereo" -> "2.0"
+            layout.contains("1.0") || layout == "mono" -> "1.0"
+            layout.matches(Regex("\\d+\\.\\d+")) -> layout
+            else -> channels?.let(::channelsIntToLabel)
+        }
+    }
+    return channels?.let(::channelsIntToLabel)
+}
+
+private fun channelsIntToLabel(channels: Int): String? = when (channels) {
+    8 -> "7.1"
+    7 -> "6.1"
+    6 -> "5.1"
+    2 -> "2.0"
+    1 -> "1.0"
+    else -> if (channels > 0) "${channels}ch" else null
 }
 
 data class MediaSourceInfo(
@@ -411,11 +622,54 @@ data class MediaItem(
     val mediaSources: List<MediaSourceInfo> = emptyList(),
     val chapters: List<MediaChapter> = emptyList(),
     val trickplay: TrickplayInfo? = null,
+    val criticRating: Double? = null,
+    val taglines: List<String> = emptyList(),
+    val people: List<PersonCredit> = emptyList(),
+    val studios: List<String> = emptyList(),
+    val childCount: Int? = null,
+    val recursiveItemCount: Int? = null,
+    val sizeBytes: Long? = null,
 ) {
     val isMovie: Boolean get() = type.equals("Movie", ignoreCase = true)
     val isSeries: Boolean get() = type.equals("Series", ignoreCase = true)
     val isEpisode: Boolean get() = type.equals("Episode", ignoreCase = true)
     val isPlayable: Boolean get() = isMovie || isEpisode || type.equals("Video", ignoreCase = true)
+
+    val tagline: String?
+        get() = taglines.firstOrNull { it.isNotBlank() }?.trim()
+
+    val directors: List<PersonCredit>
+        get() = people.filter { it.isDirector }
+
+    val writers: List<PersonCredit>
+        get() = people.filter { it.isWriter }
+
+    val actors: List<PersonCredit>
+        get() = people.filter { it.isActor }
+
+    /**
+     * Ordered cast & crew rail: billed actors first, followed by directors/writers/other crew
+     * deduplicated by person ID (or normalized name).
+     */
+    val castAndCrew: List<PersonCredit>
+        get() {
+            if (people.isEmpty()) return emptyList()
+            val seen = LinkedHashSet<String>()
+            val ordered = ArrayList<PersonCredit>(people.size)
+            val prioritized = buildList {
+                addAll(people.filter { it.isActor })
+                addAll(people.filter { it.isDirector })
+                addAll(people.filter { it.isWriter })
+                addAll(people.filter { !it.isActor && !it.isDirector && !it.isWriter })
+            }
+            for (person in prioritized) {
+                val key = person.id.trim().ifEmpty { person.name.trim().lowercase(Locale.US) }
+                if (key.isNotEmpty() && seen.add(key)) {
+                    ordered.add(person)
+                }
+            }
+            return ordered
+        }
 
     val displayTitle: String
         get() = if (isEpisode && !seriesName.isNullOrBlank()) {
@@ -442,7 +696,30 @@ data class MediaItem(
             width = target.width,
             height = target.height,
             runtimeTicks = target.runtimeTicks ?: runtimeTicks,
+            sizeBytes = target.sizeBytes ?: sizeBytes,
             streams = target.streams,
+        )
+    }
+
+    fun withRefreshedMediaSources(
+        freshSources: List<MediaSourceInfo>,
+        preferredSourceId: String? = mediaSourceId,
+    ): MediaItem {
+        if (freshSources.isEmpty()) return this
+        val target = preferredSourceId?.takeIf { it.isNotBlank() }?.let { wanted ->
+            freshSources.firstOrNull { it.id.equals(wanted, ignoreCase = true) }
+        } ?: freshSources.first()
+        return copy(
+            mediaSourceId = target.id,
+            container = target.container ?: container,
+            videoCodec = target.videoCodec ?: videoCodec,
+            audioCodec = target.audioCodec ?: audioCodec,
+            width = target.width ?: width,
+            height = target.height ?: height,
+            runtimeTicks = target.runtimeTicks ?: runtimeTicks,
+            sizeBytes = target.sizeBytes ?: sizeBytes,
+            streams = target.streams,
+            mediaSources = freshSources,
         )
     }
 }

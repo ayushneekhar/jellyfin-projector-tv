@@ -663,8 +663,24 @@ fun PlayerScreen(
     }
 
     // Load MediaItem whenever streamUrl or streamVersion changes
+    var loadedPlaySessionId by remember { mutableStateOf("") }
     LaunchedEffect(state.streamUrl, state.streamVersion) {
         val uriStr = state.streamUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val isInPlaceReload = loadedPlaySessionId.isNotEmpty() &&
+            loadedPlaySessionId == state.playSessionId &&
+            exoPlayer.playbackState != Player.STATE_IDLE
+        val resumePosMs = if (isInPlaceReload) {
+            exoPlayer.currentPosition.takeIf { it >= 0L } ?: state.startPositionMs.coerceAtLeast(0L)
+        } else {
+            state.startPositionMs.coerceAtLeast(0L)
+        }
+        val preservePlayWhenReady = if (isInPlaceReload && !syncPlayState.joined) {
+            exoPlayer.playWhenReady
+        } else {
+            state.autoPlayOnLoad
+        }
+        loadedPlaySessionId = state.playSessionId
+
         // Only attach VTT sidecars for text subtitles; embedded bitmap tracks (PGS/VobSub) decode natively in Direct Play
         val subConfigs = state.subtitleTracks
             .filter { it.isTextSubtitle && it.deliveryUri.isNotBlank() }
@@ -692,7 +708,7 @@ fun PlayerScreen(
         if (state.isHls) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
-        exoPlayer.setMediaItem(builder.build(), state.startPositionMs.coerceAtLeast(0L))
+        exoPlayer.setMediaItem(builder.build(), resumePosMs)
         applySubtitleSelection(
             player = exoPlayer,
             selectedSubtitleId = state.selectedSubtitleId,
@@ -700,7 +716,7 @@ fun PlayerScreen(
         )
         val targetSpeed = if (syncPlayState.joined) syncPlayState.driftSpeed else state.playbackRate
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
-        exoPlayer.playWhenReady = state.autoPlayOnLoad
+        exoPlayer.playWhenReady = preservePlayWhenReady
         exoPlayer.prepare()
     }
 
@@ -2471,13 +2487,26 @@ private fun applySubtitleSelection(
         } ?: bitmapGroups.getOrNull(bitmapOrdinal)
             ?: embeddedGroups.firstOrNull()
     } else {
+        // Pass 1: exact sidecar track ID match (prevents embedded tracks with the same label from hijacking)
         textGroups.firstOrNull { group ->
             (0 until group.length).any { idx ->
-                val fmt = group.getTrackFormat(idx)
-                fmt.id == selectedSubtitleId ||
-                    (targetSub != null && !fmt.label.isNullOrBlank() && fmt.label == targetSub.label)
+                val fmtId = group.getTrackFormat(idx).id
+                fmtId == selectedSubtitleId || fmtId?.endsWith(":$selectedSubtitleId") == true
             }
         } ?: textGroups.firstOrNull { group ->
+            // Pass 2: label match on attached VTT sidecars first
+            targetSub != null && (0 until group.length).any { idx ->
+                val fmt = group.getTrackFormat(idx)
+                fmt.id?.contains("sub:") == true && !fmt.label.isNullOrBlank() && fmt.label == targetSub.label
+            }
+        } ?: textGroups.firstOrNull { group ->
+            // Pass 3: label match on any text track
+            targetSub != null && (0 until group.length).any { idx ->
+                val fmt = group.getTrackFormat(idx)
+                !fmt.label.isNullOrBlank() && fmt.label == targetSub.label
+            }
+        } ?: textGroups.firstOrNull { group ->
+            // Pass 4: language fallback
             targetSub != null && targetSub.language.isNotBlank() && (0 until group.length).any { idx ->
                 val lang = group.getTrackFormat(idx).language.orEmpty()
                 lang.equals(targetSub.language, ignoreCase = true) ||

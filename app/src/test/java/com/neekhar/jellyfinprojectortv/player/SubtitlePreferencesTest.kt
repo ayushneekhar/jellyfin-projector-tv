@@ -10,12 +10,17 @@ import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitlePreferenceMode
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaStreamInfo
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerSubtitleTrack
 import com.neekhar.jellyfinprojectortv.ui.player.computeCompensatedSubtitleTextSizeFraction
 import com.neekhar.jellyfinprojectortv.ui.player.computeEffectiveSubtitleBottomPaddingPx
 import com.neekhar.jellyfinprojectortv.ui.player.computeSubtitleBottomPaddingPx
+import com.neekhar.jellyfinprojectortv.ui.player.detectNewlyAddedSubtitleTrack
 import com.neekhar.jellyfinprojectortv.ui.player.normalizeSubtitleLanguage
 import com.neekhar.jellyfinprojectortv.ui.player.preferredRemoteSubSearchLang
+import com.neekhar.jellyfinprojectortv.ui.player.resolveDownloadedSubtitleTrack
 import com.neekhar.jellyfinprojectortv.ui.player.resolveInitialSubtitleTrackId
 import com.neekhar.jellyfinprojectortv.ui.player.subtitleLanguagesMatch
 import kotlinx.coroutines.CoroutineScope
@@ -424,5 +429,177 @@ class SubtitlePreferencesTest {
             val renderedPx = fraction * (height - effectiveBottomPx)
             assertEquals(expectedPx, renderedPx, 0.25f)
         }
+    }
+
+    @Test
+    fun `detectNewlyAddedSubtitleTrack identifies freshly indexed PlaybackInfo subtitle stream`() {
+        val before = listOf(
+            track(index = 2, lang = "eng", label = "English (Embedded)", isExternal = false),
+            track(index = 3, lang = "spa", label = "Spanish (Embedded)", isExternal = false),
+        )
+
+        // Poll attempt before Jellyfin finishes indexing returns null so polling continues
+        assertNull(
+            detectNewlyAddedSubtitleTrack(
+                previousTracks = before,
+                updatedTracks = before,
+                preferredLanguage = "eng",
+            ),
+        )
+
+        // Once PlaybackInfo returns the new external subtitle stream (index 4), it is detected immediately
+        val after = before + track(
+            index = 4,
+            lang = "eng",
+            label = "English - External - SRT",
+            isExternal = true,
+        )
+        val detected = detectNewlyAddedSubtitleTrack(
+            previousTracks = before,
+            updatedTracks = after,
+            preferredLanguage = "eng",
+        )
+        assertEquals("sub:4", detected?.id)
+        assertEquals(4, detected?.streamIndex)
+
+        // When multiple new tracks appear, prefers external text subtitle matching requested language
+        val multipleAdded = before + listOf(
+            track(index = 4, lang = "fre", label = "French - External", isExternal = true),
+            track(index = 5, lang = "en", label = "English - External", isExternal = true),
+        )
+        val preferred = detectNewlyAddedSubtitleTrack(
+            previousTracks = before,
+            updatedTracks = multipleAdded,
+            preferredLanguage = "eng",
+        )
+        assertEquals("sub:5", preferred?.id)
+    }
+
+    @Test
+    fun `detectNewlyAddedSubtitleTrack detects replaced sidecar and resolveDownloadedSubtitleTrack falls back cleanly`() {
+        val before = listOf(
+            track(index = 2, lang = "eng", label = "English (Embedded)", isExternal = false),
+            track(index = 3, lang = "fre", label = "French - External", isExternal = true),
+        )
+
+        // Same stream index 3 replaced with a new English external subtitle
+        val replaced = listOf(
+            track(index = 2, lang = "eng", label = "English (Embedded)", isExternal = false),
+            track(index = 3, lang = "eng", label = "English - External - SRT", isExternal = true),
+        )
+        val detectedReplacement = detectNewlyAddedSubtitleTrack(
+            previousTracks = before,
+            updatedTracks = replaced,
+            preferredLanguage = "eng",
+        )
+        assertEquals("sub:3", detectedReplacement?.id)
+
+        // If Jellyfin overwrote the exact same external file with identical metadata, fallback still picks it
+        val identicalExternal = listOf(
+            track(index = 2, lang = "eng", label = "English (Embedded)", isExternal = false),
+            track(index = 3, lang = "eng", label = "English - External - SRT", isExternal = true),
+        )
+        assertNull(detectNewlyAddedSubtitleTrack(identicalExternal, identicalExternal, "eng"))
+        val resolved = resolveDownloadedSubtitleTrack(
+            previousTracks = identicalExternal,
+            updatedTracks = identicalExternal,
+            preferredLanguage = "eng",
+        )
+        assertEquals("sub:3", resolved?.id)
+    }
+
+    @Test
+    fun `MediaItem withRefreshedMediaSources merges live PlaybackInfo subtitle streams without losing metadata`() {
+        val original = MediaItem(
+            id = "m1",
+            name = "Dune",
+            type = "Movie",
+            overview = "A mythic journey",
+            productionYear = 2021,
+            communityRating = 8.0,
+            officialRating = "PG-13",
+            runtimeTicks = 90_000_000_000L,
+            playbackPositionTicks = 10_000_000_000L,
+            played = false,
+            seriesId = null,
+            seriesName = null,
+            seasonId = null,
+            seasonName = null,
+            parentIndexNumber = null,
+            indexNumber = null,
+            posterUrl = "http://jf/poster",
+            backdropUrl = "http://jf/backdrop",
+            thumbUrl = "http://jf/thumb",
+            logoUrl = "http://jf/logo",
+            mediaSourceId = "ms1",
+            container = "mkv",
+            videoCodec = "hevc",
+            audioCodec = "truehd",
+            width = 3840,
+            height = 2160,
+            genres = listOf("Sci-Fi"),
+            streams = listOf(
+                MediaStreamInfo(
+                    index = 2,
+                    type = "Subtitle",
+                    codec = "subrip",
+                    language = "spa",
+                    displayTitle = "Spanish",
+                    isDefault = false,
+                    isForced = false,
+                    isExternal = false,
+                    isTextSubtitle = true,
+                    deliveryUrl = null,
+                ),
+            ),
+        )
+
+        val freshSources = listOf(
+            MediaSourceInfo(
+                id = "ms1",
+                name = "4K Remux",
+                container = "mkv",
+                sizeBytes = 25_000_000_000L,
+                runtimeTicks = 90_000_000_000L,
+                bitrate = 25_000_000L,
+                videoCodec = "hevc",
+                audioCodec = "truehd",
+                width = 3840,
+                height = 2160,
+                streams = listOf(
+                    MediaStreamInfo(
+                        index = 2,
+                        type = "Subtitle",
+                        codec = "subrip",
+                        language = "spa",
+                        displayTitle = "Spanish",
+                        isDefault = false,
+                        isForced = false,
+                        isExternal = false,
+                        isTextSubtitle = true,
+                        deliveryUrl = null,
+                    ),
+                    MediaStreamInfo(
+                        index = 3,
+                        type = "Subtitle",
+                        codec = "srt",
+                        language = "eng",
+                        displayTitle = "English - External",
+                        isDefault = false,
+                        isForced = false,
+                        isExternal = true,
+                        isTextSubtitle = true,
+                        deliveryUrl = "/Videos/m1/ms1/Subtitles/3/0/Stream.srt",
+                    ),
+                ),
+            ),
+        )
+
+        val merged = original.withRefreshedMediaSources(freshSources, preferredSourceId = "ms1")
+        assertEquals(2, merged.subtitleStreams.size)
+        assertEquals(3, merged.subtitleStreams.last().index)
+        assertTrue(merged.subtitleStreams.last().isExternal)
+        assertEquals("http://jf/logo", merged.logoUrl)
+        assertEquals("A mythic journey", merged.overview)
     }
 }

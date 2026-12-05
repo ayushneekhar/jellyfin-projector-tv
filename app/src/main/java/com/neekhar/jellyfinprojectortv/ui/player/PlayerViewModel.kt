@@ -385,6 +385,81 @@ private fun pickBestSubtitleTrack(
         .value
 }
 
+/**
+ * Compares refreshed PlaybackInfo subtitle tracks against the previous track list to detect
+ * a newly downloaded external subtitle stream.
+ *
+ * Returns null if no newly indexed or updated subtitle stream has appeared yet (so callers can
+ * continue polling Jellyfin's PlaybackInfo endpoint).
+ */
+internal fun detectNewlyAddedSubtitleTrack(
+    previousTracks: List<PlayerSubtitleTrack>,
+    updatedTracks: List<PlayerSubtitleTrack>,
+    preferredLanguage: String? = null,
+): PlayerSubtitleTrack? {
+    if (updatedTracks.isEmpty()) return null
+    val prevByIndex = previousTracks.associateBy { it.streamIndex }
+
+    // 1. Brand-new stream index not present before the download
+    val brandNew = updatedTracks.filter { it.streamIndex !in prevByIndex }
+    if (brandNew.isNotEmpty()) {
+        return pickBestDownloadedSubtitleCandidate(brandNew, preferredLanguage)
+    }
+
+    // 2. Existing index whose sidecar metadata/delivery URI changed (e.g. replaced external sub)
+    val changedExternal = updatedTracks.filter { track ->
+        val old = prevByIndex[track.streamIndex]
+        track.isExternal && (
+            old == null ||
+                !old.isExternal ||
+                old.deliveryUri != track.deliveryUri ||
+                old.label != track.label ||
+                !subtitleLanguagesMatch(old.language, track.language)
+        )
+    }
+    if (changedExternal.isNotEmpty()) {
+        return pickBestDownloadedSubtitleCandidate(changedExternal, preferredLanguage)
+    }
+
+    return null
+}
+
+/**
+ * Selects the subtitle track to auto-enable after polling PlaybackInfo finishes:
+ * prefers a freshly detected stream, otherwise falls back to the best matching external track
+ * in the refreshed list (e.g. if Jellyfin overwrote an existing sidecar file at the same index).
+ */
+internal fun resolveDownloadedSubtitleTrack(
+    previousTracks: List<PlayerSubtitleTrack>,
+    updatedTracks: List<PlayerSubtitleTrack>,
+    preferredLanguage: String? = null,
+): PlayerSubtitleTrack? {
+    detectNewlyAddedSubtitleTrack(previousTracks, updatedTracks, preferredLanguage)?.let { return it }
+    val externals = updatedTracks.filter { it.isExternal }
+    if (externals.isEmpty()) return null
+    return pickBestDownloadedSubtitleCandidate(externals, preferredLanguage)
+}
+
+private fun pickBestDownloadedSubtitleCandidate(
+    candidates: List<PlayerSubtitleTrack>,
+    preferredLanguage: String?,
+): PlayerSubtitleTrack {
+    val normPref = normalizeSubtitleLanguage(preferredLanguage)
+    return candidates
+        .withIndex()
+        .sortedWith(
+            compareByDescending<IndexedValue<PlayerSubtitleTrack>> { it.value.isExternal }
+                .thenByDescending { it.value.isTextSubtitle }
+                .thenByDescending {
+                    normPref.isNotEmpty() && subtitleLanguagesMatch(it.value.language, normPref)
+                }
+                .thenByDescending { it.value.streamIndex }
+                .thenByDescending { it.index },
+        )
+        .first()
+        .value
+}
+
 data class PlayerUiState(
     val loading: Boolean = true,
     val error: String? = null,
@@ -1115,14 +1190,13 @@ class PlayerViewModel(
             selectSubtitleTrack(existing.id, closeAfter = false)
             return
         }
-        // Newly added subtitle from remote device — refresh item metadata and reload with the new track
+        // Newly added subtitle from remote device — refresh PlaybackInfo (falling back to getItem) and reload
         val item = _uiState.value.item ?: return
         viewModelScope.launch {
-            val refreshed = (jellyfinApi.getItem(item.id) as? JfResult.Ok)?.data
-                ?.withMediaSource(item.mediaSourceId)
-                ?: return@launch
+            val refreshed = fetchRefreshedMediaItem(item) ?: return@launch
             val tracks = buildSubtitleTracks(refreshed)
             val target = tracks.firstOrNull { it.streamIndex == streamIndex } ?: return@launch
+            rawVttCache.clear()
             _uiState.update { cur ->
                 cur.copy(
                     item = refreshed,
@@ -1135,6 +1209,18 @@ class PlayerViewModel(
             }
             showToast("Subtitles: ${target.label}")
         }
+    }
+
+    private suspend fun fetchRefreshedMediaItem(currentItem: MediaItem): MediaItem? {
+        val pbRes = jellyfinApi.getPlaybackInfo(currentItem.id)
+        if (pbRes is JfResult.Ok && pbRes.data.isNotEmpty()) {
+            return currentItem.withRefreshedMediaSources(
+                freshSources = pbRes.data,
+                preferredSourceId = currentItem.mediaSourceId,
+            )
+        }
+        return (jellyfinApi.getItem(currentItem.id) as? JfResult.Ok)?.data
+            ?.withMediaSource(currentItem.mediaSourceId)
     }
 
     fun setSubtitleSizeScale(scale: Float) {
@@ -1283,7 +1369,8 @@ class PlayerViewModel(
         val st = _uiState.value
         val item = st.item ?: return
         if (st.downloadingRemoteSubId != null) return
-        val prevIndices = st.subtitleTracks.map { it.streamIndex }.toSet()
+        val previousTracks = st.subtitleTracks
+        val preferredLang = result.language.ifBlank { st.remoteSubSearchLang }
 
         viewModelScope.launch {
             _uiState.update { it.copy(downloadingRemoteSubId = result.id, remoteSubError = null) }
@@ -1297,44 +1384,64 @@ class PlayerViewModel(
                 is JfResult.Ok -> {
                     showToast("Subtitle downloaded — loading…")
                     var refreshedItem: MediaItem? = null
-                    var newTrack: PlayerSubtitleTrack? = null
-                    repeat(6) { attempt ->
-                        delay(if (attempt == 0) 600L else 900L)
-                        val got = (jellyfinApi.getItem(item.id) as? JfResult.Ok)?.data
-                            ?.withMediaSource(item.mediaSourceId)
+                    var detectedTrack: PlayerSubtitleTrack? = null
+                    val pollDelaysMs = longArrayOf(700L, 800L, 900L, 1_000L, 1_000L)
+
+                    for (delayMs in pollDelaysMs) {
+                        delay(delayMs)
+                        val got = fetchRefreshedMediaItem(item)
                         if (got != null) {
-                            val tracks = buildSubtitleTracks(got)
-                            val added = tracks.firstOrNull { it.streamIndex !in prevIndices }
-                            if (added != null) {
-                                refreshedItem = got
-                                newTrack = added
-                                return@repeat
-                            }
                             refreshedItem = got
+                            val updatedTracks = buildSubtitleTracks(got)
+                            val added = detectNewlyAddedSubtitleTrack(
+                                previousTracks = previousTracks,
+                                updatedTracks = updatedTracks,
+                                preferredLanguage = preferredLang,
+                            )
+                            if (added != null) {
+                                detectedTrack = added
+                                break
+                            }
                         }
+                    }
+
+                    // If the user switched items while polling, abort cleanly
+                    if (_uiState.value.item?.id != item.id) {
+                        _uiState.update { it.copy(downloadingRemoteSubId = null) }
+                        return@launch
                     }
 
                     val finalItem = refreshedItem ?: item
                     val finalTracks = buildSubtitleTracks(finalItem)
-                    val chosen = newTrack ?: finalTracks.lastOrNull { it.isExternal }
+                    val chosen = detectedTrack ?: resolveDownloadedSubtitleTrack(
+                        previousTracks = previousTracks,
+                        updatedTracks = finalTracks,
+                        preferredLanguage = preferredLang,
+                    )
+
+                    subOffsetJob?.cancel()
+                    rawVttCache.clear()
+
+                    val shouldReloadPlayer = chosen != null || finalTracks != previousTracks
                     _uiState.update { cur ->
                         cur.copy(
                             item = finalItem,
                             subtitleTracks = finalTracks,
                             selectedSubtitleId = chosen?.id ?: cur.selectedSubtitleId,
-                            subtitleOffsetMs = 0L,
-                            shiftedSubtitleUri = null,
-                            shiftedSubtitleTrackId = null,
+                            subtitleOffsetMs = if (chosen != null) 0L else cur.subtitleOffsetMs,
+                            shiftedSubtitleUri = if (chosen != null) null else cur.shiftedSubtitleUri,
+                            shiftedSubtitleTrackId = if (chosen != null) null else cur.shiftedSubtitleTrackId,
                             downloadingRemoteSubId = null,
                             activeDrawer = PlayerDrawer.NONE,
-                            streamVersion = cur.streamVersion + 1,
+                            streamVersion = if (shouldReloadPlayer) cur.streamVersion + 1 else cur.streamVersion,
                             startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
                             autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
                         )
                     }
+
                     if (chosen != null) {
                         val normLang = normalizeSubtitleLanguage(chosen.language)
-                            .ifBlank { normalizeSubtitleLanguage(_uiState.value.remoteSubSearchLang) }
+                            .ifBlank { normalizeSubtitleLanguage(preferredLang) }
                         persistPlayerPrefsUpdate { cur ->
                             cur.copy(
                                 subtitlePreferenceMode = SubtitlePreferenceMode.ON,
@@ -1342,8 +1449,11 @@ class PlayerViewModel(
                                 preferredSubtitleForced = chosen.isForced,
                             )
                         }
+                        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+                        showToast("Subtitle downloaded & enabled")
+                    } else {
+                        showToast("Subtitle downloaded — check Audio & Subtitles")
                     }
-                    showToast(if (chosen != null) "Loaded: ${chosen.label}" else "Subtitle added")
                 }
             }
         }

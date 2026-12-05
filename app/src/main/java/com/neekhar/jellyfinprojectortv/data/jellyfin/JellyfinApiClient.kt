@@ -171,21 +171,21 @@ class JellyfinApiClient(
         val resumeDef = async {
             executeJson(
                 method = "GET",
-                path = "/Users/${enc(uid)}/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&Fields=Overview,MediaSources,Genres",
+                path = "/Users/${enc(uid)}/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&Fields=$HOME_ITEM_FIELDS",
                 serializer = JfItemsResponse.serializer(),
             )
         }
         val nextUpDef = async {
             executeJson(
                 method = "GET",
-                path = "/Shows/NextUp?UserId=${enc(uid)}&Limit=16&Fields=Overview,MediaSources,Genres",
+                path = "/Shows/NextUp?UserId=${enc(uid)}&Limit=16&Fields=$HOME_ITEM_FIELDS",
                 serializer = JfItemsResponse.serializer(),
             )
         }
         val latestDef = async {
             executeJson(
                 method = "GET",
-                path = "/Users/${enc(uid)}/Items/Latest?Limit=24&Fields=Overview,MediaSources,Genres&IncludeItemTypes=Movie,Series",
+                path = "/Users/${enc(uid)}/Items/Latest?Limit=24&Fields=$HOME_ITEM_FIELDS&IncludeItemTypes=Movie,Series",
                 serializer = ListSerializer(JfBaseItemDto.serializer()),
             )
         }
@@ -260,13 +260,78 @@ class JellyfinApiClient(
         return when (
             val res = executeJson(
                 method = "GET",
-                path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=Overview,MediaSources,Genres,Chapters,Trickplay",
+                path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=$DETAIL_ITEM_FIELDS",
                 serializer = JfBaseItemDto.serializer(),
             )
         ) {
             is JfResult.Ok -> JfResult.Ok(mapItem(res.data), res.statusCode)
             is JfResult.Err -> res
         }
+    }
+
+    /**
+     * Fetches live MediaSources (including freshly indexed external subtitle sidecars) from
+     * Jellyfin's `/Items/{id}/PlaybackInfo` endpoint.
+     */
+    suspend fun getPlaybackInfo(itemId: String): JfResult<List<MediaSourceInfo>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+
+        val path = "/Items/${enc(cleanId)}/PlaybackInfo?UserId=${enc(uid)}"
+        val getRes = executeJson(
+            method = "GET",
+            path = path,
+            serializer = JfPlaybackInfoResponse.serializer(),
+        )
+        val finalRes = when (getRes) {
+            is JfResult.Ok -> getRes
+            is JfResult.Err -> {
+                if (getRes.statusCode == 405 || getRes.statusCode == 404) {
+                    executeJson(
+                        method = "POST",
+                        path = path,
+                        bodyJson = "{}",
+                        serializer = JfPlaybackInfoResponse.serializer(),
+                    )
+                } else {
+                    getRes
+                }
+            }
+        }
+        return when (finalRes) {
+            is JfResult.Ok -> JfResult.Ok(
+                finalRes.data.mediaSources.map { mapMediaSource(it, cleanId) },
+                finalRes.statusCode,
+            )
+            is JfResult.Err -> finalRes
+        }
+    }
+
+    suspend fun getSimilarItems(itemId: String, limit: Int = 12): JfResult<List<MediaItem>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Ok(emptyList())
+        val path = "/Items/${enc(cleanId)}/Similar?UserId=${enc(uid)}&Limit=$limit" +
+            "&Fields=Overview,Genres,OfficialRating,CommunityRating,ProductionYear,RunTimeTicks"
+        return when (val res = executeJson("GET", path, serializer = JfItemsResponse.serializer())) {
+            is JfResult.Ok -> JfResult.Ok(res.data.items.map { mapItem(it) }, res.statusCode)
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun setPlayed(itemId: String, played: Boolean): JfResult<Unit> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+        return executeEmpty(
+            method = if (played) "POST" else "DELETE",
+            path = "/Users/${enc(uid)}/PlayedItems/${enc(cleanId)}",
+            bodyJson = null,
+        )
     }
 
     suspend fun getMediaSegments(itemId: String): List<MediaSegment> {
@@ -514,6 +579,13 @@ class JellyfinApiClient(
         return "$base/Items/${enc(itemId)}/Images/$type?maxWidth=$maxWidth&quality=88$tagPart"
     }
 
+    fun personImageUrl(personId: String, tag: String? = null): String =
+        buildPersonImageUrl(
+            serverUrl = currentSession.serverUrl,
+            personId = personId,
+            tag = tag,
+        )
+
     fun chapterImageUrl(itemId: String, chapterIndex: Int, tag: String?): String {
         val base = currentSession.serverUrl.trimEnd('/')
         val tagPart = tag?.takeIf { it.isNotBlank() }?.let { "&tag=${enc(it)}" }.orEmpty()
@@ -534,29 +606,33 @@ class JellyfinApiClient(
         accessToken = currentSession.accessToken,
     )
 
-    private fun mapMediaSource(dto: JfMediaSourceDto, fallbackId: String): MediaSourceInfo {
+    internal fun mapMediaStream(s: JfMediaStreamDto): MediaStreamInfo = MediaStreamInfo(
+        index = s.index,
+        type = s.type,
+        codec = s.codec.orEmpty(),
+        language = s.language.orEmpty(),
+        displayTitle = s.displayTitle.orEmpty(),
+        isDefault = s.isDefault,
+        isForced = s.isForced,
+        isExternal = s.isExternal,
+        isTextSubtitle = s.isTextSubtitleStream,
+        deliveryUrl = s.deliveryUrl,
+        width = s.width,
+        height = s.height,
+        channels = s.channels,
+        channelLayout = s.channelLayout,
+        videoRange = s.videoRange,
+        videoRangeType = s.videoRangeType,
+        profile = s.profile,
+    )
+
+    internal fun mapMediaSource(dto: JfMediaSourceDto, fallbackId: String): MediaSourceInfo {
         val videoStream = dto.mediaStreams.firstOrNull { it.type.equals("Video", ignoreCase = true) }
         val audioStream = dto.mediaStreams.firstOrNull {
             it.type.equals("Audio", ignoreCase = true) && it.isDefault
         } ?: dto.mediaStreams.firstOrNull { it.type.equals("Audio", ignoreCase = true) }
 
-        val mappedStreams = dto.mediaStreams.map { s ->
-            MediaStreamInfo(
-                index = s.index,
-                type = s.type,
-                codec = s.codec.orEmpty(),
-                language = s.language.orEmpty(),
-                displayTitle = s.displayTitle.orEmpty(),
-                isDefault = s.isDefault,
-                isForced = s.isForced,
-                isExternal = s.isExternal,
-                isTextSubtitle = s.isTextSubtitleStream,
-                deliveryUrl = s.deliveryUrl,
-                width = s.width,
-                height = s.height,
-                channels = s.channels,
-            )
-        }
+        val mappedStreams = dto.mediaStreams.map { mapMediaStream(it) }
         return MediaSourceInfo(
             id = dto.id?.takeIf { it.isNotBlank() } ?: fallbackId,
             name = dto.name?.trim().orEmpty(),
@@ -615,10 +691,20 @@ class JellyfinApiClient(
         )
     }
 
-    private fun mapItem(raw: JfBaseItemDto): MediaItem {
+    internal fun mapItem(raw: JfBaseItemDto): MediaItem {
         val mappedSources = raw.mediaSources.map { mapMediaSource(it, raw.id) }
         val primarySource = mappedSources.firstOrNull()
         val chosenMsId = primarySource?.id ?: raw.id
+        val fallbackStreams = if (primarySource == null && raw.mediaStreams.isNotEmpty()) {
+            raw.mediaStreams.map { mapMediaStream(it) }
+        } else {
+            emptyList()
+        }
+        val effectiveStreams = primarySource?.streams?.ifEmpty { fallbackStreams } ?: fallbackStreams
+        val fallbackVideo = effectiveStreams.firstOrNull { it.type.equals("Video", ignoreCase = true) }
+        val fallbackAudio = effectiveStreams.firstOrNull {
+            it.type.equals("Audio", ignoreCase = true) && it.isDefault
+        } ?: effectiveStreams.firstOrNull { it.type.equals("Audio", ignoreCase = true) }
 
         val chapters = raw.chapters.mapIndexedNotNull { idx, ch ->
             if (ch.startPositionTicks < 0L) return@mapIndexedNotNull null
@@ -667,6 +753,33 @@ class JellyfinApiClient(
             seriesId = raw.seriesId,
         )
 
+        val people = raw.people.mapNotNull { person ->
+            val cleanName = person.name.trim()
+            if (cleanName.isEmpty()) return@mapNotNull null
+            val cleanId = person.id.trim()
+            val photoUrl = if (cleanId.isNotEmpty() && currentSession.serverUrl.isNotBlank()) {
+                personImageUrl(cleanId, person.primaryImageTag)
+            } else {
+                null
+            }
+            PersonCredit(
+                id = cleanId,
+                name = cleanName,
+                role = person.role?.trim()?.takeIf { it.isNotEmpty() },
+                type = person.type.trim().ifEmpty { "Actor" },
+                imageUrl = photoUrl,
+            )
+        }
+
+        val studios = raw.studios
+            .map { it.name.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        val taglines = raw.taglines
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
         return MediaItem(
             id = raw.id,
             name = raw.name.ifBlank { "Untitled" },
@@ -690,15 +803,22 @@ class JellyfinApiClient(
             logoUrl = logoUrl,
             mediaSourceId = chosenMsId,
             container = primarySource?.container,
-            videoCodec = primarySource?.videoCodec,
-            audioCodec = primarySource?.audioCodec,
-            width = primarySource?.width,
-            height = primarySource?.height,
+            videoCodec = primarySource?.videoCodec ?: fallbackVideo?.codec?.takeIf { it.isNotBlank() },
+            audioCodec = primarySource?.audioCodec ?: fallbackAudio?.codec?.takeIf { it.isNotBlank() },
+            width = primarySource?.width ?: fallbackVideo?.width,
+            height = primarySource?.height ?: fallbackVideo?.height,
             genres = raw.genres,
-            streams = primarySource?.streams.orEmpty(),
+            streams = effectiveStreams,
             mediaSources = mappedSources,
             chapters = chapters,
             trickplay = trickplay,
+            criticRating = raw.criticRating,
+            taglines = taglines,
+            people = people,
+            studios = studios,
+            childCount = raw.childCount,
+            recursiveItemCount = raw.recursiveItemCount,
+            sizeBytes = primarySource?.sizeBytes,
         )
     }
 
@@ -813,7 +933,27 @@ class JellyfinApiClient(
         const val CLIENT_NAME = "Jellyfin Projector TV"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        internal const val HOME_ITEM_FIELDS =
+            "Overview,MediaSources,Genres,OfficialRating,CommunityRating,CriticRating,Taglines"
+
+        internal const val DETAIL_ITEM_FIELDS =
+            "Overview,People,Genres,Studios,Taglines,MediaSources,MediaStreams," +
+                "OfficialRating,CommunityRating,CriticRating,ProductionYear," +
+                "RunTimeTicks,Path,DateCreated,ChildCount,RecursiveItemCount,Chapters,Trickplay"
+
         private fun enc(raw: String): String = URLEncoder.encode(raw, "UTF-8")
+
+        fun buildPersonImageUrl(
+            serverUrl: String,
+            personId: String,
+            tag: String? = null,
+            fillWidth: Int = 240,
+            quality: Int = 85,
+        ): String {
+            val base = serverUrl.trim().trimEnd('/')
+            val tagPart = tag?.trim()?.takeIf { it.isNotEmpty() }?.let { "&tag=${enc(it)}" }.orEmpty()
+            return "$base/Items/${enc(personId)}/Images/Primary?fillWidth=$fillWidth&quality=$quality$tagPart"
+        }
 
         fun buildDirectPlayUrl(
             serverUrl: String,
