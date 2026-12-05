@@ -1083,6 +1083,7 @@ fun PlayerScreen(
         // Video surface with live AspectMode & SubtitleView styling
         val targetResizeMode = aspectModeToResizeMode(state.aspectMode)
         val currentPlayerPrefs = state.playerPrefs
+        val latestPlayerPrefs = rememberUpdatedState(currentPlayerPrefs)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -1094,7 +1095,22 @@ fun PlayerScreen(
                     isFocusable = false
                     isFocusableInTouchMode = false
                     descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    subtitleView?.let { applySubtitleViewPrefs(it, currentPlayerPrefs) }
+                    subtitleView?.let { subView ->
+                        applySubtitleViewPrefs(subView, latestPlayerPrefs.value, height)
+                        subView.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                            val newHeight = bottom - top
+                            val oldHeight = oldBottom - oldTop
+                            if (newHeight > 0 && newHeight != oldHeight) {
+                                v.post {
+                                    applySubtitleViewPrefs(
+                                        subtitleView = subView,
+                                        prefs = latestPlayerPrefs.value,
+                                        fallbackContainerHeightPx = this@apply.height,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             },
             update = { view ->
@@ -1108,7 +1124,13 @@ fun PlayerScreen(
                 if (view.keepScreenOn != wantKeepOn) {
                     view.keepScreenOn = wantKeepOn
                 }
-                view.subtitleView?.let { applySubtitleViewPrefs(it, currentPlayerPrefs) }
+                view.subtitleView?.let { subView ->
+                    applySubtitleViewPrefs(
+                        subtitleView = subView,
+                        prefs = currentPlayerPrefs,
+                        fallbackContainerHeightPx = view.height,
+                    )
+                }
             },
             modifier = Modifier.fillMaxSize(),
         )
@@ -2258,10 +2280,35 @@ private fun aspectModeToResizeMode(mode: AspectMode): Int = when (mode) {
     AspectMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
 }
 
+private const val SUBTITLE_BASE_TEXT_SIZE_FRACTION = 0.054f
+
+internal fun computeSubtitleBottomPaddingPx(
+    containerHeightPx: Int,
+    subtitleBottomMarginPct: Int,
+): Int {
+    if (containerHeightPx <= 0) return 0
+    val clampedPct = subtitleBottomMarginPct.coerceIn(0, 40)
+    return (containerHeightPx * (clampedPct / 100f)).roundToInt()
+        .coerceIn(0, (containerHeightPx * 0.45f).roundToInt())
+}
+
+internal fun computeCompensatedSubtitleTextSizeFraction(
+    subtitleSizeScale: Float,
+    containerHeightPx: Int,
+    bottomPaddingPx: Int,
+): Float {
+    val baseFraction = SUBTITLE_BASE_TEXT_SIZE_FRACTION * subtitleSizeScale
+    if (containerHeightPx <= 0 || bottomPaddingPx <= 0) return baseFraction
+    val remainingHeight = (containerHeightPx - bottomPaddingPx).coerceAtLeast(1)
+    val scaleFactor = (containerHeightPx.toFloat() / remainingHeight.toFloat()).coerceIn(1f, 2f)
+    return baseFraction * scaleFactor
+}
+
 @OptIn(UnstableApi::class)
 private fun applySubtitleViewPrefs(
     subtitleView: SubtitleView,
     prefs: PlayerPreferences,
+    fallbackContainerHeightPx: Int = 0,
 ) {
     val (bgColor, edgeType) = when (prefs.subtitleBgStyle) {
         SubtitleBgStyle.SEMI -> AndroidColor.argb(170, 0, 0, 0) to CaptionStyleCompat.EDGE_TYPE_OUTLINE
@@ -2269,6 +2316,17 @@ private fun applySubtitleViewPrefs(
         SubtitleBgStyle.OUTLINE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_OUTLINE
         SubtitleBgStyle.NONE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
     }
+    val containerHeightPx = subtitleView.height.takeIf { it > 0 } ?: fallbackContainerHeightPx
+    val bottomPaddingPx = computeSubtitleBottomPaddingPx(
+        containerHeightPx = containerHeightPx,
+        subtitleBottomMarginPct = prefs.subtitleBottomMarginPct,
+    )
+    val effectiveTextSizeFraction = computeCompensatedSubtitleTextSizeFraction(
+        subtitleSizeScale = prefs.subtitleSizeScale,
+        containerHeightPx = containerHeightPx,
+        bottomPaddingPx = bottomPaddingPx,
+    )
+
     subtitleView.setApplyEmbeddedStyles(false)
     subtitleView.setApplyEmbeddedFontSizes(false)
     subtitleView.setStyle(
@@ -2281,8 +2339,23 @@ private fun applySubtitleViewPrefs(
             null,
         ),
     )
-    subtitleView.setFractionalTextSize(0.054f * prefs.subtitleSizeScale)
-    subtitleView.setBottomPaddingFraction(prefs.subtitleBottomMarginPct / 100f)
+    // Media3's setBottomPaddingFraction() only affects cues with Cue.line == DIMEN_UNSET;
+    // WebVTT/SRT/ASS parsers set explicit cue.line values and ignore it completely.
+    // Applying bottom padding directly on SubtitleView shrinks CanvasSubtitleOutput's draw
+    // bounds for ALL subtitle formats (VTT, SRT, ASS/SSA, PGS/VobSub), and setting the
+    // fraction to 0f prevents double-padding DIMEN_UNSET cues.
+    subtitleView.setBottomPaddingFraction(0f)
+    subtitleView.setFractionalTextSize(effectiveTextSizeFraction)
+    if (
+        subtitleView.paddingLeft != 0 ||
+        subtitleView.paddingTop != 0 ||
+        subtitleView.paddingRight != 0 ||
+        subtitleView.paddingBottom != bottomPaddingPx
+    ) {
+        subtitleView.setPadding(0, 0, 0, bottomPaddingPx)
+        subtitleView.requestLayout()
+        subtitleView.invalidate()
+    }
 }
 
 @OptIn(UnstableApi::class)

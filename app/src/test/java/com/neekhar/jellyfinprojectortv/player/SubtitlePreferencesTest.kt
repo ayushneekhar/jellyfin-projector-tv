@@ -11,6 +11,8 @@ import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitlePreferenceMode
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerSubtitleTrack
+import com.neekhar.jellyfinprojectortv.ui.player.computeCompensatedSubtitleTextSizeFraction
+import com.neekhar.jellyfinprojectortv.ui.player.computeSubtitleBottomPaddingPx
 import com.neekhar.jellyfinprojectortv.ui.player.normalizeSubtitleLanguage
 import com.neekhar.jellyfinprojectortv.ui.player.preferredRemoteSubSearchLang
 import com.neekhar.jellyfinprojectortv.ui.player.resolveInitialSubtitleTrackId
@@ -283,6 +285,38 @@ class SubtitlePreferencesTest {
                     preferredSubtitleLanguage = "eng",
                 ),
             ),
+        )
+    }
+
+    @Test
+    fun `computeSubtitleBottomPaddingPx scales linearly with container height and clamps safely`() {
+        assertEquals(0, computeSubtitleBottomPaddingPx(containerHeightPx = 0, subtitleBottomMarginPct = 8))
+        assertEquals(0, computeSubtitleBottomPaddingPx(containerHeightPx = -100, subtitleBottomMarginPct = 8))
+        assertEquals(22, computeSubtitleBottomPaddingPx(containerHeightPx = 1080, subtitleBottomMarginPct = 2))
+        assertEquals(86, computeSubtitleBottomPaddingPx(containerHeightPx = 1080, subtitleBottomMarginPct = 8))
+        assertEquals(259, computeSubtitleBottomPaddingPx(containerHeightPx = 1080, subtitleBottomMarginPct = 24))
+        assertEquals(0, computeSubtitleBottomPaddingPx(containerHeightPx = 1080, subtitleBottomMarginPct = -5))
+        assertEquals(432, computeSubtitleBottomPaddingPx(containerHeightPx = 1080, subtitleBottomMarginPct = 90))
+    }
+
+    @Test
+    fun `computeCompensatedSubtitleTextSizeFraction keeps rendered font size constant across bottom margins`() {
+        val height = 1080
+        val scale = 1.25f
+        val expectedPx = height * 0.054f * scale
+
+        for (pct in listOf(2, 4, 8, 12, 16, 20, 24)) {
+            val bottomPx = computeSubtitleBottomPaddingPx(height, pct)
+            val fraction = computeCompensatedSubtitleTextSizeFraction(scale, height, bottomPx)
+            val renderedPx = fraction * (height - bottomPx)
+            assertEquals(expectedPx, renderedPx, 0.25f)
+        }
+
+        // Before layout (height == 0), falls back to uncompensated base fraction
+        assertEquals(
+            0.054f * scale,
+            computeCompensatedSubtitleTextSizeFraction(scale, containerHeightPx = 0, bottomPaddingPx = 0),
+            0.0001f,
         )
     }
 }
