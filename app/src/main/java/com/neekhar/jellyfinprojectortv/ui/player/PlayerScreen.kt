@@ -144,6 +144,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.IdleStage
 import com.neekhar.jellyfinprojectortv.core.ui.IdleTracker
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
+import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem as JfMediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
@@ -672,7 +673,7 @@ fun PlayerScreen(
                     sub.deliveryUri
                 }
                 var flags = 0
-                if (sub.isDefault) flags = flags or C.SELECTION_FLAG_DEFAULT
+                if (sub.id == state.selectedSubtitleId) flags = flags or C.SELECTION_FLAG_DEFAULT
                 if (sub.isForced) flags = flags or C.SELECTION_FLAG_FORCED
                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(effectiveUri))
                     .setId(sub.id)
@@ -689,6 +690,11 @@ fun PlayerScreen(
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         exoPlayer.setMediaItem(builder.build(), state.startPositionMs.coerceAtLeast(0L))
+        applySubtitleSelection(
+            player = exoPlayer,
+            selectedSubtitleId = state.selectedSubtitleId,
+            subtitleTracks = state.subtitleTracks,
+        )
         val targetSpeed = if (syncPlayState.joined) syncPlayState.driftSpeed else state.playbackRate
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
         exoPlayer.playWhenReady = state.autoPlayOnLoad
@@ -761,8 +767,7 @@ fun PlayerScreen(
             delay(10_000L)
             if (!latestState.controlsVisible && latestState.activeSegment?.startMs == activeSeg.startMs) {
                 autoFadedSegmentStartMs = activeSeg.startMs
-                delay(50L)
-                runCatching { rootFocusRequester.requestFocus() }
+                rootFocusRequester.requestFocusWithRetry()
             }
         }
     }
@@ -788,11 +793,12 @@ fun PlayerScreen(
         }
     }
 
-    // Focus choreography when HUD opens/closes or a drawer closes
-    LaunchedEffect(state.controlsVisible, state.activeDrawer) {
-        if (state.activeDrawer != PlayerDrawer.NONE) return@LaunchedEffect
+    // Focus choreography when HUD opens/closes, a drawer closes, or an error clears
+    LaunchedEffect(state.controlsVisible, state.activeDrawer, state.error == null) {
+        if (state.activeDrawer != PlayerDrawer.NONE || !state.error.isNullOrBlank()) {
+            return@LaunchedEffect
+        }
         if (state.controlsVisible) {
-            delay(50L)
             val target = when (hudFocusTarget) {
                 HudFocusTarget.SCRUB_BAR -> scrubBarFocusRequester
                 HudFocusTarget.ACTION_AUDIO_SUBS -> audioSubsFocusRequester
@@ -806,20 +812,18 @@ fun PlayerScreen(
                 HudFocusTarget.ACTION_SYNCPLAY -> syncPlayFocusRequester
                 HudFocusTarget.ACTION_SETTINGS -> settingsFocusRequester
             }
-            runCatching { target.requestFocus() }.onFailure {
-                runCatching { scrubBarFocusRequester.requestFocus() }
+            val focused = target.requestFocusWithRetry()
+            if (!focused && target !== scrubBarFocusRequester) {
+                scrubBarFocusRequester.requestFocusWithRetry()
             }
         } else {
             isScrubBarFocused = false
             isActionRowFocused = false
             hudFocusTarget = HudFocusTarget.SCRUB_BAR
-            delay(50L)
-            if (latestState.showNextEpisodeCard) {
-                runCatching { nextEpPlayFocusRequester.requestFocus() }
-            } else if (latestSkipPillVisible) {
-                runCatching { skipPillFocusRequester.requestFocus() }
-            } else {
-                runCatching { rootFocusRequester.requestFocus() }
+            when {
+                latestState.showNextEpisodeCard -> nextEpPlayFocusRequester.requestFocusWithRetry()
+                latestSkipPillVisible -> skipPillFocusRequester.requestFocusWithRetry()
+                else -> rootFocusRequester.requestFocusWithRetry()
             }
         }
     }
@@ -827,29 +831,19 @@ fun PlayerScreen(
     // Focus primary error action whenever a playback error overlay appears
     LaunchedEffect(state.error) {
         if (!state.error.isNullOrBlank()) {
-            delay(60L)
-            runCatching { errorFocusRequester.requestFocus() }
+            errorFocusRequester.requestFocusWithRetry()
         }
     }
 
-    // Contextual focus when Skip Pill or Next Episode card appears while HUD is hidden
+    // Contextual focus when Skip Pill or Next Episode card appears/disappears while HUD is hidden
     LaunchedEffect(skipPillVisible, state.showNextEpisodeCard) {
-        if (latestState.activeDrawer != PlayerDrawer.NONE || latestState.controlsVisible) {
+        if (latestState.activeDrawer != PlayerDrawer.NONE || latestState.controlsVisible || !latestState.error.isNullOrBlank()) {
             return@LaunchedEffect
         }
         when {
-            state.showNextEpisodeCard -> {
-                delay(60L)
-                runCatching { nextEpPlayFocusRequester.requestFocus() }
-            }
-            skipPillVisible -> {
-                delay(60L)
-                runCatching { skipPillFocusRequester.requestFocus() }
-            }
-            else -> {
-                delay(50L)
-                runCatching { rootFocusRequester.requestFocus() }
-            }
+            state.showNextEpisodeCard -> nextEpPlayFocusRequester.requestFocusWithRetry()
+            skipPillVisible -> skipPillFocusRequester.requestFocusWithRetry()
+            else -> rootFocusRequester.requestFocusWithRetry()
         }
     }
 
@@ -1088,6 +1082,7 @@ fun PlayerScreen(
 
         // Video surface with live AspectMode & SubtitleView styling
         val targetResizeMode = aspectModeToResizeMode(state.aspectMode)
+        val currentPlayerPrefs = state.playerPrefs
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -1099,7 +1094,7 @@ fun PlayerScreen(
                     isFocusable = false
                     isFocusableInTouchMode = false
                     descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    subtitleView?.let { applySubtitleViewPrefs(it, state.playerPrefs) }
+                    subtitleView?.let { applySubtitleViewPrefs(it, currentPlayerPrefs) }
                 }
             },
             update = { view ->
@@ -1113,7 +1108,7 @@ fun PlayerScreen(
                 if (view.keepScreenOn != wantKeepOn) {
                     view.keepScreenOn = wantKeepOn
                 }
-                view.subtitleView?.let { applySubtitleViewPrefs(it, state.playerPrefs) }
+                view.subtitleView?.let { applySubtitleViewPrefs(it, currentPlayerPrefs) }
             },
             modifier = Modifier.fillMaxSize(),
         )
@@ -2274,6 +2269,8 @@ private fun applySubtitleViewPrefs(
         SubtitleBgStyle.OUTLINE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_OUTLINE
         SubtitleBgStyle.NONE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
     }
+    subtitleView.setApplyEmbeddedStyles(false)
+    subtitleView.setApplyEmbeddedFontSizes(false)
     subtitleView.setStyle(
         CaptionStyleCompat(
             AndroidColor.WHITE,

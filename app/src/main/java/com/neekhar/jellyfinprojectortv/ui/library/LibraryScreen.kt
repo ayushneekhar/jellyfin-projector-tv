@@ -12,24 +12,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
+import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibrarySort
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 
@@ -37,12 +46,51 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     onOpenItem: (MediaItem) -> Unit,
+    focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val firstGridItemFocus = remember { FocusRequester() }
+    val selectedFilterFocus = remember { FocusRequester() }
+    val errorRetryFocus = remember { FocusRequester() }
+
+    var hasFocusedInitialGrid by remember { mutableStateOf(false) }
+    var libraryHasFocus by remember { mutableStateOf(false) }
+
+    val selectedLibExists = state.selectedLibraryId != null &&
+        state.libraries.any { it.id == state.selectedLibraryId }
+
+    LaunchedEffect(state.loading, state.items.firstOrNull()?.id, state.error) {
+        when {
+            !state.loading && state.items.isNotEmpty() && !hasFocusedInitialGrid -> {
+                if (firstGridItemFocus.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })) {
+                    hasFocusedInitialGrid = true
+                }
+            }
+            !state.loading && state.items.isEmpty() && state.error.isNullOrBlank() && !libraryHasFocus -> {
+                selectedFilterFocus.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })
+            }
+            state.loading && !libraryHasFocus && !hasFocusedInitialGrid -> {
+                selectedFilterFocus.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })
+            }
+        }
+    }
+
+    LaunchedEffect(focusRestoreKey) {
+        if (focusRestoreKey > 0) {
+            val target = when {
+                !state.loading && state.items.isNotEmpty() -> firstGridItemFocus
+                !state.loading && !state.error.isNullOrBlank() -> errorRetryFocus
+                else -> selectedFilterFocus
+            }
+            target.requestFocusWithRetry(isTargetFocused = { libraryHasFocus })
+        }
+    }
 
     Column(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .onFocusChanged { libraryHasFocus = it.hasFocus },
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // Library filter & sort bar
@@ -63,6 +111,11 @@ fun LibraryScreen(
                         label = "All",
                         selected = state.selectedLibraryId == null,
                         onClick = { viewModel.selectLibrary(null) },
+                        modifier = if (!selectedLibExists) {
+                            Modifier.focusRequester(selectedFilterFocus)
+                        } else {
+                            Modifier
+                        },
                     )
                 }
                 items(state.libraries, key = { it.id }) { lib ->
@@ -70,6 +123,11 @@ fun LibraryScreen(
                         label = lib.name,
                         selected = state.selectedLibraryId == lib.id,
                         onClick = { viewModel.selectLibrary(lib.id) },
+                        modifier = if (state.selectedLibraryId == lib.id) {
+                            Modifier.focusRequester(selectedFilterFocus)
+                        } else {
+                            Modifier
+                        },
                     )
                 }
             }
@@ -99,6 +157,12 @@ fun LibraryScreen(
                 }
             }
             !state.error.isNullOrBlank() -> {
+                RequestInitialFocus(
+                    focusRequester = errorRetryFocus,
+                    enabled = true,
+                    key1 = "library_error",
+                    key2 = focusRestoreKey,
+                )
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center,
@@ -113,6 +177,7 @@ fun LibraryScreen(
                             onClick = { viewModel.loadItems() },
                             variant = TvButtonVariant.Primary,
                             icon = Icons.Rounded.Refresh,
+                            modifier = Modifier.focusRequester(errorRetryFocus),
                         )
                     }
                 }
@@ -137,11 +202,12 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(state.items, key = { it.id }) { item ->
+                    itemsIndexed(state.items, key = { _, it -> it.id }) { idx, item ->
                         TvPosterCard(
                             item = item,
                             onClick = { onOpenItem(item) },
                             width = 148.dp,
+                            focusRequester = if (idx == 0) firstGridItemFocus else null,
                         )
                     }
                 }

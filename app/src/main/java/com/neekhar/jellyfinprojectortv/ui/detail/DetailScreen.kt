@@ -34,12 +34,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,10 +56,12 @@ import coil3.compose.AsyncImage
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
+import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayHelpers
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
@@ -71,21 +76,21 @@ fun DetailScreen(
     onStartSyncPlayWithItem: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit,
     onJoinSyncPlayGroup: (groupId: String) -> Unit,
     onOpenSyncPlayPanel: () -> Unit,
+    focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val playFocus = remember { FocusRequester() }
-
-    LaunchedEffect(state.item?.id) {
-        if (state.item != null) {
-            runCatching { playFocus.requestFocus() }
-        }
-    }
+    val backFallbackFocus = remember { FocusRequester() }
+    val errorRetryFocus = remember { FocusRequester() }
+    var hasFocusedPlay by remember(state.item?.id) { mutableStateOf(false) }
+    var detailHasFocus by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(TvColors.bg),
+            .background(TvColors.bg)
+            .onFocusChanged { detailHasFocus = it.hasFocus },
     ) {
         // Dimmed backdrop image with solid dark scrim (zero gradients/glow)
         val backdrop = state.item?.backdropUrl
@@ -115,6 +120,12 @@ fun DetailScreen(
                 }
             }
             !state.error.isNullOrBlank() || state.item == null -> {
+                RequestInitialFocus(
+                    focusRequester = errorRetryFocus,
+                    enabled = true,
+                    key1 = "detail_error",
+                    key2 = focusRestoreKey,
+                )
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -131,6 +142,7 @@ fun DetailScreen(
                                 onClick = { viewModel.load() },
                                 variant = TvButtonVariant.Primary,
                                 icon = Icons.Rounded.Refresh,
+                                modifier = Modifier.focusRequester(errorRetryFocus),
                             )
                             TvButton(
                                 label = "Back",
@@ -153,6 +165,27 @@ fun DetailScreen(
                     )
                 }
 
+                LaunchedEffect(item.id, playable?.id, state.loadingEpisodes) {
+                    if (!hasFocusedPlay) {
+                        when {
+                            playable != null -> {
+                                if (playFocus.requestFocusWithRetry(isTargetFocused = { detailHasFocus })) {
+                                    hasFocusedPlay = true
+                                }
+                            }
+                            !state.loadingEpisodes -> {
+                                backFallbackFocus.requestFocusWithRetry(isTargetFocused = { detailHasFocus })
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(focusRestoreKey) {
+                    if (focusRestoreKey > 0) {
+                        val target = if (playable != null) playFocus else backFallbackFocus
+                        target.requestFocusWithRetry(isTargetFocused = { detailHasFocus })
+                    }
+                }
+
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 44.dp, vertical = 28.dp),
@@ -171,6 +204,7 @@ fun DetailScreen(
                                 variant = TvButtonVariant.Ghost,
                                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                                 compact = true,
+                                modifier = Modifier.focusRequester(backFallbackFocus),
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,

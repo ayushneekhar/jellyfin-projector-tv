@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,10 +31,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -44,12 +51,14 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvLandscapeCard
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
 import com.neekhar.jellyfinprojectortv.core.ui.TvSectionHeader
+import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibraryView
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayHelpers
@@ -64,12 +73,42 @@ fun HomeScreen(
     onOpenLibrary: (LibraryView) -> Unit,
     onOpenSyncPlayPanel: () -> Unit,
     onJoinGroup: (String) -> Unit,
+    focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val initialFocus = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
+    val emptyRefreshFocus = remember { FocusRequester() }
+
+    var hasClaimedInitialFocus by remember { mutableStateOf(false) }
+    var homeContentHasFocus by remember { mutableStateOf(false) }
+
+    val hasAnyRail = state.feed.continueWatching.isNotEmpty() ||
+        state.feed.nextUp.isNotEmpty() ||
+        state.feed.recentlyAdded.isNotEmpty() ||
+        state.feed.libraries.isNotEmpty()
+
+    val initialTargetKey = remember(
+        state.feed.continueWatching.firstOrNull()?.id,
+        state.feed.nextUp.firstOrNull()?.id,
+        state.feed.recentlyAdded.firstOrNull()?.id,
+        state.feed.libraries.firstOrNull()?.id,
+        syncPlayState.joined,
+        syncPlayState.openGroups.firstOrNull()?.groupId,
+    ) {
+        when {
+            state.feed.continueWatching.isNotEmpty() -> "cw"
+            state.feed.nextUp.isNotEmpty() -> "nu"
+            state.feed.recentlyAdded.isNotEmpty() -> "ra"
+            state.feed.libraries.isNotEmpty() -> "lib"
+            syncPlayState.joined || syncPlayState.openGroups.isNotEmpty() -> "syncplay"
+            else -> null
+        }
+    }
 
     when {
-        state.loading && state.feed.continueWatching.isEmpty() && state.feed.recentlyAdded.isEmpty() -> {
+        state.loading && !hasAnyRail -> {
             Box(
                 modifier = modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -81,7 +120,13 @@ fun HomeScreen(
                 )
             }
         }
-        !state.error.isNullOrBlank() && state.feed.recentlyAdded.isEmpty() -> {
+        !state.error.isNullOrBlank() && !hasAnyRail -> {
+            RequestInitialFocus(
+                focusRequester = retryFocus,
+                enabled = true,
+                key1 = "home_error",
+                key2 = focusRestoreKey,
+            )
             Box(
                 modifier = modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -100,13 +145,59 @@ fun HomeScreen(
                         onClick = { viewModel.refresh() },
                         variant = TvButtonVariant.Primary,
                         icon = Icons.Rounded.Refresh,
+                        modifier = Modifier.focusRequester(retryFocus),
+                    )
+                }
+            }
+        }
+        initialTargetKey == null -> {
+            RequestInitialFocus(
+                focusRequester = emptyRefreshFocus,
+                enabled = true,
+                key1 = "home_empty",
+                key2 = focusRestoreKey,
+            )
+            Box(
+                modifier = modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Text(
+                        text = "No media items found yet",
+                        color = TvColors.textDim,
+                        fontSize = 15.sp,
+                    )
+                    TvButton(
+                        label = "Refresh",
+                        onClick = { viewModel.refresh() },
+                        variant = TvButtonVariant.Primary,
+                        icon = Icons.Rounded.Refresh,
+                        modifier = Modifier.focusRequester(emptyRefreshFocus),
                     )
                 }
             }
         }
         else -> {
+            LaunchedEffect(initialTargetKey) {
+                if (!hasClaimedInitialFocus) {
+                    if (initialFocus.requestFocusWithRetry(isTargetFocused = { homeContentHasFocus })) {
+                        hasClaimedInitialFocus = true
+                    }
+                }
+            }
+            LaunchedEffect(focusRestoreKey) {
+                if (focusRestoreKey > 0) {
+                    initialFocus.requestFocusWithRetry(isTargetFocused = { homeContentHasFocus })
+                }
+            }
+
             LazyColumn(
-                modifier = modifier.fillMaxSize(),
+                modifier = modifier
+                    .fillMaxSize()
+                    .onFocusChanged { homeContentHasFocus = it.hasFocus },
                 contentPadding = PaddingValues(top = 12.dp, bottom = 48.dp),
                 verticalArrangement = Arrangement.spacedBy(26.dp),
             ) {
@@ -117,6 +208,7 @@ fun HomeScreen(
                             syncPlayState = syncPlayState,
                             onOpenSyncPlayPanel = onOpenSyncPlayPanel,
                             onJoinGroup = onJoinGroup,
+                            primaryFocusRequester = if (initialTargetKey == "syncplay") initialFocus else null,
                             modifier = Modifier.padding(horizontal = 40.dp),
                         )
                     }
@@ -135,10 +227,11 @@ fun HomeScreen(
                                 contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
-                                items(state.feed.continueWatching, key = { "cw_${it.id}" }) { item ->
+                                itemsIndexed(state.feed.continueWatching, key = { _, it -> "cw_${it.id}" }) { idx, item ->
                                     TvLandscapeCard(
                                         item = item,
                                         onClick = { onPlayItemDirect(item) },
+                                        focusRequester = if (initialTargetKey == "cw" && idx == 0) initialFocus else null,
                                     )
                                 }
                             }
@@ -158,10 +251,11 @@ fun HomeScreen(
                                 contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
-                                items(state.feed.nextUp, key = { "nu_${it.id}" }) { item ->
+                                itemsIndexed(state.feed.nextUp, key = { _, it -> "nu_${it.id}" }) { idx, item ->
                                     TvLandscapeCard(
                                         item = item,
                                         onClick = { onPlayItemDirect(item) },
+                                        focusRequester = if (initialTargetKey == "nu" && idx == 0) initialFocus else null,
                                     )
                                 }
                             }
@@ -181,10 +275,11 @@ fun HomeScreen(
                                 contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
-                                items(state.feed.recentlyAdded, key = { "ra_${it.id}" }) { item ->
+                                itemsIndexed(state.feed.recentlyAdded, key = { _, it -> "ra_${it.id}" }) { idx, item ->
                                     TvPosterCard(
                                         item = item,
                                         onClick = { onOpenItem(item) },
+                                        focusRequester = if (initialTargetKey == "ra" && idx == 0) initialFocus else null,
                                     )
                                 }
                             }
@@ -204,10 +299,11 @@ fun HomeScreen(
                                 contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                items(state.feed.libraries, key = { "lib_${it.id}" }) { lib ->
+                                itemsIndexed(state.feed.libraries, key = { _, it -> "lib_${it.id}" }) { idx, lib ->
                                     LibraryTile(
                                         library = lib,
                                         onClick = { onOpenLibrary(lib) },
+                                        focusRequester = if (initialTargetKey == "lib" && idx == 0) initialFocus else null,
                                     )
                                 }
                             }
@@ -224,6 +320,7 @@ private fun HomeSyncPlayBanner(
     syncPlayState: SyncPlayUiState,
     onOpenSyncPlayPanel: () -> Unit,
     onJoinGroup: (String) -> Unit,
+    primaryFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(12.dp)
@@ -279,6 +376,11 @@ private fun HomeSyncPlayBanner(
                 variant = TvButtonVariant.Secondary,
                 icon = Icons.Rounded.Group,
                 compact = true,
+                modifier = if (primaryFocusRequester != null) {
+                    Modifier.focusRequester(primaryFocusRequester)
+                } else {
+                    Modifier
+                },
             )
         }
     } else {
@@ -326,6 +428,11 @@ private fun HomeSyncPlayBanner(
                 icon = Icons.Rounded.PlayArrow,
                 busy = syncPlayState.busy,
                 compact = true,
+                modifier = if (primaryFocusRequester != null) {
+                    Modifier.focusRequester(primaryFocusRequester)
+                } else {
+                    Modifier
+                },
             )
             if (syncPlayState.openGroups.size > 1) {
                 TvButton(
@@ -343,6 +450,7 @@ private fun HomeSyncPlayBanner(
 private fun LibraryTile(
     library: LibraryView,
     onClick: () -> Unit,
+    focusRequester: FocusRequester? = null,
 ) {
     val shape = RoundedCornerShape(12.dp)
     val icon = when (library.collectionType.lowercase()) {
@@ -354,7 +462,8 @@ private fun LibraryTile(
         onClick = onClick,
         modifier = Modifier
             .width(200.dp)
-            .height(82.dp),
+            .height(82.dp)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = shape),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = TvColors.surface,

@@ -29,6 +29,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -304,6 +306,7 @@ fun TvPosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     width: Dp = 148.dp,
+    focusRequester: FocusRequester? = null,
 ) {
     val shape = RoundedCornerShape(10.dp)
     Column(
@@ -314,7 +317,8 @@ fun TvPosterCard(
             onClick = onClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(2f / 3f),
+                .aspectRatio(2f / 3f)
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             shape = ClickableSurfaceDefaults.shape(shape = shape),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = TvColors.surface,
@@ -424,6 +428,7 @@ fun TvLandscapeCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     width: Dp = 248.dp,
+    focusRequester: FocusRequester? = null,
 ) {
     val shape = RoundedCornerShape(10.dp)
     Column(
@@ -434,7 +439,8 @@ fun TvLandscapeCard(
             onClick = onClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 9f),
+                .aspectRatio(16f / 9f)
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             shape = ClickableSurfaceDefaults.shape(shape = shape),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = TvColors.surface,

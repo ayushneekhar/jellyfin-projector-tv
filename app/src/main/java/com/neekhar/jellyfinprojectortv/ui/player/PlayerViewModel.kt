@@ -7,6 +7,7 @@ import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
 import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitlePreferenceMode
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfPlaybackProgressRequest
@@ -36,6 +37,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class PlayerDrawer {
     NONE,
@@ -252,6 +254,137 @@ data class PlayerSubtitleTrack(
     val isBitmapSubtitle: Boolean = false,
 )
 
+private val ISO639_CANONICAL_MAP = mapOf(
+    "en" to "eng", "eng" to "eng", "english" to "eng",
+    "hi" to "hin", "hin" to "hin", "hindi" to "hin",
+    "ja" to "jpn", "jpn" to "jpn", "japanese" to "jpn",
+    "ko" to "kor", "kor" to "kor", "korean" to "kor",
+    "es" to "spa", "spa" to "spa", "spanish" to "spa",
+    "fr" to "fre", "fra" to "fre", "fre" to "fre", "french" to "fre",
+    "de" to "deu", "ger" to "deu", "deu" to "deu", "german" to "deu",
+    "pt" to "por", "por" to "por", "portuguese" to "por",
+    "it" to "ita", "ita" to "ita", "italian" to "ita",
+    "zh" to "zho", "chi" to "zho", "zho" to "zho", "chinese" to "zho",
+    "ar" to "ara", "ara" to "ara", "arabic" to "ara",
+    "ru" to "rus", "rus" to "rus", "russian" to "rus",
+    "nl" to "nld", "dut" to "nld", "nld" to "nld", "dutch" to "nld",
+    "pl" to "pol", "pol" to "pol", "polish" to "pol",
+    "tr" to "tur", "tur" to "tur", "turkish" to "tur",
+    "sv" to "swe", "swe" to "swe", "swedish" to "swe",
+    "da" to "dan", "dan" to "dan", "danish" to "dan",
+    "fi" to "fin", "fin" to "fin", "finnish" to "fin",
+    "no" to "nor", "nob" to "nor", "nno" to "nor", "nor" to "nor", "norwegian" to "nor",
+    "cs" to "ces", "cze" to "ces", "ces" to "ces", "czech" to "ces",
+    "el" to "ell", "gre" to "ell", "ell" to "ell", "greek" to "ell",
+    "ro" to "ron", "rum" to "ron", "ron" to "ron", "romanian" to "ron",
+    "sk" to "slk", "slo" to "slk", "slk" to "slk", "slovak" to "slk",
+    "ta" to "tam", "tam" to "tam", "tamil" to "tam",
+    "te" to "tel", "tel" to "tel", "telugu" to "tel",
+    "ml" to "mal", "mal" to "mal", "malayalam" to "mal",
+    "mr" to "mar", "mar" to "mar", "marathi" to "mar",
+    "bn" to "ben", "ben" to "ben", "bengali" to "ben",
+    "th" to "tha", "tha" to "tha", "thai" to "tha",
+    "vi" to "vie", "vie" to "vie", "vietnamese" to "vie",
+    "id" to "ind", "ind" to "ind", "indonesian" to "ind",
+)
+
+private val UNTAGGED_SUBTITLE_LANGS = setOf("", "und", "unknown", "unk", "zxx", "mul")
+private val SUPPORTED_REMOTE_SUB_LANGS = setOf("eng", "hin", "jpn", "kor", "spa", "fre")
+
+internal fun normalizeSubtitleLanguage(raw: String?): String {
+    val clean = raw?.trim()?.lowercase(Locale.US).orEmpty()
+    if (clean.isEmpty()) return ""
+    val primary = clean.substringBefore('-').substringBefore('_').trim()
+    if (primary in UNTAGGED_SUBTITLE_LANGS) return ""
+    ISO639_CANONICAL_MAP[primary]?.let { return it }
+    if (primary.length == 2) {
+        val iso3 = runCatching { Locale(primary).isO3Language.lowercase(Locale.US) }.getOrNull().orEmpty()
+        if (iso3.isNotBlank()) return ISO639_CANONICAL_MAP[iso3] ?: iso3
+    }
+    return primary
+}
+
+internal fun subtitleLanguagesMatch(a: String?, b: String?): Boolean {
+    val na = normalizeSubtitleLanguage(a)
+    val nb = normalizeSubtitleLanguage(b)
+    if (na.isEmpty() || nb.isEmpty()) return false
+    return na == nb
+}
+
+internal fun preferredRemoteSubSearchLang(
+    preferredSubtitleLanguage: String,
+    fallback: String = "eng",
+): String {
+    val norm = normalizeSubtitleLanguage(preferredSubtitleLanguage)
+    return if (norm in SUPPORTED_REMOTE_SUB_LANGS) norm else fallback
+}
+
+/**
+ * Resolves which subtitle track (if any) should be active when loading a media item or switching
+ * video versions. Honors explicit remote-control stream indices first, then the user's persisted
+ * subtitle on/off + preferred language settings, falling back to Jellyfin's default flag only when
+ * the user hasn't set an explicit preference.
+ */
+internal fun resolveInitialSubtitleTrackId(
+    subtitleTracks: List<PlayerSubtitleTrack>,
+    prefs: PlayerPreferences,
+    preferredSubtitleStreamIndex: Int? = null,
+): String? {
+    if (preferredSubtitleStreamIndex != null) {
+        if (preferredSubtitleStreamIndex < 0) return null
+        val explicit = subtitleTracks.firstOrNull { it.streamIndex == preferredSubtitleStreamIndex }
+        if (explicit != null) return explicit.id
+    }
+
+    if (subtitleTracks.isEmpty()) return null
+
+    return when (prefs.subtitlePreferenceMode) {
+        SubtitlePreferenceMode.OFF -> null
+
+        SubtitlePreferenceMode.DEFAULT -> {
+            subtitleTracks.firstOrNull { it.isDefault }?.id
+        }
+
+        SubtitlePreferenceMode.ON -> {
+            val prefLang = normalizeSubtitleLanguage(prefs.preferredSubtitleLanguage)
+            if (prefLang.isNotEmpty()) {
+                val langMatches = subtitleTracks.filter { track ->
+                    subtitleLanguagesMatch(track.language, prefLang)
+                }
+                if (langMatches.isNotEmpty()) {
+                    pickBestSubtitleTrack(langMatches, preferForced = prefs.preferredSubtitleForced)?.id
+                } else {
+                    val untagged = subtitleTracks.filter { normalizeSubtitleLanguage(it.language).isEmpty() }
+                    pickBestSubtitleTrack(
+                        untagged.filter { it.isExternal || it.isDefault },
+                        preferForced = prefs.preferredSubtitleForced,
+                    )?.id ?: subtitleTracks.firstOrNull { it.isDefault }?.id
+                }
+            } else {
+                pickBestSubtitleTrack(subtitleTracks, preferForced = prefs.preferredSubtitleForced)?.id
+            }
+        }
+    }
+}
+
+private fun pickBestSubtitleTrack(
+    candidates: List<PlayerSubtitleTrack>,
+    preferForced: Boolean,
+): PlayerSubtitleTrack? {
+    if (candidates.isEmpty()) return null
+    return candidates
+        .withIndex()
+        .sortedWith(
+            compareByDescending<IndexedValue<PlayerSubtitleTrack>> { it.value.isForced == preferForced }
+                .thenByDescending { it.value.isDefault }
+                .thenByDescending { it.value.isTextSubtitle }
+                .thenByDescending { it.value.isExternal }
+                .thenBy { it.index },
+        )
+        .first()
+        .value
+}
+
 data class PlayerUiState(
     val loading: Boolean = true,
     val error: String? = null,
@@ -359,7 +492,14 @@ class PlayerViewModel(
     initialSubtitleStreamIndex: Int? = null,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(PlayerUiState())
+    private val _uiState = MutableStateFlow(
+        PlayerUiState(
+            playerPrefs = sessionStore.cachedPlayerPrefs,
+            remoteSubSearchLang = preferredRemoteSubSearchLang(
+                preferredSubtitleLanguage = sessionStore.cachedPlayerPrefs.preferredSubtitleLanguage,
+            ),
+        ),
+    )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     private var loadJob: Job? = null
@@ -367,6 +507,7 @@ class PlayerViewModel(
     private var nextEpCountdownJob: Job? = null
     private var toastJob: Job? = null
     private var subOffsetJob: Job? = null
+    private val pendingPrefsWrites = AtomicInteger(0)
 
     private var startedReported = false
     private var hlsFallbackAttempted = false
@@ -414,7 +555,17 @@ class PlayerViewModel(
     init {
         viewModelScope.launch {
             sessionStore.playerPrefsFlow.collect { prefs ->
-                _uiState.update { it.copy(playerPrefs = prefs) }
+                if (pendingPrefsWrites.get() == 0) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            playerPrefs = prefs,
+                            remoteSubSearchLang = preferredRemoteSubSearchLang(
+                                preferredSubtitleLanguage = prefs.preferredSubtitleLanguage,
+                                fallback = cur.remoteSubSearchLang,
+                            ),
+                        )
+                    }
+                }
             }
         }
         viewModelScope.launch {
@@ -539,6 +690,20 @@ class PlayerViewModel(
                 )
             }
 
+            val persistedPrefs = runCatching { sessionStore.loadPlayerPrefs() }
+                .getOrDefault(_uiState.value.playerPrefs)
+            if (pendingPrefsWrites.get() == 0) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        playerPrefs = persistedPrefs,
+                        remoteSubSearchLang = preferredRemoteSubSearchLang(
+                            preferredSubtitleLanguage = persistedPrefs.preferredSubtitleLanguage,
+                            fallback = cur.remoteSubSearchLang,
+                        ),
+                    )
+                }
+            }
+
             when (val res = jellyfinApi.getItem(itemId)) {
                 is JfResult.Err -> {
                     _uiState.update { it.copy(loading = false, error = res.message) }
@@ -556,14 +721,13 @@ class PlayerViewModel(
                     } ?: audioTracks.firstOrNull { it.isDefault }?.streamIndex
                         ?: audioTracks.firstOrNull()?.streamIndex
 
+                    val activePrefs = _uiState.value.playerPrefs
                     val subtitleTracks = buildSubtitleTracks(item)
-                    val selectedSubId = when {
-                        preferredSubtitleStreamIndex != null && preferredSubtitleStreamIndex < 0 -> null
-                        preferredSubtitleStreamIndex != null ->
-                            subtitleTracks.firstOrNull { it.streamIndex == preferredSubtitleStreamIndex }?.id
-                                ?: subtitleTracks.firstOrNull { it.isDefault }?.id
-                        else -> subtitleTracks.firstOrNull { it.isDefault }?.id
-                    }
+                    val selectedSubId = resolveInitialSubtitleTrackId(
+                        subtitleTracks = subtitleTracks,
+                        prefs = activePrefs,
+                        preferredSubtitleStreamIndex = preferredSubtitleStreamIndex,
+                    )
 
                     val directUrl = jellyfinApi.directPlayUrl(item.id, item.mediaSourceId)
                     pendingInitialSeekMs = startMs
@@ -694,7 +858,10 @@ class PlayerViewModel(
         val defaultAudio = audioTracks.firstOrNull { it.isDefault }?.streamIndex
             ?: audioTracks.firstOrNull()?.streamIndex
         val subtitleTracks = buildSubtitleTracks(switched)
-        val defaultSub = subtitleTracks.firstOrNull { it.isDefault }?.id
+        val defaultSub = resolveInitialSubtitleTrackId(
+            subtitleTracks = subtitleTracks,
+            prefs = st.playerPrefs,
+        )
         val directUrl = jellyfinApi.directPlayUrl(switched.id, switched.mediaSourceId)
 
         if (wasHls) {
@@ -841,10 +1008,44 @@ class PlayerViewModel(
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
     }
 
+    private fun persistPlayerPrefsUpdate(
+        transform: (PlayerPreferences) -> PlayerPreferences,
+    ) {
+        _uiState.update { cur ->
+            val next = SessionStore.sanitizePlayerPreferences(transform(cur.playerPrefs))
+            cur.copy(
+                playerPrefs = next,
+                remoteSubSearchLang = preferredRemoteSubSearchLang(
+                    preferredSubtitleLanguage = next.preferredSubtitleLanguage,
+                    fallback = cur.remoteSubSearchLang,
+                ),
+            )
+        }
+        pendingPrefsWrites.incrementAndGet()
+        reportingScope.launch {
+            withContext(NonCancellable) {
+                try {
+                    val saved = runCatching { sessionStore.updatePlayerPrefs(transform) }.getOrNull()
+                    if (saved != null && pendingPrefsWrites.get() == 1) {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                playerPrefs = saved,
+                                remoteSubSearchLang = preferredRemoteSubSearchLang(
+                                    preferredSubtitleLanguage = saved.preferredSubtitleLanguage,
+                                    fallback = cur.remoteSubSearchLang,
+                                ),
+                            )
+                        }
+                    }
+                } finally {
+                    pendingPrefsWrites.decrementAndGet()
+                }
+            }
+        }
+    }
+
     fun setAudioBoostMode(mode: AudioBoostMode) {
-        val updated = _uiState.value.playerPrefs.copy(audioBoostMode = mode)
-        _uiState.update { it.copy(playerPrefs = updated) }
-        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        persistPlayerPrefsUpdate { it.copy(audioBoostMode = mode) }
         showToast("Audio boost: ${mode.label}")
     }
 
@@ -852,24 +1053,27 @@ class PlayerViewModel(
         val cur = _uiState.value.playerPrefs.audioDelayMs
         val next = (cur + deltaMs).coerceIn(-500L, 500L)
         if (next == cur) return
-        val updated = _uiState.value.playerPrefs.copy(audioDelayMs = next)
-        _uiState.update { it.copy(playerPrefs = updated) }
-        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        persistPlayerPrefsUpdate { it.copy(audioDelayMs = next) }
         val sign = if (next > 0) "+" else ""
         showToast("Audio delay: ${sign}${next} ms")
     }
 
     fun resetAudioDelay() {
-        val updated = _uiState.value.playerPrefs.copy(audioDelayMs = 0L)
-        _uiState.update { it.copy(playerPrefs = updated) }
-        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        persistPlayerPrefsUpdate { it.copy(audioDelayMs = 0L) }
         showToast("Audio delay reset")
     }
 
     // ------------------------------------------------------------------ Subtitles, Styling, Offset & Remote Search
 
-    fun selectSubtitleTrack(subtitleId: String?, closeAfter: Boolean = true) {
+    fun selectSubtitleTrack(
+        subtitleId: String?,
+        closeAfter: Boolean = true,
+        persistPreference: Boolean = true,
+    ) {
         subOffsetJob?.cancel()
+        val chosenTrack = subtitleId?.let { id ->
+            _uiState.value.subtitleTracks.firstOrNull { it.id == id }
+        }
         _uiState.update { cur ->
             val trackChanged = cur.selectedSubtitleId != subtitleId
             cur.copy(
@@ -879,6 +1083,23 @@ class PlayerViewModel(
                 shiftedSubtitleTrackId = if (trackChanged) null else cur.shiftedSubtitleTrackId,
                 activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
             )
+        }
+        if (persistPreference) {
+            if (subtitleId == null) {
+                persistPlayerPrefsUpdate { cur ->
+                    cur.copy(subtitlePreferenceMode = SubtitlePreferenceMode.OFF)
+                }
+            } else {
+                val normLang = normalizeSubtitleLanguage(chosenTrack?.language)
+                val forced = chosenTrack?.isForced ?: false
+                persistPlayerPrefsUpdate { cur ->
+                    cur.copy(
+                        subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                        preferredSubtitleLanguage = normLang.ifBlank { cur.preferredSubtitleLanguage },
+                        preferredSubtitleForced = forced,
+                    )
+                }
+            }
         }
         showToast(if (subtitleId == null) "Subtitles off" else "Subtitles updated")
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
@@ -917,21 +1138,15 @@ class PlayerViewModel(
     }
 
     fun setSubtitleSizeScale(scale: Float) {
-        val updated = _uiState.value.playerPrefs.copy(subtitleSizeScale = scale.coerceIn(0.65f, 1.6f))
-        _uiState.update { it.copy(playerPrefs = updated) }
-        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        persistPlayerPrefsUpdate { it.copy(subtitleSizeScale = scale.coerceIn(0.65f, 1.6f)) }
     }
 
     fun setSubtitleBgStyle(style: SubtitleBgStyle) {
-        val updated = _uiState.value.playerPrefs.copy(subtitleBgStyle = style)
-        _uiState.update { it.copy(playerPrefs = updated) }
-        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        persistPlayerPrefsUpdate { it.copy(subtitleBgStyle = style) }
     }
 
     fun setSubtitleBottomMarginPct(pct: Int) {
-        val updated = _uiState.value.playerPrefs.copy(subtitleBottomMarginPct = pct.coerceIn(2, 24))
-        _uiState.update { it.copy(playerPrefs = updated) }
-        viewModelScope.launch { sessionStore.savePlayerPrefs(updated) }
+        persistPlayerPrefsUpdate { it.copy(subtitleBottomMarginPct = pct.coerceIn(2, 24)) }
     }
 
     fun adjustSubtitleOffset(deltaMs: Long) {
@@ -1116,6 +1331,17 @@ class PlayerViewModel(
                             startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
                             autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
                         )
+                    }
+                    if (chosen != null) {
+                        val normLang = normalizeSubtitleLanguage(chosen.language)
+                            .ifBlank { normalizeSubtitleLanguage(_uiState.value.remoteSubSearchLang) }
+                        persistPlayerPrefsUpdate { cur ->
+                            cur.copy(
+                                subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                                preferredSubtitleLanguage = normLang.ifBlank { cur.preferredSubtitleLanguage },
+                                preferredSubtitleForced = chosen.isForced,
+                            )
+                        }
                     }
                     showToast(if (chosen != null) "Loaded: ${chosen.label}" else "Subtitle added")
                 }

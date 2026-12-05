@@ -32,9 +32,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -43,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.jellyfinprojectortv.core.theme.MonoCodeStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
@@ -53,6 +57,9 @@ fun LoginScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val initialTabFocus = remember { FocusRequester() }
+
+    RequestInitialFocus(focusRequester = initialTabFocus)
 
     Box(
         modifier = modifier
@@ -179,6 +186,7 @@ fun LoginScreen(
                         selected = state.activeTab == LoginTab.QUICK_CONNECT,
                         icon = Icons.Rounded.QrCode2,
                         onClick = { viewModel.selectTab(LoginTab.QUICK_CONNECT) },
+                        modifier = Modifier.focusRequester(initialTabFocus),
                     )
                     TvNavPill(
                         label = "Password",

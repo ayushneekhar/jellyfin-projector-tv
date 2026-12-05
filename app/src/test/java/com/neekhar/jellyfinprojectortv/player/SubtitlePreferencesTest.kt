@@ -1,0 +1,288 @@
+package com.neekhar.jellyfinprojectortv.player
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
+import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
+import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
+import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitlePreferenceMode
+import com.neekhar.jellyfinprojectortv.ui.player.PlayerSubtitleTrack
+import com.neekhar.jellyfinprojectortv.ui.player.normalizeSubtitleLanguage
+import com.neekhar.jellyfinprojectortv.ui.player.preferredRemoteSubSearchLang
+import com.neekhar.jellyfinprojectortv.ui.player.resolveInitialSubtitleTrackId
+import com.neekhar.jellyfinprojectortv.ui.player.subtitleLanguagesMatch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class SubtitlePreferencesTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun track(
+        index: Int,
+        lang: String,
+        label: String = lang,
+        isDefault: Boolean = false,
+        isForced: Boolean = false,
+        isExternal: Boolean = false,
+        isText: Boolean = true,
+    ) = PlayerSubtitleTrack(
+        id = "sub:$index",
+        streamIndex = index,
+        label = label,
+        language = lang,
+        codec = if (isText) "subrip" else "pgssub",
+        deliveryUri = if (isText) "http://jf/sub/$index.vtt" else "",
+        isExternal = isExternal,
+        isDefault = isDefault,
+        isForced = isForced,
+        isTextSubtitle = isText,
+        isBitmapSubtitle = !isText,
+    )
+
+    @Test
+    fun `SessionStore persists all subtitle and player preferences atomically without clobbering`() = runBlocking {
+        val dsScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val prefsFile = File(tempFolder.newFolder(), "jptv_prefs.preferences_pb")
+            val store = SessionStore(
+                PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { prefsFile },
+                ),
+            )
+
+            // Fresh store returns clean defaults
+            assertEquals(PlayerPreferences(), store.loadPlayerPrefs())
+
+            // Save initial subtitle styling & track preference
+            val saved = store.savePlayerPrefs(
+                PlayerPreferences(
+                    subtitleSizeScale = 1.5f,
+                    subtitleBgStyle = SubtitleBgStyle.OUTLINE,
+                    subtitleBottomMarginPct = 16,
+                    subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                    preferredSubtitleLanguage = "  ENG  ",
+                    preferredSubtitleForced = false,
+                    audioBoostMode = AudioBoostMode.DIALOGUE,
+                    audioDelayMs = -75L,
+                ),
+            )
+            assertEquals("eng", saved.preferredSubtitleLanguage)
+            assertEquals(saved, store.cachedPlayerPrefs)
+            assertEquals(saved, store.loadPlayerPrefs())
+
+            // Atomic partial update keeps all other persisted fields intact
+            val afterMarginChange = store.updatePlayerPrefs { it.copy(subtitleBottomMarginPct = 12) }
+            assertEquals(1.5f, afterMarginChange.subtitleSizeScale, 0.001f)
+            assertEquals(SubtitleBgStyle.OUTLINE, afterMarginChange.subtitleBgStyle)
+            assertEquals(12, afterMarginChange.subtitleBottomMarginPct)
+            assertEquals(SubtitlePreferenceMode.ON, afterMarginChange.subtitlePreferenceMode)
+            assertEquals("eng", afterMarginChange.preferredSubtitleLanguage)
+            assertEquals(AudioBoostMode.DIALOGUE, afterMarginChange.audioBoostMode)
+            assertEquals(-75L, afterMarginChange.audioDelayMs)
+
+            // Turning subtitles OFF keeps preferredSubtitleLanguage & visual style intact
+            val afterOff = store.updatePlayerPrefs { it.copy(subtitlePreferenceMode = SubtitlePreferenceMode.OFF) }
+            assertEquals(SubtitlePreferenceMode.OFF, afterOff.subtitlePreferenceMode)
+            assertEquals("eng", afterOff.preferredSubtitleLanguage)
+            assertEquals(1.5f, afterOff.subtitleSizeScale, 0.001f)
+            assertEquals(SubtitleBgStyle.OUTLINE, afterOff.subtitleBgStyle)
+
+            // Signing out (clearAuth) must never reset subtitle settings
+            store.saveSession(
+                serverUrl = "http://192.168.0.7:8096",
+                accessToken = "tok",
+                userId = "u1",
+                username = "alice",
+                serverName = "Home",
+            )
+            store.clearAuth()
+            assertEquals(afterOff, store.loadPlayerPrefs())
+
+            // Out-of-range values are clamped cleanly
+            val clamped = store.savePlayerPrefs(
+                PlayerPreferences(
+                    subtitleSizeScale = 9.0f,
+                    subtitleBottomMarginPct = 99,
+                    audioDelayMs = -2_000L,
+                ),
+            )
+            assertEquals(1.6f, clamped.subtitleSizeScale, 0.001f)
+            assertEquals(24, clamped.subtitleBottomMarginPct)
+            assertEquals(-500L, clamped.audioDelayMs)
+        } finally {
+            dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun `readPlayerPreferences and writePlayerPreferences round-trip and upgrade legacy keys cleanly`() {
+        val original = PlayerPreferences(
+            subtitleSizeScale = 1.25f,
+            subtitleBgStyle = SubtitleBgStyle.SOLID,
+            subtitleBottomMarginPct = 12,
+            subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+            preferredSubtitleLanguage = "jpn",
+            preferredSubtitleForced = true,
+            audioBoostMode = AudioBoostMode.NIGHT,
+            audioDelayMs = 50L,
+        )
+        val rawStore = mutablePreferencesOf()
+        SessionStore.writePlayerPreferences(rawStore, original)
+        val restored = SessionStore.readPlayerPreferences(rawStore)
+        assertEquals(original, restored)
+
+        // Legacy DataStore from v1.2.4 (style keys only, no track pref keys yet)
+        val legacy = mutablePreferencesOf(
+            floatPreferencesKey("player_sub_size_scale") to 1.25f,
+            stringPreferencesKey("player_sub_bg_style") to "NONE",
+            intPreferencesKey("player_sub_margin_pct") to 4,
+        )
+        val upgraded = SessionStore.readPlayerPreferences(legacy)
+        assertEquals(1.25f, upgraded.subtitleSizeScale, 0.001f)
+        assertEquals(SubtitleBgStyle.NONE, upgraded.subtitleBgStyle)
+        assertEquals(4, upgraded.subtitleBottomMarginPct)
+        assertEquals(SubtitlePreferenceMode.DEFAULT, upgraded.subtitlePreferenceMode)
+        assertEquals("", upgraded.preferredSubtitleLanguage)
+        assertFalse(upgraded.preferredSubtitleForced)
+    }
+
+    @Test
+    fun `subtitle language normalization matches ISO-639-1, ISO-639-2 B-T, and BCP-47 variants`() {
+        assertEquals("eng", normalizeSubtitleLanguage("en"))
+        assertEquals("eng", normalizeSubtitleLanguage("en-US"))
+        assertEquals("eng", normalizeSubtitleLanguage("ENG"))
+        assertEquals("fre", normalizeSubtitleLanguage("fra"))
+        assertEquals("fre", normalizeSubtitleLanguage("fr-CA"))
+        assertEquals("deu", normalizeSubtitleLanguage("ger"))
+        assertEquals("hin", normalizeSubtitleLanguage("hi"))
+        assertEquals("", normalizeSubtitleLanguage("und"))
+        assertEquals("", normalizeSubtitleLanguage("   "))
+
+        assertTrue(subtitleLanguagesMatch("en-GB", "eng"))
+        assertTrue(subtitleLanguagesMatch("fra", "fre"))
+        assertTrue(subtitleLanguagesMatch("de", "ger"))
+        assertFalse(subtitleLanguagesMatch("eng", "spa"))
+        assertFalse(subtitleLanguagesMatch("und", "und"))
+
+        assertEquals("eng", preferredRemoteSubSearchLang("en-US"))
+        assertEquals("hin", preferredRemoteSubSearchLang("hi"))
+        assertEquals("fre", preferredRemoteSubSearchLang("fra"))
+        assertEquals("eng", preferredRemoteSubSearchLang("", fallback = "eng"))
+        assertEquals("jpn", preferredRemoteSubSearchLang("unknown", fallback = "jpn"))
+    }
+
+    @Test
+    fun `resolveInitialSubtitleTrackId remembers ON language preference, OFF preference, and remote overrides`() {
+        val tracks = listOf(
+            track(index = 2, lang = "spa", label = "Spanish", isDefault = true),
+            track(index = 3, lang = "eng", label = "English (Forced)", isForced = true),
+            track(index = 4, lang = "en-US", label = "English · PGS", isText = false),
+            track(index = 5, lang = "en", label = "English", isText = true),
+        )
+
+        // DEFAULT mode follows Jellyfin's isDefault stream
+        assertEquals(
+            "sub:2",
+            resolveInitialSubtitleTrackId(tracks, PlayerPreferences(subtitlePreferenceMode = SubtitlePreferenceMode.DEFAULT)),
+        )
+
+        // OFF mode stays OFF even when Jellyfin flags a default subtitle
+        assertNull(
+            resolveInitialSubtitleTrackId(tracks, PlayerPreferences(subtitlePreferenceMode = SubtitlePreferenceMode.OFF)),
+        )
+
+        // ON mode with English (non-forced) picks full text English over Forced, PGS, and Spanish default
+        assertEquals(
+            "sub:5",
+            resolveInitialSubtitleTrackId(
+                tracks,
+                PlayerPreferences(
+                    subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                    preferredSubtitleLanguage = "eng",
+                    preferredSubtitleForced = false,
+                ),
+            ),
+        )
+
+        // ON mode with English (forced preferred) picks English Forced
+        assertEquals(
+            "sub:3",
+            resolveInitialSubtitleTrackId(
+                tracks,
+                PlayerPreferences(
+                    subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                    preferredSubtitleLanguage = "eng",
+                    preferredSubtitleForced = true,
+                ),
+            ),
+        )
+
+        // Explicit remote stream override beats both ON and OFF preferences
+        assertEquals(
+            "sub:4",
+            resolveInitialSubtitleTrackId(
+                tracks,
+                PlayerPreferences(subtitlePreferenceMode = SubtitlePreferenceMode.OFF),
+                preferredSubtitleStreamIndex = 4,
+            ),
+        )
+        assertNull(
+            resolveInitialSubtitleTrackId(
+                tracks,
+                PlayerPreferences(
+                    subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                    preferredSubtitleLanguage = "eng",
+                ),
+                preferredSubtitleStreamIndex = -1,
+            ),
+        )
+
+        // Untagged external SRT is chosen as fallback when user wants English and no tagged English track exists
+        val externalOnly = listOf(
+            track(index = 6, lang = "und", label = "External SRT", isExternal = true),
+        )
+        assertEquals(
+            "sub:6",
+            resolveInitialSubtitleTrackId(
+                externalOnly,
+                PlayerPreferences(
+                    subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                    preferredSubtitleLanguage = "eng",
+                ),
+            ),
+        )
+
+        // Unrelated non-default foreign tracks are NOT forced when preferred language isn't present
+        val foreignOnly = listOf(
+            track(index = 7, lang = "ger", label = "German", isDefault = false),
+            track(index = 8, lang = "fre", label = "French", isDefault = false),
+        )
+        assertNull(
+            resolveInitialSubtitleTrackId(
+                foreignOnly,
+                PlayerPreferences(
+                    subtitlePreferenceMode = SubtitlePreferenceMode.ON,
+                    preferredSubtitleLanguage = "eng",
+                ),
+            ),
+        )
+    }
+}

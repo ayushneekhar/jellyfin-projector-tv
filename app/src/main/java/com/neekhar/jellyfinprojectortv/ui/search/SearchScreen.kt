@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,9 +23,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,6 +38,7 @@ import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
+import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.ui.login.tvTextFieldColors
 
@@ -41,9 +46,21 @@ import com.neekhar.jellyfinprojectortv.ui.login.tvTextFieldColors
 fun SearchScreen(
     viewModel: SearchViewModel,
     onOpenItem: (MediaItem) -> Unit,
+    focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val searchFieldFocus = remember { FocusRequester() }
+    val firstResultFocus = remember { FocusRequester() }
+
+    LaunchedEffect(focusRestoreKey) {
+        val target = if (!state.searching && state.results.isNotEmpty()) {
+            firstResultFocus
+        } else {
+            searchFieldFocus
+        }
+        target.requestFocusWithRetry()
+    }
 
     Column(
         modifier = modifier.fillMaxSize(),
@@ -74,7 +91,9 @@ fun SearchScreen(
                 keyboardActions = KeyboardActions(onSearch = { viewModel.submitSearch() }),
                 colors = tvTextFieldColors(),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(searchFieldFocus),
             )
             TvButton(
                 label = "Search",
@@ -145,11 +164,12 @@ fun SearchScreen(
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(state.results, key = { it.id }) { item ->
+                    itemsIndexed(state.results, key = { _, it -> it.id }) { idx, item ->
                         TvPosterCard(
                             item = item,
                             onClick = { onOpenItem(item) },
                             width = 148.dp,
+                            focusRequester = if (idx == 0) firstResultFocus else null,
                         )
                     }
                 }

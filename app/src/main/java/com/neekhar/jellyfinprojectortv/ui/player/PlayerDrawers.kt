@@ -3,6 +3,7 @@ package com.neekhar.jellyfinprojectortv.ui.player
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,7 +38,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +59,7 @@ import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
@@ -122,9 +123,12 @@ internal fun AudioSubtitlesOverlay(
     val audioListState = rememberLazyListState(initialFirstVisibleItemIndex = initialAudioIndex)
     val subListState = rememberLazyListState(initialFirstVisibleItemIndex = initialSubIndex)
 
-    LaunchedEffect(Unit) {
-        runCatching { firstFocus.requestFocus() }
-    }
+    RequestInitialFocus(
+        focusRequester = firstFocus,
+        enabled = true,
+        key1 = audioTracks.size,
+        key2 = subtitleTracks.size,
+    )
 
     val panelShape = RoundedCornerShape(18.dp)
 
@@ -143,6 +147,7 @@ internal fun AudioSubtitlesOverlay(
                 .clip(panelShape)
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
+                .focusGroup()
                 .padding(horizontal = 20.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -337,10 +342,17 @@ internal fun SubtitleStyleDrawer(
 ) {
     val firstFocus = remember { FocusRequester() }
     val offsetEnabled = selectedSubtitleTrack != null && !selectedSubtitleTrack.isBitmapSubtitle
-
-    LaunchedEffect(Unit) {
-        runCatching { firstFocus.requestFocus() }
+    val activeSizeIdx = remember(prefs.subtitleSizeScale) {
+        SUBTITLE_SIZE_PRESETS.indexOfFirst { (_, scale) ->
+            abs(prefs.subtitleSizeScale - scale) < 0.08f
+        }.coerceAtLeast(0)
     }
+
+    RequestInitialFocus(
+        focusRequester = firstFocus,
+        enabled = true,
+        key1 = offsetEnabled,
+    )
 
     DrawerScaffold(title = "Timing & Style", widthDp = 480, onClose = onClose) {
         Column(
@@ -452,7 +464,7 @@ internal fun SubtitleStyleDrawer(
                                     selected = active,
                                     highlightAccent = active,
                                     onClick = { onSelectSize(scale) },
-                                    modifier = if (!offsetEnabled && idx == 0) {
+                                    modifier = if (!offsetEnabled && idx == activeSizeIdx) {
                                         Modifier.focusRequester(firstFocus)
                                     } else {
                                         Modifier
@@ -545,8 +557,27 @@ internal fun RemoteSubtitleSearchDrawer(
     onBackToSubtitles: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
+    val langFocus = remember { FocusRequester() }
+    val firstResultFocus = remember { FocusRequester() }
+    val activeLangIdx = remember(language) {
+        REMOTE_SUB_LANGUAGES.indexOfFirst { (code, _) ->
+            language.equals(code, ignoreCase = true)
+        }.coerceAtLeast(0)
+    }
+    val langListState = rememberLazyListState(initialFirstVisibleItemIndex = activeLangIdx)
+
+    RequestInitialFocus(
+        focusRequester = langFocus,
+        enabled = searching || results.isEmpty(),
+        key1 = "remote_sub_lang",
+        key2 = activeLangIdx,
+    )
+    RequestInitialFocus(
+        focusRequester = firstResultFocus,
+        enabled = !searching && results.isNotEmpty(),
+        key1 = "remote_sub_results",
+        key2 = results.firstOrNull()?.id,
+    )
 
     DrawerScaffold(title = "Search Subtitles", widthDp = 480, onClose = onClose) {
         Column(
@@ -554,6 +585,7 @@ internal fun RemoteSubtitleSearchDrawer(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             LazyRow(
+                state = langListState,
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -565,7 +597,7 @@ internal fun RemoteSubtitleSearchDrawer(
                         selected = active,
                         highlightAccent = active,
                         onClick = { onSelectLanguage(code) },
-                        modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                        modifier = if (idx == activeLangIdx) Modifier.focusRequester(langFocus) else Modifier,
                     )
                 }
             }
@@ -605,13 +637,15 @@ internal fun RemoteSubtitleSearchDrawer(
                         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(results, key = { it.id }) { sub ->
+                        itemsIndexed(results, key = { _, it -> it.id }) { idx, sub ->
                             val isDownloading = downloadingId == sub.id
                             val shape = RoundedCornerShape(10.dp)
                             Surface(
                                 onClick = { if (downloadingId == null) onDownload(sub) },
                                 enabled = downloadingId == null,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(if (idx == 0) Modifier.focusRequester(firstResultFocus) else Modifier),
                                 shape = ClickableSurfaceDefaults.shape(shape = shape),
                                 colors = ClickableSurfaceDefaults.colors(
                                     containerColor = TvColors.surfaceRaised,
@@ -717,9 +751,19 @@ internal fun ChaptersDrawer(
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIdx)
 
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
+    RequestInitialFocus(
+        focusRequester = firstFocus,
+        enabled = true,
+        key1 = chapters.size,
+        key2 = nextEpisode != null,
+    )
 
-    DrawerScaffold(title = "Chapters", widthDp = 460, onClose = onClose) {
+    DrawerScaffold(
+        title = "Chapters",
+        widthDp = 460,
+        onClose = onClose,
+        closeButtonFocusRequester = if (chapters.isEmpty() && nextEpisode == null) firstFocus else null,
+    ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -812,7 +856,9 @@ internal fun ChaptersDrawer(
                         variant = TvButtonVariant.Secondary,
                         icon = Icons.Rounded.SkipNext,
                         compact = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (chapters.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier),
                     )
                 }
             }
@@ -845,7 +891,7 @@ internal fun PlaybackSettingsDrawer(
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
+    RequestInitialFocus(focusRequester = firstFocus)
 
     DrawerScaffold(title = "Settings", widthDp = 480, onClose = onClose) {
         LazyColumn(
@@ -866,14 +912,14 @@ internal fun PlaybackSettingsDrawer(
                         modifier = Modifier.padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        AspectMode.entries.forEachIndexed { idx, mode ->
+                        AspectMode.entries.forEach { mode ->
                             val active = aspectMode == mode
                             TvNavPill(
                                 label = mode.label,
                                 selected = active,
                                 highlightAccent = active,
                                 onClick = { onSelectAspect(mode) },
-                                modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                                modifier = if (active) Modifier.focusRequester(firstFocus) else Modifier,
                             )
                         }
                     }
@@ -1090,6 +1136,7 @@ private fun DrawerScaffold(
     title: String,
     widthDp: Int,
     onClose: () -> Unit,
+    closeButtonFocusRequester: FocusRequester? = null,
     content: @Composable () -> Unit,
 ) {
     val panelShape = RoundedCornerShape(18.dp)
@@ -1107,6 +1154,7 @@ private fun DrawerScaffold(
                 .clip(panelShape)
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
+                .focusGroup()
                 .padding(top = 20.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1129,6 +1177,11 @@ private fun DrawerScaffold(
                     variant = TvButtonVariant.Secondary,
                     icon = Icons.Rounded.Close,
                     compact = true,
+                    modifier = if (closeButtonFocusRequester != null) {
+                        Modifier.focusRequester(closeButtonFocusRequester)
+                    } else {
+                        Modifier
+                    },
                 )
             }
             Box(

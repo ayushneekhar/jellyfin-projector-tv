@@ -3,6 +3,7 @@ package com.neekhar.jellyfinprojectortv.ui.syncplay
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +50,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
@@ -73,10 +75,21 @@ fun SyncPlaySidePanel(
     modifier: Modifier = Modifier,
 ) {
     val primaryFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+    val canQueueCurrent = syncPlayState.joined && onQueueCurrentItem != null && !currentItemId.isNullOrBlank()
+    val useCloseFallback = !syncPlayState.joined && syncPlayState.busy
+
     LaunchedEffect(Unit) {
         onRefreshGroups()
-        runCatching { primaryFocus.requestFocus() }
     }
+
+    RequestInitialFocus(
+        focusRequester = if (useCloseFallback) closeFocus else primaryFocus,
+        enabled = true,
+        key1 = syncPlayState.joined,
+        key2 = syncPlayState.busy,
+        key3 = canQueueCurrent,
+    )
 
     val panelShape = RoundedCornerShape(18.dp)
 
@@ -94,6 +107,7 @@ fun SyncPlaySidePanel(
                 .clip(panelShape)
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, panelShape)
+                .focusGroup()
                 .padding(top = 20.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -136,6 +150,7 @@ fun SyncPlaySidePanel(
                         variant = TvButtonVariant.Secondary,
                         icon = Icons.Rounded.Close,
                         compact = true,
+                        modifier = Modifier.focusRequester(closeFocus),
                     )
                 }
             }
@@ -285,7 +300,7 @@ fun SyncPlaySidePanel(
                         .padding(horizontal = 20.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (onQueueCurrentItem != null && !currentItemId.isNullOrBlank()) {
+                    if (canQueueCurrent && onQueueCurrentItem != null) {
                         TvButton(
                             label = if (!currentItemTitle.isNullOrBlank()) {
                                 "Play \"$currentItemTitle\" in group"
@@ -295,7 +310,9 @@ fun SyncPlaySidePanel(
                             onClick = onQueueCurrentItem,
                             variant = TvButtonVariant.Primary,
                             icon = Icons.Rounded.PlayArrow,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(primaryFocus),
                         )
                     }
                     TvButton(
@@ -304,7 +321,7 @@ fun SyncPlaySidePanel(
                         variant = TvButtonVariant.Danger,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .focusRequester(primaryFocus),
+                            .then(if (!canQueueCurrent) Modifier.focusRequester(primaryFocus) else Modifier),
                     )
                 }
             } else {

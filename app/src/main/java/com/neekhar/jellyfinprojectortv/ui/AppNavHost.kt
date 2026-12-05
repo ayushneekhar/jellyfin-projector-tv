@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,7 +47,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -67,6 +70,7 @@ import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.AmbientScreensaverOverlay
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
+import com.neekhar.jellyfinprojectortv.core.ui.RequestInitialFocus
 import com.neekhar.jellyfinprojectortv.core.ui.SyncPlayStatusBadge
 import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
@@ -127,6 +131,7 @@ fun JellyfinTvRoot(container: AppContainer) {
 
     LaunchedEffect(Unit) {
         val loaded = container.sessionStore.loadSession()
+        runCatching { container.sessionStore.loadPlayerPrefs() }
         if (loaded.isSignedIn) {
             container.jellyfinApi.updateSession(loaded)
             container.syncPlayManager.startSession()
@@ -201,8 +206,17 @@ private fun SignedInShell(
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.Main) }
     var activeTab by remember { mutableStateOf(MainTab.HOME) }
     var showSyncPlayPanel by remember { mutableStateOf(false) }
+    var wasSyncPlayPanelOpen by remember { mutableStateOf(false) }
+    var focusRestoreNonce by remember { mutableIntStateOf(0) }
     var globalToast by remember { mutableStateOf<String?>(null) }
     var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(showSyncPlayPanel) {
+        if (wasSyncPlayPanelOpen && !showSyncPlayPanel) {
+            focusRestoreNonce++
+        }
+        wasSyncPlayPanelOpen = showSyncPlayPanel
+    }
 
     val homeVm: HomeViewModel = viewModel(
         key = "home_${session.userId}",
@@ -471,7 +485,10 @@ private fun SignedInShell(
                                 activeTab = MainTab.ACCOUNT
                                 startUpdateDownloadAndInstall(availUpdate.release)
                             },
-                            onDismiss = { dismissedUpdateTag = availUpdate.release.tagName },
+                            onDismiss = {
+                                dismissedUpdateTag = availUpdate.release.tagName
+                                focusRestoreNonce++
+                            },
                         )
                     }
 
@@ -498,18 +515,21 @@ private fun SignedInShell(
                                     },
                                     onOpenSyncPlayPanel = { showSyncPlayPanel = true },
                                     onJoinGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
+                                    focusRestoreKey = focusRestoreNonce,
                                 )
                             }
                             MainTab.LIBRARY -> {
                                 LibraryScreen(
                                     viewModel = libraryVm,
                                     onOpenItem = { item -> backStack.add(AppRoute.Detail(item.id)) },
+                                    focusRestoreKey = focusRestoreNonce,
                                 )
                             }
                             MainTab.SEARCH -> {
                                 SearchScreen(
                                     viewModel = searchVm,
                                     onOpenItem = { item -> backStack.add(AppRoute.Detail(item.id)) },
+                                    focusRestoreKey = focusRestoreNonce,
                                 )
                             }
                             MainTab.ACCOUNT -> {
@@ -525,6 +545,7 @@ private fun SignedInShell(
                                     onRefreshHome = { homeVm.refresh() },
                                     onOpenSyncPlay = { showSyncPlayPanel = true },
                                     onSignOut = onSignOut,
+                                    focusRestoreKey = focusRestoreNonce,
                                 )
                             }
                         }
@@ -554,6 +575,7 @@ private fun SignedInShell(
                     },
                     onJoinSyncPlayGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
                     onOpenSyncPlayPanel = { showSyncPlayPanel = true },
+                    focusRestoreKey = focusRestoreNonce,
                 )
             }
 
@@ -856,7 +878,21 @@ private fun AccountSettingsView(
     onRefreshHome: () -> Unit,
     onOpenSyncPlay: () -> Unit,
     onSignOut: () -> Unit,
+    focusRestoreKey: Int = 0,
 ) {
+    val refreshFocus = remember { FocusRequester() }
+    val updateCtaFocus = remember { FocusRequester() }
+    val hasUpdateCta = updateState is ApkUpdateState.UpdateAvailable ||
+        updateState is ApkUpdateState.ReadyToInstall
+
+    RequestInitialFocus(
+        focusRequester = if (hasUpdateCta) updateCtaFocus else refreshFocus,
+        enabled = true,
+        key1 = focusRestoreKey,
+        key2 = hasUpdateCta,
+        key3 = updateState is ApkUpdateState.ReadyToInstall,
+    )
+
     Row(
         modifier = Modifier
             .fillMaxSize()
@@ -903,6 +939,7 @@ private fun AccountSettingsView(
                     variant = TvButtonVariant.Secondary,
                     icon = Icons.Rounded.Refresh,
                     compact = true,
+                    modifier = Modifier.focusRequester(refreshFocus),
                 )
                 TvButton(
                     label = "SyncPlay",
@@ -1007,6 +1044,7 @@ private fun AccountSettingsView(
                         onClick = { onDownloadAndInstall(rel) },
                         variant = TvButtonVariant.Primary,
                         icon = Icons.Rounded.Download,
+                        modifier = Modifier.focusRequester(updateCtaFocus),
                     )
                 }
                 is ApkUpdateState.Downloading -> {
@@ -1060,6 +1098,7 @@ private fun AccountSettingsView(
                         onClick = onInstallReady,
                         variant = TvButtonVariant.Primary,
                         icon = Icons.Rounded.SystemUpdate,
+                        modifier = Modifier.focusRequester(updateCtaFocus),
                     )
                 }
                 is ApkUpdateState.Error -> {
