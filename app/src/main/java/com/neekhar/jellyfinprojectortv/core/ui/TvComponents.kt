@@ -69,6 +69,7 @@ fun TvButton(
     enabled: Boolean = true,
     busy: Boolean = false,
     compact: Boolean = false,
+    contentPadding: PaddingValues? = null,
 ) {
     val containerColor = when (variant) {
         TvButtonVariant.Primary -> TvColors.accent
@@ -99,11 +100,11 @@ fun TvButton(
         TvButtonVariant.Danger -> TvColors.bad
         else -> TvColors.accent
     }
-    val shape = RoundedCornerShape(10.dp)
-    val pad = if (compact) {
-        PaddingValues(horizontal = 14.dp, vertical = 9.dp)
+    val shape = RoundedCornerShape(9.dp)
+    val pad = contentPadding ?: if (compact) {
+        PaddingValues(horizontal = 14.dp, vertical = 8.dp)
     } else {
-        PaddingValues(horizontal = 18.dp, vertical = 12.dp)
+        PaddingValues(horizontal = 18.dp, vertical = 10.dp)
     }
 
     Surface(
@@ -141,36 +142,38 @@ fun TvButton(
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
-        Row(
-            modifier = Modifier.padding(pad),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            val fgColor = TvLocalContentColor.current
-            if (busy) {
-                CircularProgressIndicator(
+        Box(contentAlignment = Alignment.Center) {
+            Row(
+                modifier = Modifier.padding(pad),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                val fgColor = TvLocalContentColor.current
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = fgColor,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                } else if (icon != null) {
+                    TvIcon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = fgColor,
+                        modifier = Modifier.size(if (compact) 16.dp else 18.dp),
+                    )
+                    Spacer(Modifier.width(7.dp))
+                }
+                TvText(
+                    text = label,
                     color = fgColor,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(16.dp),
+                    fontSize = if (compact) 13.5.sp else 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.width(8.dp))
-            } else if (icon != null) {
-                TvIcon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = fgColor,
-                    modifier = Modifier.size(if (compact) 17.dp else 19.dp),
-                )
-                Spacer(Modifier.width(8.dp))
             }
-            TvText(
-                text = label,
-                color = fgColor,
-                fontSize = if (compact) 13.5.sp else 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }
@@ -226,7 +229,7 @@ fun TvNavPill(
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
@@ -311,7 +314,7 @@ fun TvPosterCard(
     val shape = RoundedCornerShape(10.dp)
     Column(
         modifier = modifier.width(width),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Surface(
             onClick = onClick,
@@ -433,7 +436,7 @@ fun TvLandscapeCard(
     val shape = RoundedCornerShape(10.dp)
     Column(
         modifier = modifier.width(width),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Surface(
             onClick = onClick,
@@ -566,14 +569,14 @@ fun TvSectionHeader(
         Text(
             text = title,
             color = TvColors.text,
-            fontSize = 17.sp,
+            fontSize = 15.5.sp,
             fontWeight = FontWeight.SemiBold,
         )
         if (!trailing.isNullOrBlank()) {
             Text(
                 text = trailing,
                 color = TvColors.textFaint,
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
             )
         }
     }

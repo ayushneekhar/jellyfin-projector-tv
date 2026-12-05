@@ -10,8 +10,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,8 +37,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronLeft
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
@@ -47,6 +48,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -58,11 +60,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,8 +78,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
-import androidx.tv.material3.Icon as TvIcon
-import androidx.tv.material3.LocalContentColor as TvLocalContentColor
 import androidx.tv.material3.Surface
 import coil3.compose.AsyncImage
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
@@ -97,6 +102,7 @@ private const val HERO_AUTO_ADVANCE_MS = 7_000
 private const val HERO_INTERACTION_COOLDOWN_MS = 1_500L
 private val HERO_INACTIVE_PILL_COLOR = Color(0xFF404040)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
@@ -106,11 +112,13 @@ fun HomeScreen(
     onOpenLibrary: (LibraryView) -> Unit,
     onOpenSyncPlayPanel: () -> Unit,
     onJoinGroup: (String) -> Unit,
+    primaryFocusRequester: FocusRequester = remember { FocusRequester() },
+    topBarFocusRequester: FocusRequester? = null,
+    onScrollStateChanged: (Boolean) -> Unit = {},
     focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val initialFocus = remember { FocusRequester() }
     val retryFocus = remember { FocusRequester() }
     val emptyRefreshFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
@@ -118,6 +126,8 @@ fun HomeScreen(
     var hasClaimedInitialFocus by remember { mutableStateOf(false) }
     var homeContentHasFocus by remember { mutableStateOf(false) }
     var heroHasFocus by remember { mutableStateOf(false) }
+    var playButtonHasFocus by remember { mutableStateOf(false) }
+    var heroFocusTick by remember { mutableIntStateOf(0) }
 
     val heroSlides = state.heroSlides
     val hasAnyRail = heroSlides.isNotEmpty() ||
@@ -225,49 +235,85 @@ fun HomeScreen(
                     listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 100
                 }
             }
+            val isScrolledPastTop by remember(listState) {
+                derivedStateOf {
+                    listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 36
+                }
+            }
             val isNavigatingRails = homeContentHasFocus && !heroHasFocus
 
+            LaunchedEffect(isScrolledPastTop) {
+                onScrollStateChanged(isScrolledPastTop)
+            }
+
             RequestInitialFocus(
-                focusRequester = initialFocus,
+                focusRequester = primaryFocusRequester,
                 enabled = !hasClaimedInitialFocus,
                 key1 = initialTargetKey,
                 isTargetFocused = {
-                    val focused = homeContentHasFocus
+                    val focused = if (initialTargetKey == "hero") playButtonHasFocus else homeContentHasFocus
                     if (focused) hasClaimedInitialFocus = true
                     focused
                 },
             )
             LaunchedEffect(focusRestoreKey) {
                 if (focusRestoreKey > 0) {
-                    initialFocus.requestFocusWithRetry(isTargetFocused = { homeContentHasFocus })
+                    primaryFocusRequester.requestFocusWithRetry(
+                        isTargetFocused = {
+                            if (initialTargetKey == "hero") playButtonHasFocus else homeContentHasFocus
+                        },
+                    )
                 }
             }
-            // Keep Hero cleanly framed at scroll offset 0 when returning Up from rails
-            LaunchedEffect(heroHasFocus) {
+            // Keep Hero 100% framed at (0, 0) whenever any control inside the Hero receives focus
+            LaunchedEffect(
+                heroHasFocus,
+                heroFocusTick,
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+            ) {
                 if (heroHasFocus && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
-                    listState.animateScrollToItem(0)
+                    listState.animateScrollToItem(0, 0)
                 }
             }
 
+            val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
+            val heroSafeBringIntoViewSpec = remember(defaultBringIntoViewSpec) {
+                object : BringIntoViewSpec {
+                    override fun calculateScrollDistance(
+                        offset: Float,
+                        size: Float,
+                        containerSize: Float,
+                    ): Float {
+                        if (heroHasFocus) return 0f
+                        return defaultBringIntoViewSpec.calculateScrollDistance(offset, size, containerSize)
+                    }
+                }
+            }
+
+            CompositionLocalProvider(LocalBringIntoViewSpec provides heroSafeBringIntoViewSpec) {
             LazyColumn(
                 state = listState,
                 modifier = modifier
                     .fillMaxSize()
                     .onFocusChanged { homeContentHasFocus = it.hasFocus },
                 contentPadding = PaddingValues(
-                    top = if (heroSlides.isNotEmpty()) 0.dp else 12.dp,
-                    bottom = 48.dp,
+                    top = if (heroSlides.isNotEmpty()) 0.dp else 74.dp,
+                    bottom = 36.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(26.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                // Cinematic Full-Width Hero Carousel
+                // Cinematic Full-Bleed Hero Carousel
                 if (heroSlides.isNotEmpty()) {
                     item(key = "hero_carousel") {
                         HomeHeroCarousel(
                             slides = heroSlides,
                             paused = !isHeroVisibleAtTop || isNavigatingRails,
-                            playButtonFocusRequester = if (initialTargetKey == "hero") initialFocus else null,
+                            playButtonFocusRequester = if (initialTargetKey == "hero") primaryFocusRequester else null,
+                            topBarFocusRequester = topBarFocusRequester,
                             onHeroFocusChanged = { heroHasFocus = it },
+                            onPlayButtonFocusChanged = { playButtonHasFocus = it },
+                            onHeroControlFocused = { heroFocusTick++ },
                             onPlaySlide = { slide -> onPlayItemDirect(slide.item) },
                             onOpenSlideDetails = { slide -> onOpenItem(slide.item) },
                         )
@@ -281,7 +327,7 @@ fun HomeScreen(
                             syncPlayState = syncPlayState,
                             onOpenSyncPlayPanel = onOpenSyncPlayPanel,
                             onJoinGroup = onJoinGroup,
-                            primaryFocusRequester = if (initialTargetKey == "syncplay") initialFocus else null,
+                            primaryFocusRequester = if (initialTargetKey == "syncplay") primaryFocusRequester else null,
                             modifier = Modifier.padding(horizontal = 40.dp),
                         )
                     }
@@ -290,21 +336,22 @@ fun HomeScreen(
                 // Continue Watching
                 if (state.feed.continueWatching.isNotEmpty()) {
                     item(key = "continue_watching") {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             TvSectionHeader(
                                 title = "Continue Watching",
                                 trailing = "Select to resume",
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
                                 itemsIndexed(state.feed.continueWatching, key = { _, it -> "cw_${it.id}" }) { idx, item ->
                                     TvLandscapeCard(
                                         item = item,
+                                        width = 228.dp,
                                         onClick = { onPlayItemDirect(item) },
-                                        focusRequester = if (initialTargetKey == "cw" && idx == 0) initialFocus else null,
+                                        focusRequester = if (initialTargetKey == "cw" && idx == 0) primaryFocusRequester else null,
                                     )
                                 }
                             }
@@ -315,20 +362,21 @@ fun HomeScreen(
                 // Next Up
                 if (state.feed.nextUp.isNotEmpty()) {
                     item(key = "next_up") {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             TvSectionHeader(
                                 title = "Next Up",
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
                                 itemsIndexed(state.feed.nextUp, key = { _, it -> "nu_${it.id}" }) { idx, item ->
                                     TvLandscapeCard(
                                         item = item,
+                                        width = 228.dp,
                                         onClick = { onPlayItemDirect(item) },
-                                        focusRequester = if (initialTargetKey == "nu" && idx == 0) initialFocus else null,
+                                        focusRequester = if (initialTargetKey == "nu" && idx == 0) primaryFocusRequester else null,
                                     )
                                 }
                             }
@@ -339,20 +387,21 @@ fun HomeScreen(
                 // Recently Added
                 if (state.feed.recentlyAdded.isNotEmpty()) {
                     item(key = "recently_added") {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             TvSectionHeader(
                                 title = "Recently Added",
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
                                 itemsIndexed(state.feed.recentlyAdded, key = { _, it -> "ra_${it.id}" }) { idx, item ->
                                     TvPosterCard(
                                         item = item,
+                                        width = 132.dp,
                                         onClick = { onOpenItem(item) },
-                                        focusRequester = if (initialTargetKey == "ra" && idx == 0) initialFocus else null,
+                                        focusRequester = if (initialTargetKey == "ra" && idx == 0) primaryFocusRequester else null,
                                     )
                                 }
                             }
@@ -363,26 +412,27 @@ fun HomeScreen(
                 // Libraries quick row
                 if (state.feed.libraries.isNotEmpty()) {
                     item(key = "libraries") {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             TvSectionHeader(
                                 title = "Libraries",
                                 modifier = Modifier.padding(horizontal = 40.dp),
                             )
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 40.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
                                 itemsIndexed(state.feed.libraries, key = { _, it -> "lib_${it.id}" }) { idx, lib ->
                                     LibraryTile(
                                         library = lib,
                                         onClick = { onOpenLibrary(lib) },
-                                        focusRequester = if (initialTargetKey == "lib" && idx == 0) initialFocus else null,
+                                        focusRequester = if (initialTargetKey == "lib" && idx == 0) primaryFocusRequester else null,
                                     )
                                 }
                             }
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -393,7 +443,10 @@ private fun HomeHeroCarousel(
     slides: List<HeroSlide>,
     paused: Boolean,
     playButtonFocusRequester: FocusRequester?,
+    topBarFocusRequester: FocusRequester?,
     onHeroFocusChanged: (Boolean) -> Unit,
+    onPlayButtonFocusChanged: (Boolean) -> Unit,
+    onHeroControlFocused: () -> Unit,
     onPlaySlide: (HeroSlide) -> Unit,
     onOpenSlideDetails: (HeroSlide) -> Unit,
     modifier: Modifier = Modifier,
@@ -458,7 +511,7 @@ private fun HomeHeroCarousel(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(316.dp)
+            .height(320.dp)
             .background(TvColors.bg)
             .onFocusChanged { onHeroFocusChanged(it.hasFocus) },
     ) {
@@ -491,25 +544,24 @@ private fun HomeHeroCarousel(
                 ),
         )
 
-        // Top & bottom dark readability scrims melting cleanly into #000000 canvas
+        // Bottom dark readability scrim melting cleanly into #000000 canvas (top scrim is provided by overlaid Top Bar)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        0.0f to TvColors.bg.copy(alpha = 0.42f),
-                        0.20f to Color.Transparent,
-                        0.72f to TvColors.bg.copy(alpha = 0.78f),
+                        0.0f to Color.Transparent,
+                        0.62f to TvColors.bg.copy(alpha = 0.74f),
                         1.0f to TvColors.bg,
                     ),
                 ),
         )
 
-        // Foreground content column
+        // Foreground content column (top padding clears the overlaid translucent Top Bar)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 40.dp, end = 40.dp, top = 22.dp, bottom = 14.dp),
+                .padding(start = 40.dp, end = 40.dp, top = 66.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             // Animated slide metadata & typography (kept separate from action row so focus never drops)
@@ -526,34 +578,33 @@ private fun HomeHeroCarousel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 600.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .widthIn(max = 580.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Context eyebrow badge + episode subtitle if any
+                    // Compact restrained uppercase eyebrow label + optional episode/tagline subtitle
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(TvColors.accentSoft)
-                                .border(1.dp, TvColors.accent.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 9.dp, vertical = 3.dp),
-                        ) {
-                            Text(
-                                text = slide.badgeLabel.uppercase(Locale.US),
-                                color = TvColors.accent,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.6.sp,
-                            )
-                        }
+                        Text(
+                            text = slide.badgeLabel.uppercase(Locale.US),
+                            color = TvColors.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.1.sp,
+                            maxLines = 1,
+                        )
                         slide.subtitle?.let { sub ->
+                            Text(
+                                text = "·",
+                                color = TvColors.textFaint,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                             Text(
                                 text = sub,
                                 color = TvColors.textDim,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -570,19 +621,19 @@ private fun HomeHeroCarousel(
                             alignment = Alignment.CenterStart,
                             onError = { logoFailed = true },
                             modifier = Modifier
-                                .heightIn(max = 58.dp)
-                                .widthIn(max = 360.dp),
+                                .heightIn(max = 52.dp)
+                                .widthIn(max = 340.dp),
                         )
                     } else {
                         Text(
                             text = slide.title,
                             color = TvColors.text,
-                            fontSize = 30.sp,
+                            fontSize = 28.sp,
                             fontWeight = FontWeight.SemiBold,
-                            lineHeight = 35.sp,
+                            lineHeight = 33.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 580.dp),
+                            modifier = Modifier.widthIn(max = 560.dp),
                         )
                     }
 
@@ -600,7 +651,7 @@ private fun HomeHeroCarousel(
                             Text(
                                 text = basicMeta.joinToString(" · "),
                                 color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                             )
                         }
                         slide.officialRating?.let { rating ->
@@ -618,7 +669,7 @@ private fun HomeHeroCarousel(
                             Text(
                                 text = slide.genres.joinToString(" · "),
                                 color = TvColors.textDim,
-                                fontSize = 13.sp,
+                                fontSize = 12.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -630,11 +681,11 @@ private fun HomeHeroCarousel(
                         Text(
                             text = slide.overview,
                             color = TvColors.text.copy(alpha = 0.82f),
-                            fontSize = 13.5.sp,
-                            lineHeight = 19.sp,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 560.dp),
+                            modifier = Modifier.widthIn(max = 540.dp),
                         )
                     }
 
@@ -643,7 +694,7 @@ private fun HomeHeroCarousel(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.widthIn(max = 320.dp),
+                            modifier = Modifier.widthIn(max = 300.dp),
                         ) {
                             Box(
                                 modifier = Modifier
@@ -672,101 +723,127 @@ private fun HomeHeroCarousel(
                 }
             }
 
-            // Stable Action Row + Bottom Animated Progress Indicator Pills
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val playLabel = when {
-                    activeSlide.resumePositionMs > 0L && activeSlide.item.isPlayable ->
-                        "Resume (${Formatters.formatDurationMs(activeSlide.resumePositionMs)})"
-                    else -> "Play"
-                }
+            // Stable Action Row (Netflix-style D-pad Left on Play -> prev slide, Right on Details -> next slide)
+            val playLabel = when {
+                activeSlide.resumePositionMs > 0L && activeSlide.item.isPlayable ->
+                    "Resume (${Formatters.formatDurationMs(activeSlide.resumePositionMs)})"
+                else -> "Play"
+            }
+            val upFocusModifier = if (topBarFocusRequester != null) {
+                Modifier.focusProperties { up = topBarFocusRequester }
+            } else {
+                Modifier
+            }
+            val heroButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp)
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        TvButton(
-                            label = playLabel,
-                            onClick = { onPlaySlide(activeSlide) },
-                            variant = TvButtonVariant.Primary,
-                            icon = Icons.Rounded.PlayArrow,
-                            modifier = Modifier
-                                .then(
-                                    if (playButtonFocusRequester != null) {
-                                        Modifier.focusRequester(playButtonFocusRequester)
-                                    } else {
-                                        Modifier
-                                    },
-                                )
-                                .onFocusChanged { if (it.isFocused) onButtonFocused() },
-                        )
-                        TvButton(
-                            label = "Details",
-                            onClick = { onOpenSlideDetails(activeSlide) },
-                            variant = TvButtonVariant.Secondary,
-                            icon = Icons.Rounded.Info,
-                            modifier = Modifier.onFocusChanged { if (it.isFocused) onButtonFocused() },
-                        )
-
-                        if (slides.size > 1) {
-                            Spacer(Modifier.width(4.dp))
-                            HeroSlideNavButton(
-                                icon = Icons.Rounded.ChevronLeft,
-                                contentDescription = "Previous slide",
-                                onClick = goPrevSlide,
-                                onFocused = onButtonFocused,
+                    TvButton(
+                        label = playLabel,
+                        onClick = { onPlaySlide(activeSlide) },
+                        variant = TvButtonVariant.Primary,
+                        icon = Icons.Rounded.PlayArrow,
+                        contentPadding = heroButtonPadding,
+                        modifier = Modifier
+                            .height(38.dp)
+                            .then(
+                                if (playButtonFocusRequester != null) {
+                                    Modifier.focusRequester(playButtonFocusRequester)
+                                } else {
+                                    Modifier
+                                },
                             )
-                            HeroSlideNavButton(
-                                icon = Icons.Rounded.ChevronRight,
-                                contentDescription = "Next slide",
-                                onClick = goNextSlide,
-                                onFocused = onButtonFocused,
-                            )
-                        }
-                    }
-
-                    // Animated Progress Indicator Pills (PC Control Watch Hero Carousel style)
-                    if (slides.size > 1) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            slides.forEachIndexed { idx, _ ->
-                                val isActive = idx == safeIndex
-                                val pillWidth by animateDpAsState(
-                                    targetValue = if (isActive) 44.dp else 20.dp,
-                                    animationSpec = tween(durationMillis = 280),
-                                    label = "heroPillWidth",
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .width(pillWidth)
-                                        .height(4.dp)
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(HERO_INACTIVE_PILL_COLOR),
-                                ) {
-                                    if (isActive) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                                                .fillMaxHeight()
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(TvColors.accent),
-                                        )
+                            .then(upFocusModifier)
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (slides.size > 1 && keyEvent.key == Key.DirectionLeft) {
+                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
+                                        goPrevSlide()
                                     }
+                                    true
+                                } else {
+                                    false
                                 }
                             }
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "${safeIndex + 1}/${slides.size}",
-                                color = TvColors.textFaint,
-                                style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                            .onFocusChanged {
+                                onPlayButtonFocusChanged(it.isFocused)
+                                if (it.isFocused) {
+                                    onButtonFocused()
+                                    onHeroControlFocused()
+                                }
+                            },
+                    )
+                    TvButton(
+                        label = "Details",
+                        onClick = { onOpenSlideDetails(activeSlide) },
+                        variant = TvButtonVariant.Secondary,
+                        icon = Icons.Rounded.Info,
+                        contentPadding = heroButtonPadding,
+                        modifier = Modifier
+                            .height(38.dp)
+                            .then(upFocusModifier)
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (slides.size > 1 && keyEvent.key == Key.DirectionRight) {
+                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
+                                        goNextSlide()
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            .onFocusChanged {
+                                if (it.isFocused) {
+                                    onButtonFocused()
+                                    onHeroControlFocused()
+                                }
+                            },
+                    )
+                }
+
+                // Animated Progress Indicator Pills (PC Control Watch Hero Carousel style)
+                if (slides.size > 1) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        slides.forEachIndexed { idx, _ ->
+                            val isActive = idx == safeIndex
+                            val pillWidth by animateDpAsState(
+                                targetValue = if (isActive) 40.dp else 18.dp,
+                                animationSpec = tween(durationMillis = 280),
+                                label = "heroPillWidth",
                             )
+                            Box(
+                                modifier = Modifier
+                                    .width(pillWidth)
+                                    .height(3.5.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(HERO_INACTIVE_PILL_COLOR),
+                            ) {
+                                if (isActive) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(progress.value.coerceIn(0f, 1f))
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(TvColors.accent),
+                                    )
+                                }
+                            }
                         }
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "${safeIndex + 1}/${slides.size}",
+                            color = TvColors.textFaint,
+                            style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                        )
                     }
                 }
             }
@@ -795,46 +872,6 @@ private fun HeroMetaPill(
             style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
             maxLines = 1,
         )
-    }
-}
-
-@Composable
-private fun HeroSlideNavButton(
-    icon: ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit,
-    onFocused: () -> Unit,
-) {
-    val shape = CircleShape
-    Surface(
-        onClick = onClick,
-        modifier = Modifier
-            .size(38.dp)
-            .onFocusChanged { if (it.isFocused) onFocused() },
-        shape = ClickableSurfaceDefaults.shape(shape = shape),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = TvColors.surfaceRaised.copy(alpha = 0.85f),
-            contentColor = TvColors.textDim,
-            focusedContainerColor = TvColors.surfaceFocused,
-            focusedContentColor = TvColors.text,
-        ),
-        border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-            focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
-        ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center,
-        ) {
-            TvIcon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = TvLocalContentColor.current,
-                modifier = Modifier.size(20.dp),
-            )
-        }
     }
 }
 
@@ -984,8 +1021,8 @@ private fun LibraryTile(
     Surface(
         onClick = onClick,
         modifier = Modifier
-            .width(200.dp)
-            .height(82.dp)
+            .width(190.dp)
+            .height(74.dp)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = shape),
         colors = ClickableSurfaceDefaults.colors(

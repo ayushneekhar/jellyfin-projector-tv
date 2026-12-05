@@ -4,6 +4,8 @@ import android.content.Context
 import android.media.AudioManager
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
@@ -50,6 +52,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -206,11 +210,20 @@ private fun SignedInShell(
 
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.Main) }
     var activeTab by remember { mutableStateOf(MainTab.HOME) }
+    var isHomeScrolled by remember { mutableStateOf(false) }
     var showSyncPlayPanel by remember { mutableStateOf(false) }
     var wasSyncPlayPanelOpen by remember { mutableStateOf(false) }
     var focusRestoreNonce by remember { mutableIntStateOf(0) }
     var globalToast by remember { mutableStateOf<String?>(null) }
     var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
+    val topBarHomeFocusRequester = remember { FocusRequester() }
+    val homePrimaryFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(activeTab) {
+        if (activeTab != MainTab.HOME) {
+            isHomeScrolled = false
+        }
+    }
 
     LaunchedEffect(showSyncPlayPanel) {
         if (wasSyncPlayPanelOpen && !showSyncPlayPanel) {
@@ -464,103 +477,157 @@ private fun SignedInShell(
         ) {
         when (currentRoute) {
             is AppRoute.Main -> {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    TopNavigationBar(
-                        activeTab = activeTab,
-                        syncPlayState = syncPlayState,
-                        username = session.username,
-                        hasUpdateBadge = hasPendingUpdate,
-                        onSelectTab = { tab -> activeTab = tab },
-                        onOpenSyncPlay = { showSyncPlayPanel = true },
-                    )
+                val availUpdate = updateState as? ApkUpdateState.UpdateAvailable
+                val showUpdateBanner = availUpdate != null &&
+                    dismissedUpdateTag != availUpdate.release.tagName &&
+                    activeTab != MainTab.ACCOUNT
+                val hasHomeContent = homeState.heroSlides.isNotEmpty() ||
+                    homeState.feed.continueWatching.isNotEmpty() ||
+                    homeState.feed.nextUp.isNotEmpty() ||
+                    homeState.feed.recentlyAdded.isNotEmpty() ||
+                    homeState.feed.libraries.isNotEmpty() ||
+                    syncPlayState.joined ||
+                    syncPlayState.openGroups.isNotEmpty()
 
-                    // Subtle update banner when a newer GitHub release is detected on launch
-                    val availUpdate = updateState as? ApkUpdateState.UpdateAvailable
-                    if (availUpdate != null &&
-                        dismissedUpdateTag != availUpdate.release.tagName &&
-                        activeTab != MainTab.ACCOUNT
-                    ) {
-                        UpdatePromptBanner(
-                            release = availUpdate.release,
-                            onInstallNow = {
-                                activeTab = MainTab.ACCOUNT
-                                startUpdateDownloadAndInstall(availUpdate.release)
+                if (activeTab == MainTab.HOME) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        HomeScreen(
+                            viewModel = homeVm,
+                            syncPlayState = syncPlayState,
+                            onOpenItem = { item ->
+                                backStack.add(AppRoute.Detail(item.id))
                             },
-                            onDismiss = {
-                                dismissedUpdateTag = availUpdate.release.tagName
-                                focusRestoreNonce++
-                            },
-                        )
-                    }
-
-                    Box(modifier = Modifier.weight(1f)) {
-                        when (activeTab) {
-                            MainTab.HOME -> {
-                                HomeScreen(
-                                    viewModel = homeVm,
-                                    syncPlayState = syncPlayState,
-                                    onOpenItem = { item ->
-                                        backStack.add(AppRoute.Detail(item.id))
-                                    },
-                                    onPlayItemDirect = { item ->
-                                        if (item.isPlayable) {
-                                            val startMs = if (item.played) 0L else Formatters.ticksToMs(item.playbackPositionTicks)
-                                            openPlayer(item, startMs, item.mediaSources.firstOrNull()?.id)
-                                        } else if (item.isSeries) {
-                                            scope.launch {
-                                                val eps = (container.jellyfinApi.getEpisodes(item.id) as? JfResult.Ok)?.data.orEmpty()
-                                                val target = eps.firstOrNull { ep -> ep.playbackPositionTicks > 0L && !ep.played }
-                                                    ?: eps.firstOrNull { ep -> !ep.played }
-                                                    ?: eps.firstOrNull()
-                                                if (target != null) {
-                                                    val startMs = if (target.played) 0L else Formatters.ticksToMs(target.playbackPositionTicks)
-                                                    openPlayer(target, startMs, target.mediaSources.firstOrNull()?.id)
-                                                } else {
-                                                    backStack.add(AppRoute.Detail(item.id))
-                                                }
-                                            }
+                            onPlayItemDirect = { item ->
+                                if (item.isPlayable) {
+                                    val startMs = if (item.played) 0L else Formatters.ticksToMs(item.playbackPositionTicks)
+                                    openPlayer(item, startMs, item.mediaSources.firstOrNull()?.id)
+                                } else if (item.isSeries) {
+                                    scope.launch {
+                                        val eps = (container.jellyfinApi.getEpisodes(item.id) as? JfResult.Ok)?.data.orEmpty()
+                                        val target = eps.firstOrNull { ep -> ep.playbackPositionTicks > 0L && !ep.played }
+                                            ?: eps.firstOrNull { ep -> !ep.played }
+                                            ?: eps.firstOrNull()
+                                        if (target != null) {
+                                            val startMs = if (target.played) 0L else Formatters.ticksToMs(target.playbackPositionTicks)
+                                            openPlayer(target, startMs, target.mediaSources.firstOrNull()?.id)
                                         } else {
                                             backStack.add(AppRoute.Detail(item.id))
                                         }
+                                    }
+                                } else {
+                                    backStack.add(AppRoute.Detail(item.id))
+                                }
+                            },
+                            onOpenLibrary = { lib ->
+                                libraryVm.setLibraries(homeState.feed.libraries, selectLibraryId = lib.id)
+                                activeTab = MainTab.LIBRARY
+                            },
+                            onOpenSyncPlayPanel = { showSyncPlayPanel = true },
+                            onJoinGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
+                            primaryFocusRequester = homePrimaryFocusRequester,
+                            topBarFocusRequester = topBarHomeFocusRequester,
+                            onScrollStateChanged = { isHomeScrolled = it },
+                            focusRestoreKey = focusRestoreNonce,
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .fillMaxWidth(),
+                        ) {
+                            TopNavigationBar(
+                                activeTab = activeTab,
+                                syncPlayState = syncPlayState,
+                                username = session.username,
+                                hasUpdateBadge = hasPendingUpdate,
+                                overlayOverHero = homeState.heroSlides.isNotEmpty(),
+                                isScrolled = isHomeScrolled,
+                                homeTabFocusRequester = topBarHomeFocusRequester,
+                                downFocusRequester = if (!showUpdateBanner && hasHomeContent) {
+                                    homePrimaryFocusRequester
+                                } else {
+                                    null
+                                },
+                                onSelectTab = { tab -> activeTab = tab },
+                                onOpenSyncPlay = { showSyncPlayPanel = true },
+                            )
+
+                            if (showUpdateBanner && availUpdate != null) {
+                                UpdatePromptBanner(
+                                    release = availUpdate.release,
+                                    onInstallNow = {
+                                        activeTab = MainTab.ACCOUNT
+                                        startUpdateDownloadAndInstall(availUpdate.release)
                                     },
-                                    onOpenLibrary = { lib ->
-                                        libraryVm.setLibraries(homeState.feed.libraries, selectLibraryId = lib.id)
-                                        activeTab = MainTab.LIBRARY
+                                    onDismiss = {
+                                        dismissedUpdateTag = availUpdate.release.tagName
+                                        focusRestoreNonce++
                                     },
-                                    onOpenSyncPlayPanel = { showSyncPlayPanel = true },
-                                    onJoinGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
-                                    focusRestoreKey = focusRestoreNonce,
                                 )
                             }
-                            MainTab.LIBRARY -> {
-                                LibraryScreen(
-                                    viewModel = libraryVm,
-                                    onOpenItem = { item -> backStack.add(AppRoute.Detail(item.id)) },
-                                    focusRestoreKey = focusRestoreNonce,
-                                )
-                            }
-                            MainTab.SEARCH -> {
-                                SearchScreen(
-                                    viewModel = searchVm,
-                                    onOpenItem = { item -> backStack.add(AppRoute.Detail(item.id)) },
-                                    focusRestoreKey = focusRestoreNonce,
-                                )
-                            }
-                            MainTab.ACCOUNT -> {
-                                AccountSettingsView(
-                                    session = session,
-                                    syncPlayState = syncPlayState,
-                                    updateState = updateState,
-                                    onCheckUpdate = {
-                                        scope.launch { container.apkUpdater.checkForUpdate(silent = false) }
-                                    },
-                                    onDownloadAndInstall = startUpdateDownloadAndInstall,
-                                    onInstallReady = launchReadyInstall,
-                                    onRefreshHome = { homeVm.refresh() },
-                                    onOpenSyncPlay = { showSyncPlayPanel = true },
-                                    onSignOut = onSignOut,
-                                    focusRestoreKey = focusRestoreNonce,
-                                )
+                        }
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        TopNavigationBar(
+                            activeTab = activeTab,
+                            syncPlayState = syncPlayState,
+                            username = session.username,
+                            hasUpdateBadge = hasPendingUpdate,
+                            overlayOverHero = false,
+                            isScrolled = false,
+                            homeTabFocusRequester = topBarHomeFocusRequester,
+                            onSelectTab = { tab -> activeTab = tab },
+                            onOpenSyncPlay = { showSyncPlayPanel = true },
+                        )
+
+                        if (showUpdateBanner && availUpdate != null) {
+                            UpdatePromptBanner(
+                                release = availUpdate.release,
+                                onInstallNow = {
+                                    activeTab = MainTab.ACCOUNT
+                                    startUpdateDownloadAndInstall(availUpdate.release)
+                                },
+                                onDismiss = {
+                                    dismissedUpdateTag = availUpdate.release.tagName
+                                    focusRestoreNonce++
+                                },
+                            )
+                        }
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            when (activeTab) {
+                                MainTab.HOME -> Unit
+                                MainTab.LIBRARY -> {
+                                    LibraryScreen(
+                                        viewModel = libraryVm,
+                                        onOpenItem = { item -> backStack.add(AppRoute.Detail(item.id)) },
+                                        focusRestoreKey = focusRestoreNonce,
+                                    )
+                                }
+                                MainTab.SEARCH -> {
+                                    SearchScreen(
+                                        viewModel = searchVm,
+                                        onOpenItem = { item -> backStack.add(AppRoute.Detail(item.id)) },
+                                        focusRestoreKey = focusRestoreNonce,
+                                    )
+                                }
+                                MainTab.ACCOUNT -> {
+                                    AccountSettingsView(
+                                        session = session,
+                                        syncPlayState = syncPlayState,
+                                        updateState = updateState,
+                                        onCheckUpdate = {
+                                            scope.launch { container.apkUpdater.checkForUpdate(silent = false) }
+                                        },
+                                        onDownloadAndInstall = startUpdateDownloadAndInstall,
+                                        onInstallReady = launchReadyInstall,
+                                        onRefreshHome = { homeVm.refresh() },
+                                        onOpenSyncPlay = { showSyncPlayPanel = true },
+                                        onSignOut = onSignOut,
+                                        focusRestoreKey = focusRestoreNonce,
+                                    )
+                                }
                             }
                         }
                     }
@@ -801,59 +868,79 @@ private fun TopNavigationBar(
     syncPlayState: SyncPlayUiState,
     username: String,
     hasUpdateBadge: Boolean,
+    overlayOverHero: Boolean,
+    isScrolled: Boolean,
+    homeTabFocusRequester: FocusRequester? = null,
+    downFocusRequester: FocusRequester? = null,
     onSelectTab: (MainTab) -> Unit,
     onOpenSyncPlay: () -> Unit,
 ) {
+    val scrollFraction by animateFloatAsState(
+        targetValue = if (overlayOverHero && isScrolled) 1f else 0f,
+        animationSpec = tween(durationMillis = 220),
+        label = "topBarScrimFraction",
+    )
+    val barBackgroundModifier = if (overlayOverHero) {
+        val topAlpha = 0.80f + (0.88f - 0.80f) * scrollFraction
+        val midAlpha = 0.34f + (0.88f - 0.34f) * scrollFraction
+        val bottomAlpha = 0.0f + (0.88f - 0.0f) * scrollFraction
+        Modifier.background(
+            Brush.verticalGradient(
+                0.0f to Color.Black.copy(alpha = topAlpha),
+                0.72f to Color.Black.copy(alpha = midAlpha),
+                1.0f to Color.Black.copy(alpha = bottomAlpha),
+            ),
+        )
+    } else {
+        Modifier.background(TvColors.bg)
+    }
+    val pillDownModifier = if (downFocusRequester != null) {
+        Modifier.focusProperties { down = downFocusRequester }
+    } else {
+        Modifier
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(TvColors.bg)
-            .padding(horizontal = 40.dp, vertical = 18.dp),
+            .then(barBackgroundModifier)
+            .padding(horizontal = 40.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(TvColors.accent),
-                )
-                Text(
-                    text = "Jellyfin TV",
-                    color = TvColors.text,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TvNavPill(
-                    label = "Home",
-                    selected = activeTab == MainTab.HOME,
-                    icon = Icons.Rounded.Home,
-                    onClick = { onSelectTab(MainTab.HOME) },
-                )
-                TvNavPill(
-                    label = "Library",
-                    selected = activeTab == MainTab.LIBRARY,
-                    icon = Icons.Rounded.VideoLibrary,
-                    onClick = { onSelectTab(MainTab.LIBRARY) },
-                )
-                TvNavPill(
-                    label = "Search",
-                    selected = activeTab == MainTab.SEARCH,
-                    icon = Icons.Rounded.Search,
-                    onClick = { onSelectTab(MainTab.SEARCH) },
-                )
-            }
+            TvNavPill(
+                label = "Home",
+                selected = activeTab == MainTab.HOME,
+                icon = Icons.Rounded.Home,
+                onClick = { onSelectTab(MainTab.HOME) },
+                modifier = Modifier
+                    .then(
+                        if (homeTabFocusRequester != null) {
+                            Modifier.focusRequester(homeTabFocusRequester)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .then(pillDownModifier),
+            )
+            TvNavPill(
+                label = "Library",
+                selected = activeTab == MainTab.LIBRARY,
+                icon = Icons.Rounded.VideoLibrary,
+                onClick = { onSelectTab(MainTab.LIBRARY) },
+                modifier = pillDownModifier,
+            )
+            TvNavPill(
+                label = "Search",
+                selected = activeTab == MainTab.SEARCH,
+                icon = Icons.Rounded.Search,
+                onClick = { onSelectTab(MainTab.SEARCH) },
+                modifier = pillDownModifier,
+            )
         }
 
         Row(
@@ -870,6 +957,7 @@ private fun TopNavigationBar(
                 badgeCount = if (!syncPlayState.joined) syncPlayState.openGroups.size else 0,
                 highlightAccent = syncPlayState.joined || syncPlayState.openGroups.isNotEmpty(),
                 onClick = onOpenSyncPlay,
+                modifier = pillDownModifier,
             )
             TvNavPill(
                 label = username.ifBlank { "Account" },
@@ -878,6 +966,7 @@ private fun TopNavigationBar(
                 badgeCount = if (hasUpdateBadge) 1 else 0,
                 highlightAccent = hasUpdateBadge && activeTab != MainTab.ACCOUNT,
                 onClick = { onSelectTab(MainTab.ACCOUNT) },
+                modifier = pillDownModifier,
             )
         }
     }
