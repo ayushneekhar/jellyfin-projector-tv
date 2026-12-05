@@ -172,11 +172,12 @@ class SyncPlayClient(
                         currentConnectedSignal?.complete(true)
                         startKeepAliveLocked(webSocket)
                     }
-                    // Register session capabilities so Jellyfin dispatches SyncPlay WS events cleanly
+                    // Register session capabilities before emitting Connected so Jellyfin dispatches
+                    // SyncPlay & remote-control WS events and accepts re-reported playback state cleanly.
                     scope.launch(Dispatchers.IO) {
                         runCatching { jellyfinApi.reportCapabilities() }
+                        _wsEvents.tryEmit(SyncPlayWsEvent.Connected(isReconnect = isReconnect))
                     }
-                    _wsEvents.tryEmit(SyncPlayWsEvent.Connected(isReconnect = isReconnect))
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -245,7 +246,8 @@ class SyncPlayClient(
             while (isActive && wsConnected) {
                 delay(keepAliveIntervalMs)
                 if (!wsConnected) break
-                runCatching { webSocket.send("""{"MessageType":"KeepAlive"}""") }
+                val sent = runCatching { webSocket.send("""{"MessageType":"KeepAlive"}""") }.getOrDefault(false)
+                if (!sent) break
             }
         }
     }

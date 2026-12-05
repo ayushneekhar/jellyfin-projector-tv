@@ -95,6 +95,76 @@ internal fun canReportVolumeChange(
     stopReportedForSessionId != playSessionId &&
     !isEnded
 
+internal enum class PeriodicProgressAction {
+    NONE,
+    REPORT_PLAYING,
+    REPORT_PAUSED_HEARTBEAT,
+}
+
+internal const val PLAYING_PROGRESS_INTERVAL_MS: Long = 10_000L
+internal const val PAUSED_PROGRESS_INTERVAL_MS: Long = 30_000L
+
+/**
+ * Returns true when the player has an active, started, non-ended, non-stopped Jellyfin playback
+ * session whose position can be safely persisted (both while playing and while paused).
+ */
+internal fun canReportActivePlaybackSession(
+    loading: Boolean,
+    hasItem: Boolean,
+    hasError: Boolean,
+    playSessionId: String,
+    stopReportedForSessionId: String,
+    isEnded: Boolean,
+    canPersistPosition: Boolean,
+    startedReported: Boolean,
+): Boolean = !loading &&
+    hasItem &&
+    !hasError &&
+    !isEnded &&
+    playSessionId.isNotBlank() &&
+    stopReportedForSessionId != playSessionId &&
+    canPersistPosition &&
+    startedReported
+
+/**
+ * Decides whether a periodic `/Sessions/Playing/Progress` report should be emitted on the
+ * current scheduler tick. Keeps Jellyfin's `/Sessions` `NowPlayingItem` alive while paused
+ * by sending `"timeupdate"` heartbeats with `isPaused = true` every [pausedIntervalMs]
+ * (well below Jellyfin's ~5-minute inactive playback cleanup window).
+ */
+internal fun resolvePeriodicProgressAction(
+    loading: Boolean,
+    hasItem: Boolean,
+    hasError: Boolean,
+    playSessionId: String,
+    stopReportedForSessionId: String,
+    isEnded: Boolean,
+    isPlaying: Boolean,
+    canPersistPosition: Boolean,
+    startedReported: Boolean,
+    elapsedSinceLastReportMs: Long,
+    playingIntervalMs: Long = PLAYING_PROGRESS_INTERVAL_MS,
+    pausedIntervalMs: Long = PAUSED_PROGRESS_INTERVAL_MS,
+): PeriodicProgressAction {
+    if (loading || !hasItem || hasError || isEnded) return PeriodicProgressAction.NONE
+    if (playSessionId.isBlank() || stopReportedForSessionId == playSessionId) return PeriodicProgressAction.NONE
+    if (!canPersistPosition) return PeriodicProgressAction.NONE
+
+    return if (isPlaying) {
+        if (elapsedSinceLastReportMs >= playingIntervalMs) {
+            PeriodicProgressAction.REPORT_PLAYING
+        } else {
+            PeriodicProgressAction.NONE
+        }
+    } else {
+        if (startedReported && elapsedSinceLastReportMs >= pausedIntervalMs) {
+            PeriodicProgressAction.REPORT_PAUSED_HEARTBEAT
+        } else {
+            PeriodicProgressAction.NONE
+        }
+    }
+}
+
 internal class VolumeChangeDebouncer(
     private val scope: CoroutineScope,
     private val debounceMs: Long = VOLUME_CHANGE_DEBOUNCE_MS,
@@ -304,6 +374,9 @@ class PlayerViewModel(
     private var hasStartedOrSeeked = false
     private var stopReportedForSessionId: String = ""
 
+    @Volatile
+    private var lastProgressReportMonoMs: Long = 0L
+
     private val volumeDebouncer = VolumeChangeDebouncer(
         scope = viewModelScope,
         onReport = { audio -> sendVolumeChangeNow(audio) },
@@ -314,7 +387,8 @@ class PlayerViewModel(
 
     companion object {
         private val reportingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private const val PROGRESS_INTERVAL_MS = 10_000L
+        private const val PROGRESS_TICK_MS = 5_000L
+        private fun nowMonoMs(): Long = System.nanoTime() / 1_000_000L
         private val IMAGE_SUBTITLE_CODECS = setOf(
             "pgssub",
             "hdmv_pgs_subtitle",
@@ -383,6 +457,11 @@ class PlayerViewModel(
                 )
             }
         }
+        viewModelScope.launch {
+            syncPlayManager.wsReconnected.collect {
+                reReportPlaybackStateOnReconnect()
+            }
+        }
         loadItem(
             itemId = initialItemId,
             overrideStartMs = initialStartPositionMs.takeIf { it >= 0L },
@@ -433,6 +512,7 @@ class PlayerViewModel(
         pendingInitialSeekMs = 0L
         hasStartedOrSeeked = false
         stopReportedForSessionId = ""
+        lastProgressReportMonoMs = 0L
         rawVttCache.clear()
 
         loadJob = viewModelScope.launch {
@@ -1153,14 +1233,25 @@ class PlayerViewModel(
         }
 
         val updated = _uiState.value
-        if (!startedReported && isPlaying && canPersistPosition(updated)) {
+        if (isPlaying && !isEnded &&
+            updated.playSessionId.isNotBlank() &&
+            stopReportedForSessionId == updated.playSessionId
+        ) {
+            stopReportedForSessionId = ""
+            startedReported = false
+        }
+
+        val justReportedStart = if (!startedReported && isPlaying && canPersistPosition(updated)) {
             startedReported = true
             sendStartNow(updated)
+            true
+        } else {
+            false
         }
 
         if (prev.isPlaying && !isPlaying && !isEnded && canPersistPosition(updated)) {
             sendProgressNow(eventName = "pause", isPaused = true)
-        } else if (!prev.isPlaying && isPlaying && startedReported && canPersistPosition(updated)) {
+        } else if (!justReportedStart && !prev.isPlaying && isPlaying && startedReported && canPersistPosition(updated)) {
             sendProgressNow(eventName = "unpause", isPaused = false)
         }
 
@@ -1189,11 +1280,64 @@ class PlayerViewModel(
         progressJob?.cancel()
         progressJob = viewModelScope.launch {
             while (true) {
-                delay(PROGRESS_INTERVAL_MS)
+                delay(PROGRESS_TICK_MS)
                 val st = _uiState.value
-                if (st.isPlaying && canPersistPosition(st)) {
-                    sendProgressNow(eventName = "timeupdate", isPaused = false)
+                val now = nowMonoMs()
+                val elapsed = if (lastProgressReportMonoMs > 0L) {
+                    (now - lastProgressReportMonoMs).coerceAtLeast(0L)
+                } else {
+                    Long.MAX_VALUE
                 }
+                when (
+                    resolvePeriodicProgressAction(
+                        loading = st.loading,
+                        hasItem = st.item != null,
+                        hasError = !st.error.isNullOrBlank(),
+                        playSessionId = st.playSessionId,
+                        stopReportedForSessionId = stopReportedForSessionId,
+                        isEnded = st.isEnded,
+                        isPlaying = st.isPlaying,
+                        canPersistPosition = canPersistPosition(st),
+                        startedReported = startedReported,
+                        elapsedSinceLastReportMs = elapsed,
+                    )
+                ) {
+                    PeriodicProgressAction.REPORT_PLAYING -> {
+                        sendProgressNow(eventName = "timeupdate", isPaused = false)
+                    }
+                    PeriodicProgressAction.REPORT_PAUSED_HEARTBEAT -> {
+                        sendProgressNow(eventName = "timeupdate", isPaused = true)
+                    }
+                    PeriodicProgressAction.NONE -> Unit
+                }
+            }
+        }
+    }
+
+    private fun reReportPlaybackStateOnReconnect() {
+        val st = _uiState.value
+        val item = st.item ?: return
+        if (!canReportActivePlaybackSession(
+                loading = st.loading,
+                hasItem = true,
+                hasError = !st.error.isNullOrBlank(),
+                playSessionId = st.playSessionId,
+                stopReportedForSessionId = stopReportedForSessionId,
+                isEnded = st.isEnded,
+                canPersistPosition = canPersistPosition(st),
+                startedReported = startedReported,
+            )
+        ) {
+            return
+        }
+        val isPaused = !st.isPlaying
+        val startReq = buildPlaybackStartRequest(st, item, isPaused = isPaused)
+        val progressReq = buildPlaybackProgressRequest(st, item, eventName = "timeupdate", isPaused = isPaused)
+        lastProgressReportMonoMs = nowMonoMs()
+        reportingScope.launch {
+            withContext(NonCancellable) {
+                runCatching { jellyfinApi.reportPlaybackStart(startReq) }
+                runCatching { jellyfinApi.reportPlaybackProgress(progressReq) }
             }
         }
     }
@@ -1205,21 +1349,50 @@ class PlayerViewModel(
         return true
     }
 
+    private fun buildPlaybackStartRequest(
+        st: PlayerUiState,
+        item: MediaItem,
+        isPaused: Boolean = !st.isPlaying,
+    ): JfPlaybackStartRequest = JfPlaybackStartRequest(
+        itemId = item.id,
+        mediaSourceId = item.mediaSourceId,
+        playSessionId = st.playSessionId,
+        positionTicks = Formatters.msToTicks(st.currentPositionMs),
+        isPaused = isPaused,
+        isMuted = volumeDebouncer.lastIsMuted,
+        volumeLevel = volumeDebouncer.lastVolumeLevel,
+        playbackRate = st.playbackRate.toDouble(),
+        playMethod = if (st.isHls) "Transcode" else "DirectPlay",
+        audioStreamIndex = st.selectedAudioIndex,
+        subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
+    )
+
+    private fun buildPlaybackProgressRequest(
+        st: PlayerUiState,
+        item: MediaItem,
+        eventName: String,
+        isPaused: Boolean,
+        isMuted: Boolean = volumeDebouncer.lastIsMuted,
+        volumeLevel: Int? = volumeDebouncer.lastVolumeLevel,
+    ): JfPlaybackProgressRequest = JfPlaybackProgressRequest(
+        itemId = item.id,
+        mediaSourceId = item.mediaSourceId,
+        playSessionId = st.playSessionId,
+        positionTicks = Formatters.msToTicks(st.currentPositionMs),
+        isPaused = isPaused,
+        isMuted = isMuted,
+        volumeLevel = volumeLevel,
+        playbackRate = st.playbackRate.toDouble(),
+        playMethod = if (st.isHls) "Transcode" else "DirectPlay",
+        eventName = eventName,
+        audioStreamIndex = st.selectedAudioIndex,
+        subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
+    )
+
     private fun sendStartNow(st: PlayerUiState) {
         val item = st.item ?: return
-        val req = JfPlaybackStartRequest(
-            itemId = item.id,
-            mediaSourceId = item.mediaSourceId,
-            playSessionId = st.playSessionId,
-            positionTicks = Formatters.msToTicks(st.currentPositionMs),
-            isPaused = !st.isPlaying,
-            isMuted = volumeDebouncer.lastIsMuted,
-            volumeLevel = volumeDebouncer.lastVolumeLevel,
-            playbackRate = st.playbackRate.toDouble(),
-            playMethod = if (st.isHls) "Transcode" else "DirectPlay",
-            audioStreamIndex = st.selectedAudioIndex,
-            subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
-        )
+        val req = buildPlaybackStartRequest(st, item)
+        lastProgressReportMonoMs = nowMonoMs()
         reportingScope.launch {
             withContext(NonCancellable) {
                 runCatching { jellyfinApi.reportPlaybackStart(req) }
@@ -1231,20 +1404,8 @@ class PlayerViewModel(
         val st = _uiState.value
         val item = st.item ?: return
         if (!canPersistPosition(st)) return
-        val req = JfPlaybackProgressRequest(
-            itemId = item.id,
-            mediaSourceId = item.mediaSourceId,
-            playSessionId = st.playSessionId,
-            positionTicks = Formatters.msToTicks(st.currentPositionMs),
-            isPaused = isPaused,
-            isMuted = volumeDebouncer.lastIsMuted,
-            volumeLevel = volumeDebouncer.lastVolumeLevel,
-            playbackRate = st.playbackRate.toDouble(),
-            playMethod = if (st.isHls) "Transcode" else "DirectPlay",
-            eventName = eventName,
-            audioStreamIndex = st.selectedAudioIndex,
-            subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
-        )
+        val req = buildPlaybackProgressRequest(st, item, eventName = eventName, isPaused = isPaused)
+        lastProgressReportMonoMs = nowMonoMs()
         reportingScope.launch {
             withContext(NonCancellable) {
                 runCatching { jellyfinApi.reportPlaybackProgress(req) }
@@ -1265,20 +1426,15 @@ class PlayerViewModel(
         ) {
             return
         }
-        val req = JfPlaybackProgressRequest(
-            itemId = item.id,
-            mediaSourceId = item.mediaSourceId,
-            playSessionId = st.playSessionId,
-            positionTicks = Formatters.msToTicks(st.currentPositionMs),
+        val req = buildPlaybackProgressRequest(
+            st = st,
+            item = item,
+            eventName = "VolumeChange",
             isPaused = !st.isPlaying,
             isMuted = audio.isMuted,
             volumeLevel = audio.volumeLevel,
-            playbackRate = st.playbackRate.toDouble(),
-            playMethod = if (st.isHls) "Transcode" else "DirectPlay",
-            eventName = "VolumeChange",
-            audioStreamIndex = st.selectedAudioIndex,
-            subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
         )
+        lastProgressReportMonoMs = nowMonoMs()
         reportingScope.launch {
             withContext(NonCancellable) {
                 runCatching { jellyfinApi.reportPlaybackProgress(req) }

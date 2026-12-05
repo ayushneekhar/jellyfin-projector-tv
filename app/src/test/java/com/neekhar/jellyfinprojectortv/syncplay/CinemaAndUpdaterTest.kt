@@ -9,11 +9,16 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
 import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
+import com.neekhar.jellyfinprojectortv.ui.player.PAUSED_PROGRESS_INTERVAL_MS
+import com.neekhar.jellyfinprojectortv.ui.player.PLAYING_PROGRESS_INTERVAL_MS
+import com.neekhar.jellyfinprojectortv.ui.player.PeriodicProgressAction
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerBackAction
 import com.neekhar.jellyfinprojectortv.ui.player.PlayerDrawer
 import com.neekhar.jellyfinprojectortv.ui.player.VolumeChangeDebouncer
 import com.neekhar.jellyfinprojectortv.ui.player.WebVttShifter
+import com.neekhar.jellyfinprojectortv.ui.player.canReportActivePlaybackSession
 import com.neekhar.jellyfinprojectortv.ui.player.canReportVolumeChange
+import com.neekhar.jellyfinprojectortv.ui.player.resolvePeriodicProgressAction
 import com.neekhar.jellyfinprojectortv.ui.player.resolvePlayerBackAction
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
@@ -444,6 +449,196 @@ class CinemaAndUpdaterTest {
                 playSessionId = "sess1",
                 stopReportedForSessionId = "",
                 isEnded = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `resolvePeriodicProgressAction sends playing progress every 10s and paused heartbeats every 30s`() {
+        // Playing: waits until PLAYING_PROGRESS_INTERVAL_MS (10s)
+        assertEquals(
+            PeriodicProgressAction.NONE,
+            resolvePeriodicProgressAction(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                isPlaying = true,
+                canPersistPosition = true,
+                startedReported = true,
+                elapsedSinceLastReportMs = PLAYING_PROGRESS_INTERVAL_MS - 1L,
+            ),
+        )
+        assertEquals(
+            PeriodicProgressAction.REPORT_PLAYING,
+            resolvePeriodicProgressAction(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                isPlaying = true,
+                canPersistPosition = true,
+                startedReported = true,
+                elapsedSinceLastReportMs = PLAYING_PROGRESS_INTERVAL_MS,
+            ),
+        )
+
+        // Paused: waits until PAUSED_PROGRESS_INTERVAL_MS (30s), then sends paused heartbeat
+        assertEquals(
+            PeriodicProgressAction.NONE,
+            resolvePeriodicProgressAction(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                isPlaying = false,
+                canPersistPosition = true,
+                startedReported = true,
+                elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS - 1L,
+            ),
+        )
+        assertEquals(
+            PeriodicProgressAction.REPORT_PAUSED_HEARTBEAT,
+            resolvePeriodicProgressAction(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                isPlaying = false,
+                canPersistPosition = true,
+                startedReported = true,
+                elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+        )
+
+        // Paused before playback ever started (e.g. initial load/buffering) does not send heartbeat
+        assertEquals(
+            PeriodicProgressAction.NONE,
+            resolvePeriodicProgressAction(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                isPlaying = false,
+                canPersistPosition = true,
+                startedReported = false,
+                elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS * 2L,
+            ),
+        )
+
+        // Guarded states never emit periodic progress or paused heartbeats
+        val blockedCases = listOf(
+            resolvePeriodicProgressAction(
+                loading = true, hasItem = true, hasError = false, playSessionId = "sess1",
+                stopReportedForSessionId = "", isEnded = false, isPlaying = false,
+                canPersistPosition = true, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+            resolvePeriodicProgressAction(
+                loading = false, hasItem = false, hasError = false, playSessionId = "sess1",
+                stopReportedForSessionId = "", isEnded = false, isPlaying = false,
+                canPersistPosition = true, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+            resolvePeriodicProgressAction(
+                loading = false, hasItem = true, hasError = true, playSessionId = "sess1",
+                stopReportedForSessionId = "", isEnded = false, isPlaying = false,
+                canPersistPosition = true, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+            resolvePeriodicProgressAction(
+                loading = false, hasItem = true, hasError = false, playSessionId = "",
+                stopReportedForSessionId = "", isEnded = false, isPlaying = false,
+                canPersistPosition = true, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+            resolvePeriodicProgressAction(
+                loading = false, hasItem = true, hasError = false, playSessionId = "sess1",
+                stopReportedForSessionId = "sess1", isEnded = false, isPlaying = false,
+                canPersistPosition = true, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+            resolvePeriodicProgressAction(
+                loading = false, hasItem = true, hasError = false, playSessionId = "sess1",
+                stopReportedForSessionId = "", isEnded = true, isPlaying = false,
+                canPersistPosition = true, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+            resolvePeriodicProgressAction(
+                loading = false, hasItem = true, hasError = false, playSessionId = "sess1",
+                stopReportedForSessionId = "", isEnded = false, isPlaying = false,
+                canPersistPosition = false, startedReported = true, elapsedSinceLastReportMs = PAUSED_PROGRESS_INTERVAL_MS,
+            ),
+        )
+        blockedCases.forEach { action ->
+            assertEquals(PeriodicProgressAction.NONE, action)
+        }
+    }
+
+    @Test
+    fun `canReportActivePlaybackSession allows reconnect re-reporting only for active started sessions`() {
+        assertTrue(
+            canReportActivePlaybackSession(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                canPersistPosition = true,
+                startedReported = true,
+            ),
+        )
+        assertFalse(
+            canReportActivePlaybackSession(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                canPersistPosition = true,
+                startedReported = false,
+            ),
+        )
+        assertFalse(
+            canReportActivePlaybackSession(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "sess1",
+                isEnded = false,
+                canPersistPosition = true,
+                startedReported = true,
+            ),
+        )
+        assertFalse(
+            canReportActivePlaybackSession(
+                loading = false,
+                hasItem = true,
+                hasError = true,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = false,
+                canPersistPosition = true,
+                startedReported = true,
+            ),
+        )
+        assertFalse(
+            canReportActivePlaybackSession(
+                loading = false,
+                hasItem = true,
+                hasError = false,
+                playSessionId = "sess1",
+                stopReportedForSessionId = "",
+                isEnded = true,
+                canPersistPosition = true,
+                startedReported = true,
             ),
         )
     }

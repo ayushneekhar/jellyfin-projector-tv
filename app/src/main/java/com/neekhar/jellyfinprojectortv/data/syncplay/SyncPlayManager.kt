@@ -54,6 +54,9 @@ class SyncPlayManager(
     private val _remoteActivitySignals = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     val remoteActivitySignals: SharedFlow<Unit> = _remoteActivitySignals.asSharedFlow()
 
+    private val _wsReconnected = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    val wsReconnected: SharedFlow<Unit> = _wsReconnected.asSharedFlow()
+
     private var wsCollectJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var groupPollJob: Job? = null
@@ -550,6 +553,7 @@ class SyncPlayManager(
         when (event) {
             is SyncPlayWsEvent.Connected -> {
                 _state.update { it.copy(connectionStatus = SyncPlayConnectionStatus.CONNECTED, error = null) }
+                _wsReconnected.tryEmit(Unit)
                 if (event.isReconnect && _state.value.joined) {
                     handleReconnectRecovery()
                 }
