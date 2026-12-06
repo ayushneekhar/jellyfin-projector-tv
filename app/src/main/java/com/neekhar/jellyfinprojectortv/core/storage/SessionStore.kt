@@ -82,6 +82,16 @@ data class PlayerPreferences(
     val audioDelayMs: Long = 0L,
 )
 
+data class PcApiConfig(
+    val baseUrl: String = "",
+    val apiToken: String = "",
+    val cfClientId: String = "",
+    val cfClientSecret: String = "",
+) {
+    val isConfigured: Boolean
+        get() = baseUrl.trim().isNotEmpty()
+}
+
 class SessionStore internal constructor(
     private val dataStore: DataStore<Preferences>,
 ) {
@@ -89,6 +99,10 @@ class SessionStore internal constructor(
 
     @Volatile
     var cachedPlayerPrefs: PlayerPreferences = PlayerPreferences()
+        private set
+
+    @Volatile
+    var cachedPcApiConfig: PcApiConfig = PcApiConfig()
         private set
 
     val sessionFlow: Flow<StoredSession> = dataStore.data.map { prefs ->
@@ -104,6 +118,41 @@ class SessionStore internal constructor(
 
     val playerPrefsFlow: Flow<PlayerPreferences> = dataStore.data.map { prefs ->
         readPlayerPreferences(prefs).also { cachedPlayerPrefs = it }
+    }
+
+    val pcApiConfigFlow: Flow<PcApiConfig> = dataStore.data.map { prefs ->
+        readPcApiConfig(prefs).also { cachedPcApiConfig = it }
+    }
+
+    suspend fun loadPcApiConfig(): PcApiConfig =
+        pcApiConfigFlow.first().also { cachedPcApiConfig = it }
+
+    suspend fun savePcApiConfig(config: PcApiConfig): PcApiConfig {
+        val clean = sanitizePcApiConfig(config)
+        dataStore.edit { store ->
+            if (clean.baseUrl.isBlank()) {
+                store.remove(KEY_PCAPI_URL)
+            } else {
+                store[KEY_PCAPI_URL] = clean.baseUrl
+            }
+            if (clean.apiToken.isBlank()) {
+                store.remove(KEY_PCAPI_TOKEN)
+            } else {
+                store[KEY_PCAPI_TOKEN] = clean.apiToken
+            }
+            if (clean.cfClientId.isBlank()) {
+                store.remove(KEY_PCAPI_CF_ID)
+            } else {
+                store[KEY_PCAPI_CF_ID] = clean.cfClientId
+            }
+            if (clean.cfClientSecret.isBlank()) {
+                store.remove(KEY_PCAPI_CF_SECRET)
+            } else {
+                store[KEY_PCAPI_CF_SECRET] = clean.cfClientSecret
+            }
+        }
+        cachedPcApiConfig = clean
+        return clean
     }
 
     suspend fun loadPlayerPrefs(): PlayerPreferences =
@@ -208,6 +257,27 @@ class SessionStore internal constructor(
         private val KEY_SUB_PREF_FORCED = booleanPreferencesKey("player_sub_pref_forced")
         private val KEY_AUDIO_BOOST_MODE = stringPreferencesKey("player_audio_boost_mode")
         private val KEY_AUDIO_DELAY_MS = longPreferencesKey("player_audio_delay_ms")
+
+        private val KEY_PCAPI_URL = stringPreferencesKey("pc_api_url")
+        private val KEY_PCAPI_TOKEN = stringPreferencesKey("pc_api_token")
+        private val KEY_PCAPI_CF_ID = stringPreferencesKey("pc_api_cf_client_id")
+        private val KEY_PCAPI_CF_SECRET = stringPreferencesKey("pc_api_cf_client_secret")
+
+        internal fun sanitizePcApiConfig(config: PcApiConfig): PcApiConfig = PcApiConfig(
+            baseUrl = config.baseUrl.trim().trimEnd('/'),
+            apiToken = config.apiToken.trim(),
+            cfClientId = config.cfClientId.trim(),
+            cfClientSecret = config.cfClientSecret.trim(),
+        )
+
+        internal fun readPcApiConfig(prefs: Preferences): PcApiConfig = sanitizePcApiConfig(
+            PcApiConfig(
+                baseUrl = prefs[KEY_PCAPI_URL].orEmpty(),
+                apiToken = prefs[KEY_PCAPI_TOKEN].orEmpty(),
+                cfClientId = prefs[KEY_PCAPI_CF_ID].orEmpty(),
+                cfClientSecret = prefs[KEY_PCAPI_CF_SECRET].orEmpty(),
+            ),
+        )
 
         internal fun sanitizePlayerPreferences(prefs: PlayerPreferences): PlayerPreferences =
             prefs.copy(

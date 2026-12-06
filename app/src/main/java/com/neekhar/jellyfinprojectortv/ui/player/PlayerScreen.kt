@@ -118,6 +118,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -663,6 +664,11 @@ fun PlayerScreen(
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
     }
 
+    val useInMemorySubtitleOverlay = state.subtitleOffsetMs != 0L &&
+        state.activeSubtitleCues.isNotEmpty() &&
+        state.selectedSubtitleTrack != null &&
+        !state.selectedSubtitleTrack!!.isBitmapSubtitle
+
     // Load MediaItem whenever streamUrl or streamVersion changes
     var loadedPlaySessionId by remember { mutableStateOf("") }
     LaunchedEffect(state.streamUrl, state.streamVersion) {
@@ -690,7 +696,7 @@ fun PlayerScreen(
                 val effectiveUri = if (state.shiftedSubtitleTrackId == sub.id && !state.shiftedSubtitleUri.isNullOrBlank()) {
                     state.shiftedSubtitleUri!!
                 } else {
-                    sub.deliveryUri
+                    WebVttShifter.withCacheBustQueryParam(sub.deliveryUri, state.subtitleCacheBust)
                 }
                 var flags = 0
                 if (sub.id == state.selectedSubtitleId) flags = flags or C.SELECTION_FLAG_DEFAULT
@@ -714,6 +720,7 @@ fun PlayerScreen(
             player = exoPlayer,
             selectedSubtitleId = state.selectedSubtitleId,
             subtitleTracks = state.subtitleTracks,
+            disableExoText = useInMemorySubtitleOverlay,
         )
         val targetSpeed = if (syncPlayState.joined) syncPlayState.driftSpeed else state.playbackRate
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
@@ -722,11 +729,12 @@ fun PlayerScreen(
     }
 
     // Apply subtitle selection to ExoPlayer
-    LaunchedEffect(state.selectedSubtitleId, state.subtitleTracks, exoTracksVersion) {
+    LaunchedEffect(state.selectedSubtitleId, state.subtitleTracks, exoTracksVersion, useInMemorySubtitleOverlay) {
         applySubtitleSelection(
             player = exoPlayer,
             selectedSubtitleId = state.selectedSubtitleId,
             subtitleTracks = state.subtitleTracks,
+            disableExoText = useInMemorySubtitleOverlay,
         )
     }
 
@@ -1182,6 +1190,73 @@ fun PlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        // Decoupled in-memory SubtitleView overlay for zero-video-reload live subtitle sync
+        if (useInMemorySubtitleOverlay) {
+            var overlaySubtitleView by remember { mutableStateOf<SubtitleView?>(null) }
+            LaunchedEffect(overlaySubtitleView, exoPlayer, state.activeSubtitleCues, state.subtitleOffsetMs) {
+                val subView = overlaySubtitleView ?: return@LaunchedEffect
+                var lastMatched: List<WebVttCue>? = null
+                while (true) {
+                    val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val matched = WebVttShifter.activeCuesAt(
+                        cues = state.activeSubtitleCues,
+                        sourcePositionMs = posMs - state.subtitleOffsetMs,
+                    )
+                    if (matched != lastMatched) {
+                        lastMatched = matched
+                        subView.setCues(
+                            matched.map { cue ->
+                                Cue.Builder().setText(cue.text).build()
+                            },
+                        )
+                    }
+                    delay(60L)
+                }
+            }
+            AndroidView(
+                factory = { ctx ->
+                    SubtitleView(ctx).apply {
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        applySubtitleViewPrefs(
+                            subtitleView = this,
+                            prefs = latestPlayerPrefs.value,
+                            fallbackContainerHeightPx = height,
+                            hudLiftProgress = latestHudLiftProgress.value,
+                            hudClearancePx = latestHudClearancePx.value,
+                        )
+                        addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                            val newHeight = bottom - top
+                            val oldHeight = oldBottom - oldTop
+                            if (newHeight > 0 && newHeight != oldHeight) {
+                                v.post {
+                                    applySubtitleViewPrefs(
+                                        subtitleView = this,
+                                        prefs = latestPlayerPrefs.value,
+                                        fallbackContainerHeightPx = newHeight,
+                                        hudLiftProgress = latestHudLiftProgress.value,
+                                        hudClearancePx = latestHudClearancePx.value,
+                                    )
+                                }
+                            }
+                        }
+                        overlaySubtitleView = this
+                    }
+                },
+                update = { subView ->
+                    overlaySubtitleView = subView
+                    applySubtitleViewPrefs(
+                        subtitleView = subView,
+                        prefs = currentPlayerPrefs,
+                        fallbackContainerHeightPx = subView.height,
+                        hudLiftProgress = hudLiftProgress,
+                        hudClearancePx = hudClearancePx,
+                    )
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         // Buffering / loading spinner
         if (state.loading || state.isBuffering) {
@@ -1811,9 +1886,20 @@ fun PlayerScreen(
                     selectedSubtitleTrack = state.selectedSubtitleTrack,
                     subtitleOffsetMs = state.subtitleOffsetMs,
                     applyingOffset = state.applyingSubtitleOffset,
+                    syncServerConfigured = state.subtitleSyncServerConfigured,
+                    canWriteFile = state.subtitleCanWriteFile,
+                    hasBackup = state.subtitleHasBackup,
+                    autoSyncBusy = state.subtitleAutoSyncBusy,
+                    saveBusy = state.subtitleSaveBusy,
+                    restoreBusy = state.subtitleRestoreBusy,
+                    syncStatusMessage = state.subtitleSyncStatusMessage,
+                    syncError = state.subtitleSyncError,
                     prefs = state.playerPrefs,
                     onAdjustOffset = { viewModel.adjustSubtitleOffset(it) },
                     onResetOffset = { viewModel.resetSubtitleOffset() },
+                    onAutoSync = { viewModel.autoSyncActiveSubtitle() },
+                    onSaveToSrt = { viewModel.saveSubtitleOffsetToSrt() },
+                    onRestoreBackup = { viewModel.restoreSubtitleBackup() },
                     onSelectSize = { viewModel.setSubtitleSizeScale(it) },
                     onSelectBgStyle = { viewModel.setSubtitleBgStyle(it) },
                     onSelectMarginPct = { viewModel.setSubtitleBottomMarginPct(it) },
@@ -2453,10 +2539,11 @@ private fun applySubtitleSelection(
     player: ExoPlayer,
     selectedSubtitleId: String?,
     subtitleTracks: List<PlayerSubtitleTrack>,
+    disableExoText: Boolean = false,
 ) {
     val builder = player.trackSelectionParameters.buildUpon()
     builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
-    if (selectedSubtitleId == null) {
+    if (selectedSubtitleId == null || disableExoText) {
         builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         player.trackSelectionParameters = builder.build()
         return

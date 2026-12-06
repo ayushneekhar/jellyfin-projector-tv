@@ -32,7 +32,10 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Tune
@@ -317,10 +320,9 @@ internal fun AudioSubtitlesOverlay(
                     compact = true,
                 )
                 val styleLabel = if (subtitleOffsetMs != 0L) {
-                    val sign = if (subtitleOffsetMs > 0L) "+" else ""
-                    String.format(Locale.US, "Timing & Style · %s%.2fs", sign, subtitleOffsetMs / 1000.0)
+                    "Sync & Style · ${WebVttShifter.formatOffsetLabel(subtitleOffsetMs)}"
                 } else {
-                    "Timing & Style"
+                    "Sync & Style"
                 }
                 TvButton(
                     label = styleLabel,
@@ -342,16 +344,28 @@ internal fun AudioSubtitlesOverlay(
 }
 
 /**
- * Subtitle Timing Offset + Text Size / Background / Margin drawer opened from Audio & Subtitles.
+ * Subtitle Sync (Auto-Sync, Coarse/Fine live nudges, Save to .srt, Undo .orig) +
+ * Text Size / Background / Margin drawer opened from Audio & Subtitles.
  */
 @Composable
 internal fun SubtitleStyleDrawer(
     selectedSubtitleTrack: PlayerSubtitleTrack?,
     subtitleOffsetMs: Long,
     applyingOffset: Boolean,
+    syncServerConfigured: Boolean,
+    canWriteFile: Boolean,
+    hasBackup: Boolean,
+    autoSyncBusy: Boolean,
+    saveBusy: Boolean,
+    restoreBusy: Boolean,
+    syncStatusMessage: String?,
+    syncError: String?,
     prefs: PlayerPreferences,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
+    onAutoSync: () -> Unit,
+    onSaveToSrt: () -> Unit,
+    onRestoreBackup: () -> Unit,
     onSelectSize: (Float) -> Unit,
     onSelectBgStyle: (SubtitleBgStyle) -> Unit,
     onSelectMarginPct: (Int) -> Unit,
@@ -361,6 +375,8 @@ internal fun SubtitleStyleDrawer(
     val firstFocus = remember { FocusRequester() }
     var drawerHasFocus by remember { mutableStateOf(false) }
     val offsetEnabled = selectedSubtitleTrack != null && !selectedSubtitleTrack.isBitmapSubtitle
+    val anyFileOpBusy = autoSyncBusy || saveBusy || restoreBusy
+    val canRunServerFileOp = offsetEnabled && syncServerConfigured && (canWriteFile || selectedSubtitleTrack?.isExternal == true)
     val activeSizeIdx = remember(prefs.subtitleSizeScale) {
         SUBTITLE_SIZE_PRESETS.indexOfFirst { (_, scale) ->
             abs(prefs.subtitleSizeScale - scale) < 0.08f
@@ -371,12 +387,13 @@ internal fun SubtitleStyleDrawer(
         focusRequester = firstFocus,
         enabled = true,
         key1 = offsetEnabled,
+        key2 = canRunServerFileOp,
         isTargetFocused = { drawerHasFocus },
     )
 
     DrawerScaffold(
-        title = "Timing & Style",
-        widthDp = 480,
+        title = "Sync & Style",
+        widthDp = 520,
         onClose = onClose,
         onDrawerFocusChanged = { drawerHasFocus = it },
     ) {
@@ -391,62 +408,237 @@ internal fun SubtitleStyleDrawer(
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                // 1. Auto-Sync with Audio (ffsubsync via pc-api)
+                item(key = "sub_autosync_section") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(TvColors.bg)
+                            .border(1.dp, TvColors.hairline, RoundedCornerShape(12.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = selectedSubtitleTrack?.label ?: "No subtitle selected",
+                                color = TvColors.text,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    selectedSubtitleTrack == null -> "Off"
+                                    selectedSubtitleTrack.isBitmapSubtitle -> "Bitmap"
+                                    selectedSubtitleTrack.isExternal -> "External"
+                                    else -> "Live sync"
+                                },
+                                color = if (selectedSubtitleTrack?.isExternal == true) TvColors.accent else TvColors.textFaint,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+
+                        TvButton(
+                            label = if (autoSyncBusy) "Syncing with audio…" else "Auto-Sync with Audio",
+                            onClick = onAutoSync,
+                            variant = if (canRunServerFileOp) TvButtonVariant.Primary else TvButtonVariant.Secondary,
+                            icon = Icons.Rounded.GraphicEq,
+                            enabled = canRunServerFileOp && !anyFileOpBusy,
+                            busy = autoSyncBusy,
+                            compact = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (canRunServerFileOp) Modifier.focusRequester(firstFocus) else Modifier),
+                        )
+
+                        when {
+                            !syncServerConfigured -> {
+                                Text(
+                                    text = "Configure pc-api in Account to enable Auto-Sync and Save to .srt.",
+                                    color = TvColors.textFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            selectedSubtitleTrack != null && !selectedSubtitleTrack.isExternal && !selectedSubtitleTrack.isBitmapSubtitle -> {
+                                Text(
+                                    text = "Auto-Sync & Save to .srt require an external subtitle file. Live nudges work below.",
+                                    color = TvColors.textFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                        }
+
+                        if (!syncStatusMessage.isNullOrBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = TvColors.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = syncStatusMessage,
+                                    color = TvColors.accent,
+                                    style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                )
+                            }
+                        }
+
+                        if (!syncError.isNullOrBlank()) {
+                            Text(
+                                text = syncError,
+                                color = TvColors.bad,
+                                fontSize = 12.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // 2. Coarse & Fine live offset nudges (zero video reload) + Save to .srt / Undo (.orig)
                 item(key = "sub_offset_section") {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        DrawerSectionLabel("Subtitle timing offset")
-                        val sign = if (subtitleOffsetMs > 0L) "+" else ""
-                        val formatted = String.format(Locale.US, "%s%.2fs", sign, subtitleOffsetMs / 1000.0)
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            DrawerSectionLabel("Live timing offset")
+                            Text(
+                                text = if (applyingOffset) {
+                                    "Loading cues…"
+                                } else {
+                                    WebVttShifter.formatOffsetDetailed(subtitleOffsetMs)
+                                },
+                                color = if (subtitleOffsetMs != 0L) TvColors.accent else TvColors.textDim,
+                                style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+
+                        // Coarse row: -5s, -0.5s, +0.5s, +5s
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             TvButton(
-                                label = "-0.25s",
-                                onClick = { onAdjustOffset(-250L) },
+                                label = "-5s",
+                                onClick = { onAdjustOffset(-5_000L) },
                                 variant = TvButtonVariant.Secondary,
-                                enabled = offsetEnabled,
+                                enabled = offsetEnabled && !anyFileOpBusy,
                                 compact = true,
-                                modifier = if (offsetEnabled) Modifier.focusRequester(firstFocus) else Modifier,
-                            )
-                            Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(TvColors.surfaceRaised)
-                                    .border(1.dp, TvColors.hairline, RoundedCornerShape(8.dp))
-                                    .padding(vertical = 9.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (applyingOffset) "Applying…" else formatted,
-                                    color = if (subtitleOffsetMs != 0L) TvColors.accent else TvColors.text,
-                                    style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                                )
-                            }
-                            TvButton(
-                                label = "+0.25s",
-                                onClick = { onAdjustOffset(250L) },
-                                variant = TvButtonVariant.Secondary,
-                                enabled = offsetEnabled,
-                                compact = true,
+                                    .then(if (offsetEnabled && !canRunServerFileOp) Modifier.focusRequester(firstFocus) else Modifier),
                             )
-                            if (subtitleOffsetMs != 0L) {
-                                TvButton(
-                                    label = "0",
-                                    onClick = onResetOffset,
-                                    variant = TvButtonVariant.Ghost,
-                                    compact = true,
-                                )
+                            TvButton(
+                                label = "-0.5s",
+                                onClick = { onAdjustOffset(-500L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled && !anyFileOpBusy,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TvButton(
+                                label = "+0.5s",
+                                onClick = { onAdjustOffset(500L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled && !anyFileOpBusy,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TvButton(
+                                label = "+5s",
+                                onClick = { onAdjustOffset(5_000L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled && !anyFileOpBusy,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        // Fine row: -0.1s, Reset, +0.1s
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TvButton(
+                                label = "-0.1s",
+                                onClick = { onAdjustOffset(-100L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled && !anyFileOpBusy,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TvButton(
+                                label = "Reset",
+                                onClick = onResetOffset,
+                                variant = if (subtitleOffsetMs != 0L) TvButtonVariant.Primary else TvButtonVariant.Secondary,
+                                enabled = offsetEnabled && subtitleOffsetMs != 0L && !anyFileOpBusy,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TvButton(
+                                label = "+0.1s",
+                                onClick = { onAdjustOffset(100L) },
+                                variant = TvButtonVariant.Secondary,
+                                enabled = offsetEnabled && !anyFileOpBusy,
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        // Persist / Restore row: Save to .srt + Undo (.orig)
+                        if (canRunServerFileOp || hasBackup) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (canRunServerFileOp) {
+                                    TvButton(
+                                        label = if (saveBusy) "Saving…" else "Save to .srt",
+                                        onClick = onSaveToSrt,
+                                        variant = if (subtitleOffsetMs != 0L) TvButtonVariant.Primary else TvButtonVariant.Secondary,
+                                        icon = Icons.Rounded.Save,
+                                        enabled = subtitleOffsetMs != 0L && !anyFileOpBusy,
+                                        busy = saveBusy,
+                                        compact = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (hasBackup) {
+                                    TvButton(
+                                        label = if (restoreBusy) "Restoring…" else "Undo (.orig)",
+                                        onClick = onRestoreBackup,
+                                        variant = TvButtonVariant.Danger,
+                                        icon = Icons.Rounded.History,
+                                        enabled = !anyFileOpBusy,
+                                        busy = restoreBusy,
+                                        compact = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
+
                         when {
                             selectedSubtitleTrack == null -> {
                                 Text(
@@ -458,6 +650,13 @@ internal fun SubtitleStyleDrawer(
                             selectedSubtitleTrack.isBitmapSubtitle -> {
                                 Text(
                                     text = "Timing offset applies to text subtitles (SRT / ASS / VTT).",
+                                    color = TvColors.textFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = "Live nudges apply immediately without reloading video.",
                                     color = TvColors.textFaint,
                                     fontSize = 11.5.sp,
                                 )

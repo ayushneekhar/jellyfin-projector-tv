@@ -23,10 +23,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
@@ -36,6 +40,8 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,17 +67,24 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.neekhar.jellyfinprojectortv.AppContainer
 import com.neekhar.jellyfinprojectortv.BuildConfig
+import com.neekhar.jellyfinprojectortv.core.storage.PcApiConfig
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.StoredSession
+import com.neekhar.jellyfinprojectortv.data.subsync.PcApiSubsyncClient
+import com.neekhar.jellyfinprojectortv.data.subsync.SubsyncResult
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.AmbientScreensaverOverlay
@@ -144,6 +157,9 @@ fun JellyfinTvRoot(container: AppContainer) {
     LaunchedEffect(Unit) {
         val loaded = container.sessionStore.loadSession()
         runCatching { container.sessionStore.loadPlayerPrefs() }
+        runCatching { container.sessionStore.loadPcApiConfig() }
+            .getOrNull()
+            ?.let { container.pcApiSubsyncClient.updateConfig(it) }
         if (loaded.isSignedIn) {
             container.jellyfinApi.updateSession(loaded)
             container.syncPlayManager.startSession()
@@ -636,10 +652,28 @@ private fun SignedInShell(
                                     )
                                 }
                                 MainTab.ACCOUNT -> {
+                                    val pcApiConfig by container.sessionStore.pcApiConfigFlow.collectAsStateWithLifecycle(
+                                        initialValue = container.sessionStore.cachedPcApiConfig,
+                                    )
                                     AccountSettingsView(
                                         session = session,
+                                        pcApiConfig = pcApiConfig,
+                                        pcApiClient = container.pcApiSubsyncClient,
                                         syncPlayState = syncPlayState,
                                         updateState = updateState,
+                                        onSavePcApiConfig = { cfg ->
+                                            scope.launch {
+                                                val saved = container.sessionStore.savePcApiConfig(cfg)
+                                                container.pcApiSubsyncClient.updateConfig(saved)
+                                                showToast(
+                                                    if (saved.isConfigured) {
+                                                        "Subtitle sync server saved"
+                                                    } else {
+                                                        "Subtitle sync server cleared"
+                                                    },
+                                                )
+                                            }
+                                        },
                                         onCheckUpdate = {
                                             scope.launch { container.apkUpdater.checkForUpdate(silent = false) }
                                         },
@@ -700,6 +734,7 @@ private fun SignedInShell(
                             initialMediaSourceId = currentRoute.mediaSourceId,
                             initialAudioStreamIndex = currentRoute.audioStreamIndex,
                             initialSubtitleStreamIndex = currentRoute.subtitleStreamIndex,
+                            pcApiSubsyncClient = container.pcApiSubsyncClient,
                         )
                     },
                 )
@@ -1087,8 +1122,11 @@ private fun TopNavigationBar(
 @Composable
 private fun AccountSettingsView(
     session: StoredSession,
+    pcApiConfig: PcApiConfig,
+    pcApiClient: PcApiSubsyncClient,
     syncPlayState: SyncPlayUiState,
     updateState: ApkUpdateState,
+    onSavePcApiConfig: (PcApiConfig) -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadAndInstall: (ApkRelease) -> Unit,
     onInstallReady: () -> Unit,
@@ -1100,12 +1138,13 @@ private fun AccountSettingsView(
     val refreshFocus = remember { FocusRequester() }
     val updateCtaFocus = remember { FocusRequester() }
     var accountHasFocus by remember { mutableStateOf(false) }
+    var showPcApiDialog by remember { mutableStateOf(false) }
     val hasUpdateCta = updateState is ApkUpdateState.UpdateAvailable ||
         updateState is ApkUpdateState.ReadyToInstall
 
     RequestInitialFocus(
         focusRequester = if (hasUpdateCta) updateCtaFocus else refreshFocus,
-        enabled = true,
+        enabled = !showPcApiDialog,
         key1 = focusRestoreKey,
         key2 = hasUpdateCta,
         key3 = updateState is ApkUpdateState.ReadyToInstall,
@@ -1128,7 +1167,7 @@ private fun AccountSettingsView(
                 .background(TvColors.surface)
                 .border(1.dp, TvColors.hairline, RoundedCornerShape(16.dp))
                 .padding(28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
                 text = "Server & Device",
@@ -1146,6 +1185,10 @@ private fun AccountSettingsView(
                     append(syncPlayState.connectionStatus.name.lowercase().replaceFirstChar { it.uppercase() })
                     syncPlayState.pingMs?.let { append(" · ${it}ms ping") }
                 },
+            )
+            InfoRow(
+                "Subtitle Sync (pc-api)",
+                if (pcApiConfig.isConfigured) pcApiConfig.baseUrl else "Not configured",
             )
             InfoRow("App Version", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             InfoRow("Idle Protection", "Ambient at 5m · Auto-sleep at 30m")
@@ -1168,6 +1211,16 @@ private fun AccountSettingsView(
                     icon = Icons.Rounded.Group,
                     compact = true,
                 )
+                TvButton(
+                    label = "Subtitle Sync",
+                    onClick = { showPcApiDialog = true },
+                    variant = TvButtonVariant.Secondary,
+                    icon = Icons.Rounded.GraphicEq,
+                    compact = true,
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvButton(
                     label = "Sign Out",
                     onClick = onSignOut,
@@ -1334,6 +1387,188 @@ private fun AccountSettingsView(
                         icon = Icons.Rounded.Refresh,
                     )
                 }
+            }
+        }
+    }
+
+    if (showPcApiDialog) {
+        PcApiConfigDialog(
+            initialConfig = pcApiConfig,
+            pcApiClient = pcApiClient,
+            onSave = { updated ->
+                onSavePcApiConfig(updated)
+                showPcApiDialog = false
+            },
+            onDismiss = { showPcApiDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun PcApiConfigDialog(
+    initialConfig: PcApiConfig,
+    pcApiClient: PcApiSubsyncClient,
+    onSave: (PcApiConfig) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var baseUrl by remember(initialConfig) { mutableStateOf(initialConfig.baseUrl) }
+    var apiToken by remember(initialConfig) { mutableStateOf(initialConfig.apiToken) }
+    var cfClientId by remember(initialConfig) { mutableStateOf(initialConfig.cfClientId) }
+    var cfClientSecret by remember(initialConfig) { mutableStateOf(initialConfig.cfClientSecret) }
+    var testing by remember { mutableStateOf(false) }
+    var testStatus by remember { mutableStateOf<String?>(null) }
+    var testSuccess by remember { mutableStateOf(false) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = TvColors.text,
+        unfocusedTextColor = TvColors.text,
+        cursorColor = TvColors.accent,
+        focusedBorderColor = TvColors.accent,
+        unfocusedBorderColor = TvColors.hairline,
+        focusedContainerColor = TvColors.bg,
+        unfocusedContainerColor = TvColors.bg,
+    )
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .width(560.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(TvColors.surface)
+                .border(1.dp, TvColors.hairline, RoundedCornerShape(16.dp))
+                .padding(24.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Subtitle Sync Server (pc-api)",
+                color = TvColors.text,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Optional: connect pc-api to enable Auto-Sync (ffsubsync), Save to .srt, and Undo (.orig) directly on the projector.",
+                color = TvColors.textDim,
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+            )
+
+            OutlinedTextField(
+                value = baseUrl,
+                onValueChange = { baseUrl = it },
+                singleLine = true,
+                label = { Text("Server URL", color = TvColors.textDim) },
+                placeholder = { Text("https://api.neekhar.dev", color = TvColors.textFaint) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                colors = fieldColors,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+                value = apiToken,
+                onValueChange = { apiToken = it },
+                singleLine = true,
+                label = { Text("API Token (optional on Tailscale)", color = TvColors.textDim) },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                colors = fieldColors,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+                value = cfClientId,
+                onValueChange = { cfClientId = it },
+                singleLine = true,
+                label = { Text("Cloudflare Access Client ID (optional)", color = TvColors.textDim) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                colors = fieldColors,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            OutlinedTextField(
+                value = cfClientSecret,
+                onValueChange = { cfClientSecret = it },
+                singleLine = true,
+                label = { Text("Cloudflare Access Client Secret (optional)", color = TvColors.textDim) },
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                colors = fieldColors,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (!testStatus.isNullOrBlank()) {
+                Text(
+                    text = testStatus!!,
+                    color = if (testSuccess) TvColors.ok else TvColors.bad,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TvButton(
+                    label = if (testing) "Testing…" else "Test",
+                    onClick = {
+                        if (testing) return@TvButton
+                        val draft = PcApiConfig(
+                            baseUrl = baseUrl,
+                            apiToken = apiToken,
+                            cfClientId = cfClientId,
+                            cfClientSecret = cfClientSecret,
+                        )
+                        testing = true
+                        testStatus = null
+                        scope.launch {
+                            when (val res = pcApiClient.testConnection(draft)) {
+                                is SubsyncResult.Ok -> {
+                                    testSuccess = true
+                                    testStatus = res.data
+                                }
+                                is SubsyncResult.Err -> {
+                                    testSuccess = false
+                                    testStatus = res.message
+                                }
+                            }
+                            testing = false
+                        }
+                    },
+                    variant = TvButtonVariant.Secondary,
+                    busy = testing,
+                    compact = true,
+                )
+                Spacer(Modifier.weight(1f))
+                TvButton(
+                    label = "Cancel",
+                    onClick = onDismiss,
+                    variant = TvButtonVariant.Ghost,
+                    compact = true,
+                )
+                TvButton(
+                    label = "Save",
+                    onClick = {
+                        onSave(
+                            PcApiConfig(
+                                baseUrl = baseUrl,
+                                apiToken = apiToken,
+                                cfClientId = cfClientId,
+                                cfClientSecret = cfClientSecret,
+                            ),
+                        )
+                    },
+                    variant = TvButtonVariant.Primary,
+                    compact = true,
+                )
             }
         }
     }
