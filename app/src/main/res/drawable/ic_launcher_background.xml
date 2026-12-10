@@ -5,18 +5,8 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Pure matte cinema dark canvas -->
+    <!-- Matte obsidian canvas matching Nano Banana 3 logo -->
     <path
-        android:fillColor="#080A0C"
+        android:fillColor="#141414"
         android:pathData="M0,0h108v108h-108z" />
-
-    <!-- Subtle recessed cinema aperture disc -->
-    <path
-        android:fillColor="#101418"
-        android:pathData="M54,16A38,38 0,1 1,54 92A38,38 0,1 1,54 16Z" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#1A2026"
-        android:strokeWidth="1"
-        android:pathData="M54,16A38,38 0,1 1,54 92A38,38 0,1 1,54 16Z" />
 </vector>
