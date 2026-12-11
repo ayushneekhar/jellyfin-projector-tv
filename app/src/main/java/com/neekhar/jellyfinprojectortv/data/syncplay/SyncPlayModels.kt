@@ -501,6 +501,40 @@ object SyncPlayHelpers {
     fun normalizeItemId(raw: String?): String =
         raw?.trim()?.replace("-", "")?.lowercase(Locale.US).orEmpty()
 
+    fun ensureParticipantIncluded(
+        participants: List<String>,
+        selfUserName: String,
+    ): List<String> {
+        val result = ArrayList<String>(participants.size + 1)
+        val seen = HashSet<String>(participants.size + 1)
+        for (raw in participants) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) continue
+            if (seen.add(clean.lowercase(Locale.US))) {
+                result.add(clean)
+            }
+        }
+        val cleanSelf = selfUserName.trim()
+        if (cleanSelf.isNotEmpty() && seen.add(cleanSelf.lowercase(Locale.US))) {
+            result.add(cleanSelf)
+        }
+        return result
+    }
+
+    fun addParticipant(
+        participants: List<String>,
+        username: String,
+    ): List<String> = ensureParticipantIncluded(participants, username)
+
+    fun removeParticipant(
+        participants: List<String>,
+        username: String,
+    ): List<String> {
+        val clean = username.trim()
+        if (clean.isEmpty()) return participants
+        return participants.filterNot { it.trim().equals(clean, ignoreCase = true) }
+    }
+
     fun computeStatusChip(state: SyncPlayUiState): SyncPlayStatusChip? {
         if (!state.joined) return null
         if (state.connectionStatus == SyncPlayConnectionStatus.RECONNECTING) {

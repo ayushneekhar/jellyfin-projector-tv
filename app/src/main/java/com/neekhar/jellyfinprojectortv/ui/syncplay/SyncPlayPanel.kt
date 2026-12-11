@@ -238,8 +238,15 @@ fun SyncPlaySidePanel(
                     }
                 }
 
+                val displayParticipants = remember(syncPlayState.participants, syncPlayState.selfUserName) {
+                    SyncPlayHelpers.ensureParticipantIncluded(
+                        participants = syncPlayState.participants,
+                        selfUserName = syncPlayState.selfUserName,
+                    )
+                }
+
                 Text(
-                    text = "PARTICIPANTS (${syncPlayState.participants.size})",
+                    text = "PARTICIPANTS (${displayParticipants.size})",
                     color = TvColors.textFaint,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -257,10 +264,11 @@ fun SyncPlaySidePanel(
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     itemsIndexed(
-                        items = syncPlayState.participants,
+                        items = displayParticipants,
                         key = { idx, name -> "${idx}_$name" },
                     ) { idx, member ->
-                        val isSelf = member.equals(syncPlayState.selfUserName, ignoreCase = true)
+                        val isSelf = syncPlayState.selfUserName.isNotBlank() &&
+                            member.equals(syncPlayState.selfUserName, ignoreCase = true)
                         val displayName = SyncPlayHelpers.formatDisplayName(member)
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
@@ -281,6 +289,8 @@ fun SyncPlaySidePanel(
                                     color = TvColors.text,
                                     fontSize = 14.5.sp,
                                     fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
                                 val roleLabel = when {
@@ -297,7 +307,7 @@ fun SyncPlaySidePanel(
                                     fontWeight = FontWeight.Medium,
                                 )
                             }
-                            if (idx < syncPlayState.participants.lastIndex) {
+                            if (idx < displayParticipants.lastIndex) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()

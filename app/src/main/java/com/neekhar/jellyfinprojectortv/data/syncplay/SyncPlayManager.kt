@@ -191,11 +191,12 @@ class SyncPlayManager(
                         base
                     }
                 }
-                _state.update {
-                    it.copy(
+                val sessionUsername = jellyfinApi.currentSession.username
+                _state.update { cur ->
+                    reduceOpenGroupsRefreshed(
+                        cur = cur,
                         openGroups = enriched,
-                        loadingGroups = false,
-                        error = null,
+                        sessionUsername = sessionUsername,
                     )
                 }
             }
@@ -267,18 +268,12 @@ class SyncPlayManager(
                     if (cleanItem.isNotEmpty()) {
                         beginSyncEpoch(afterQueue = true)
                     }
-                    _state.update {
-                        it.copy(
-                            joined = true,
-                            busy = false,
-                            connectionStatus = SyncPlayConnectionStatus.CONNECTED,
-                            groupId = info.groupId,
-                            groupName = info.groupName.ifBlank { groupName },
-                            groupState = SyncPlayGroupState.fromWire(info.state),
-                            participants = info.cleanParticipants().ifEmpty { listOf(selfName) },
-                            selfUserName = selfName,
-                            error = null,
-                            lastEventMessage = "Created ${info.groupName.ifBlank { groupName }}",
+                    _state.update { cur ->
+                        reduceGroupCreated(
+                            cur = cur,
+                            info = info,
+                            fallbackGroupName = groupName,
+                            selfName = selfName,
                         )
                     }
                     startPeriodicTimeSync()
@@ -338,17 +333,11 @@ class SyncPlayManager(
                     val selfName = jellyfinApi.currentSession.username.ifBlank { "Projector" }
                     val known = _state.value.openGroups.firstOrNull { it.groupId == cleanGroupId }
                     _state.update { cur ->
-                        cur.copy(
-                            joined = true,
-                            busy = false,
-                            connectionStatus = SyncPlayConnectionStatus.CONNECTED,
+                        reduceJoinGroupSuccess(
+                            cur = cur,
                             groupId = cleanGroupId,
-                            groupName = known?.groupName ?: cur.groupName ?: "SyncPlay group",
-                            groupState = known?.parsedState ?: cur.groupState,
-                            participants = known?.participants?.ifEmpty { cur.participants } ?: cur.participants,
-                            selfUserName = selfName,
-                            error = null,
-                            lastEventMessage = "Joined ${known?.groupName ?: "SyncPlay"}",
+                            known = known,
+                            selfName = selfName,
                         )
                     }
                     startPeriodicTimeSync()
@@ -356,6 +345,7 @@ class SyncPlayManager(
                         runCatching { client.ping(timeSync.pingMs) }
                     }
                     emitToast("Joined SyncPlay group")
+                    refreshOpenGroupsInternal()
                 }
             }
         }
@@ -581,13 +571,15 @@ class SyncPlayManager(
                     resetLocalGroupState()
                     emitToast("SyncPlay group ended")
                 } else {
-                    val participants = match.cleanParticipants()
-                    val stillIn = participants.any { it.equals(selfName, ignoreCase = true) }
+                    val rawParticipants = match.cleanParticipants()
+                    val resolvedSelf = selfName.ifBlank { jellyfinApi.currentSession.username.trim() }
+                    val stillIn = rawParticipants.any { it.equals(resolvedSelf, ignoreCase = true) }
                     _state.update {
                         it.copy(
                             groupName = match.groupName.ifBlank { it.groupName },
                             groupState = SyncPlayGroupState.fromWire(match.state),
-                            participants = participants,
+                            participants = SyncPlayHelpers.ensureParticipantIncluded(rawParticipants, resolvedSelf),
+                            selfUserName = resolvedSelf,
                         )
                     }
                     if (!stillIn) {
@@ -600,20 +592,15 @@ class SyncPlayManager(
         }
     }
 
-    private fun handleWsMessage(msg: SyncPlayWsMessage) {
+    internal fun handleWsMessage(msg: SyncPlayWsMessage) {
         when (msg) {
             is SyncPlayWsMessage.GroupJoined -> {
-                val info = msg.group
+                val sessionUsername = jellyfinApi.currentSession.username
                 _state.update { cur ->
-                    cur.copy(
-                        joined = true,
-                        busy = false,
-                        connectionStatus = SyncPlayConnectionStatus.CONNECTED,
-                        groupId = msg.groupId.ifBlank { info.groupId },
-                        groupName = info.groupName.ifBlank { cur.groupName ?: "SyncPlay group" },
-                        groupState = SyncPlayGroupState.fromWire(info.state),
-                        participants = info.cleanParticipants().ifEmpty { cur.participants },
-                        error = null,
+                    reduceWsGroupJoined(
+                        cur = cur,
+                        msg = msg,
+                        sessionUsername = sessionUsername,
                     )
                 }
             }
@@ -633,13 +620,8 @@ class SyncPlayManager(
             }
             is SyncPlayWsMessage.UserJoined -> {
                 _state.update { cur ->
-                    val next = if (cur.participants.any { it.equals(msg.username, ignoreCase = true) }) {
-                        cur.participants
-                    } else {
-                        cur.participants + msg.username
-                    }
                     cur.copy(
-                        participants = next,
+                        participants = SyncPlayHelpers.addParticipant(cur.participants, msg.username),
                         lastEventMessage = "${SyncPlayHelpers.formatDisplayName(msg.username)} joined",
                     )
                 }
@@ -650,9 +632,7 @@ class SyncPlayManager(
             is SyncPlayWsMessage.UserLeft -> {
                 _state.update { cur ->
                     cur.copy(
-                        participants = cur.participants.filterNot {
-                            it.equals(msg.username, ignoreCase = true)
-                        },
+                        participants = SyncPlayHelpers.removeParticipant(cur.participants, msg.username),
                         lastEventMessage = "${SyncPlayHelpers.formatDisplayName(msg.username)} left",
                     )
                 }
@@ -1222,5 +1202,110 @@ class SyncPlayManager(
         private const val GROUP_POLL_INTERVAL_MS = 12_000L
         private const val SCHEDULE_THRESHOLD_MS = 20L
         private const val BUFFERING_REPORT_DEBOUNCE_MS = 250L
+
+        internal fun reduceOpenGroupsRefreshed(
+            cur: SyncPlayUiState,
+            openGroups: List<SyncPlayOpenGroup>,
+            sessionUsername: String,
+        ): SyncPlayUiState {
+            val activeGroup = if (cur.joined && !cur.groupId.isNullOrBlank()) {
+                openGroups.firstOrNull { it.groupId == cur.groupId }
+            } else {
+                null
+            }
+            val selfName = cur.selfUserName.ifBlank { sessionUsername.trim() }
+            val updatedParticipants = if (activeGroup != null) {
+                SyncPlayHelpers.ensureParticipantIncluded(
+                    participants = activeGroup.participants.ifEmpty { cur.participants },
+                    selfUserName = selfName,
+                )
+            } else {
+                cur.participants
+            }
+            return cur.copy(
+                openGroups = openGroups,
+                participants = updatedParticipants,
+                groupName = activeGroup?.groupName?.takeIf { it.isNotBlank() } ?: cur.groupName,
+                selfUserName = selfName,
+                loadingGroups = false,
+                error = null,
+            )
+        }
+
+        internal fun reduceGroupCreated(
+            cur: SyncPlayUiState,
+            info: JfGroupInfoDto,
+            fallbackGroupName: String,
+            selfName: String,
+        ): SyncPlayUiState {
+            val resolvedName = info.groupName.ifBlank { fallbackGroupName }
+            return cur.copy(
+                joined = true,
+                busy = false,
+                connectionStatus = SyncPlayConnectionStatus.CONNECTED,
+                groupId = info.groupId,
+                groupName = resolvedName,
+                groupState = SyncPlayGroupState.fromWire(info.state),
+                participants = SyncPlayHelpers.ensureParticipantIncluded(
+                    participants = info.cleanParticipants(),
+                    selfUserName = selfName,
+                ),
+                selfUserName = selfName,
+                error = null,
+                lastEventMessage = "Created $resolvedName",
+            )
+        }
+
+        internal fun reduceJoinGroupSuccess(
+            cur: SyncPlayUiState,
+            groupId: String,
+            known: SyncPlayOpenGroup?,
+            selfName: String,
+        ): SyncPlayUiState {
+            val baseParticipants = known?.participants?.takeIf { it.isNotEmpty() }
+                ?: if (cur.groupId == groupId) cur.participants else emptyList()
+            return cur.copy(
+                joined = true,
+                busy = false,
+                connectionStatus = SyncPlayConnectionStatus.CONNECTED,
+                groupId = groupId,
+                groupName = known?.groupName ?: cur.groupName ?: "SyncPlay group",
+                groupState = known?.parsedState ?: cur.groupState,
+                participants = SyncPlayHelpers.ensureParticipantIncluded(
+                    participants = baseParticipants,
+                    selfUserName = selfName,
+                ),
+                selfUserName = selfName,
+                error = null,
+                lastEventMessage = "Joined ${known?.groupName ?: "SyncPlay"}",
+            )
+        }
+
+        internal fun reduceWsGroupJoined(
+            cur: SyncPlayUiState,
+            msg: SyncPlayWsMessage.GroupJoined,
+            sessionUsername: String,
+        ): SyncPlayUiState {
+            val info = msg.group
+            val resolvedGroupId = msg.groupId.ifBlank { info.groupId }
+            val selfName = cur.selfUserName.ifBlank { sessionUsername.trim() }
+            val baseParticipants = info.cleanParticipants().ifEmpty {
+                if (cur.groupId == resolvedGroupId) cur.participants else emptyList()
+            }
+            return cur.copy(
+                joined = true,
+                busy = false,
+                connectionStatus = SyncPlayConnectionStatus.CONNECTED,
+                groupId = resolvedGroupId,
+                groupName = info.groupName.ifBlank { cur.groupName ?: "SyncPlay group" },
+                groupState = SyncPlayGroupState.fromWire(info.state),
+                participants = SyncPlayHelpers.ensureParticipantIncluded(
+                    participants = baseParticipants,
+                    selfUserName = selfName,
+                ),
+                selfUserName = selfName,
+                error = null,
+            )
+        }
     }
 }
