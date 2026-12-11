@@ -1826,15 +1826,26 @@ fun PlayerScreen(
             }
         }
 
-        // Tiny subtle SyncPlay pill in top-right whenever actively in a room (above top scrim & visible when HUD hidden)
-        if (syncPlayState.joined && state.activeDrawer == PlayerDrawer.NONE && state.error == null) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 32.dp, end = 48.dp),
-            ) {
-                CompactSyncPlayChip(syncPlayState = syncPlayState)
-            }
+        // Transient SyncPlay status pill in top-right only when waiting, buffering, reconnecting, or errored
+        val showTransientSyncPlayPill = syncPlayState.joined &&
+            state.activeDrawer == PlayerDrawer.NONE &&
+            state.error == null &&
+            (
+                syncPlayState.groupState == SyncPlayGroupState.WAITING ||
+                    syncPlayState.isLocalBuffering ||
+                    syncPlayState.connectionStatus == SyncPlayConnectionStatus.RECONNECTING ||
+                    syncPlayState.connectionStatus == SyncPlayConnectionStatus.CONNECTING ||
+                    !syncPlayState.error.isNullOrBlank()
+                )
+        AnimatedVisibility(
+            visible = showTransientSyncPlayPill,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 32.dp, end = 48.dp),
+        ) {
+            CompactSyncPlayChip(syncPlayState = syncPlayState)
         }
 
         // Toast pill (always above HUD scrims)
@@ -2027,13 +2038,16 @@ private fun CompactSyncPlayChip(
     syncPlayState: SyncPlayUiState,
     modifier: Modifier = Modifier,
 ) {
-    val dotColor = when (syncPlayState.statusChip?.tone) {
-        SyncPlayChipTone.OK -> TvColors.accent
-        SyncPlayChipTone.WARN -> TvColors.warn
-        SyncPlayChipTone.BAD -> TvColors.bad
+    val hasError = !syncPlayState.error.isNullOrBlank()
+    val dotColor = when {
+        hasError -> TvColors.bad
+        syncPlayState.statusChip?.tone == SyncPlayChipTone.OK -> TvColors.accent
+        syncPlayState.statusChip?.tone == SyncPlayChipTone.WARN -> TvColors.warn
+        syncPlayState.statusChip?.tone == SyncPlayChipTone.BAD -> TvColors.bad
         else -> TvColors.textDim
     }
     val label = when {
+        hasError -> "SyncPlay · Error"
         syncPlayState.connectionStatus == SyncPlayConnectionStatus.RECONNECTING -> "SyncPlay · Reconnecting"
         syncPlayState.connectionStatus == SyncPlayConnectionStatus.CONNECTING -> "SyncPlay · Connecting"
         syncPlayState.isLocalBuffering -> "SyncPlay · Buffering"
