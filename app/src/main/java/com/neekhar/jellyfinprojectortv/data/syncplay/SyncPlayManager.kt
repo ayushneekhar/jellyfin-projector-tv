@@ -787,8 +787,7 @@ class SyncPlayManager(
                 _commands.tryEmit(SyncPlayPlayerCommand.RemoteSetAudioStream(idx))
             }
             "setsubtitlestreamindex" -> {
-                val idx = cmd.arg("Index", "SubtitleStreamIndex")?.toIntOrNull() ?: return
-                _commands.tryEmit(SyncPlayPlayerCommand.RemoteSetSubtitleStream(idx))
+                parseRemoteSubtitleStreamCommand(cmd)?.let { _commands.tryEmit(it) }
             }
             "setplaybackrate" -> {
                 val rate = cmd.arg("PlaybackRate", "Rate")?.toFloatOrNull() ?: return
@@ -1202,6 +1201,20 @@ class SyncPlayManager(
         private const val GROUP_POLL_INTERVAL_MS = 12_000L
         private const val SCHEDULE_THRESHOLD_MS = 20L
         private const val BUFFERING_REPORT_DEBOUNCE_MS = 250L
+
+        internal fun parseRemoteSubtitleStreamCommand(
+            cmd: JfRemoteGeneralCommand,
+        ): SyncPlayPlayerCommand.RemoteSetSubtitleStream? {
+            val idx = cmd.arg("Index", "SubtitleStreamIndex")?.toIntOrNull() ?: return null
+            val reloadRaw = cmd.arg("Reload", "ForceReload")?.trim()?.lowercase(Locale.US)
+            val reload = reloadRaw == "true" || reloadRaw == "1" || reloadRaw == "yes"
+            val version = cmd.arg("Version", "SubtitleVersion")?.trim()?.takeIf { it.isNotEmpty() }
+            return SyncPlayPlayerCommand.RemoteSetSubtitleStream(
+                streamIndex = idx,
+                reload = reload,
+                version = version,
+            )
+        }
 
         internal fun reduceOpenGroupsRefreshed(
             cur: SyncPlayUiState,

@@ -437,6 +437,16 @@ class JellyfinApiClient(
         )
     }
 
+    suspend fun refreshItemMetadata(itemId: String): JfResult<Unit> {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+        return executeEmpty(
+            method = "POST",
+            path = "/Items/${enc(cleanId)}/Refresh?MetadataRefreshMode=Default",
+            bodyJson = null,
+        )
+    }
+
     suspend fun fetchSubtitleVttText(vttUrl: String): JfResult<String> = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(vttUrl)

@@ -7,11 +7,13 @@ import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayClient
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayConnectionStatus
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayGroupState
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayHelpers
+import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayManager
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayOpenGroup
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayWireParser
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayWsMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -165,6 +167,17 @@ class SyncPlayProtocolTest {
         val subCmd = SyncPlayWireParser.parseWebSocketMessage(subCmdRaw) as SyncPlayWsMessage.RemoteGeneralCommand
         assertEquals("SetSubtitleStreamIndex", subCmd.command.name)
         assertEquals("4", subCmd.command.arg("Index"))
+        val parsedSub = SyncPlayManager.parseRemoteSubtitleStreamCommand(subCmd.command)
+        assertEquals(4, parsedSub?.streamIndex)
+        assertFalse(parsedSub?.reload ?: true)
+        assertNull(parsedSub?.version)
+
+        val subReloadRaw = """{"MessageType":"GeneralCommand","Data":{"Name":"SetSubtitleStreamIndex","Arguments":{"Index":"4","Reload":"true","Version":"v1700000"}}}"""
+        val subReload = SyncPlayWireParser.parseWebSocketMessage(subReloadRaw) as SyncPlayWsMessage.RemoteGeneralCommand
+        val parsedReload = SyncPlayManager.parseRemoteSubtitleStreamCommand(subReload.command)
+        assertEquals(4, parsedReload?.streamIndex)
+        assertTrue(parsedReload?.reload == true)
+        assertEquals("v1700000", parsedReload?.version)
 
         val volCmdRaw = """{"MessageType":"GeneralCommand","Data":{"Name":"SetVolume","Arguments":{"Volume":75}}}"""
         val volCmd = SyncPlayWireParser.parseWebSocketMessage(volCmdRaw) as SyncPlayWsMessage.RemoteGeneralCommand

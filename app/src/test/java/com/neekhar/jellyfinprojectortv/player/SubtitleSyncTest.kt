@@ -75,6 +75,46 @@ class SubtitleSyncTest {
     }
 
     @Test
+    fun `WebVttShifter handles edge cases - whitespace blank lines, Note IDs, entities, plain angle brackets, long cues, and dropped shifted cues`() {
+        val trickyVtt =
+            "WEBVTT\r\n   \r\nNOTE actual comment block\r\nignored line\r\n\t \r\n" +
+                "Note1\r" +
+                "00:00:01.000 --> 00:00:03.000\r" +
+                "<c.yellow><i>&apos;Hi&apos; &#x2014; &#8230;</i></c> <sighs>\r\n" +
+                "   \r\n" +
+                "00:00:03.000 --> 00:00:05.000\n" +
+                "<v Speaker>Adjacent cue</v>\n" +
+                "  \t \n" +
+                "00:00:10.000 --> 00:05:10.000\n" +
+                "Long sign lasting 5 minutes"
+
+        val cues = WebVttShifter.parseCues(trickyVtt)
+        assertEquals(3, cues.size)
+        // Note1 cue ID must NOT be dropped, numeric entities & &apos; decoded, <sighs> preserved
+        assertEquals("'Hi' \u2014 \u2026 <sighs>", cues[0].text)
+        assertEquals("Adjacent cue", cues[1].text)
+        assertEquals("Long sign lasting 5 minutes", cues[2].text)
+
+        // Half-open [startMs, endMs): at exact boundary 3000ms, ONLY cue 1 is active (no double-stack)
+        val atBoundary = WebVttShifter.activeCuesAt(cues, sourcePositionMs = 3_000L)
+        assertEquals(1, atBoundary.size)
+        assertEquals("Adjacent cue", atBoundary[0].text)
+
+        // Long 5-minute cue is still found past the old 60s cutoff (e.g. at 4m00s = 240_000ms)
+        val atLongCue = WebVttShifter.activeCuesAt(cues, sourcePositionMs = 240_000L)
+        assertEquals(1, atLongCue.size)
+        assertEquals("Long sign lasting 5 minutes", atLongCue[0].text)
+
+        // shiftVtt with -3000ms drops cue 0 (endMs = 3000 -> 0 <= 0) completely instead of clamping to 0..1ms
+        val shifted = WebVttShifter.shiftVtt(trickyVtt, -3_000L)
+        assertFalse(shifted.contains("Note1"))
+        assertFalse(shifted.contains("<sighs>"))
+        assertFalse(shifted.contains("00:00:00.001"))
+        assertTrue(shifted.contains("00:00:00.000 --> 00:00:02.000"))
+        assertTrue(shifted.contains("00:00:07.000 --> 00:05:07.000"))
+    }
+
+    @Test
     fun `WebVttShifter formats offset labels and cache-bust URLs cleanly`() {
         assertEquals("0.0s", WebVttShifter.formatOffsetLabel(0L))
         assertEquals("+0.1s", WebVttShifter.formatOffsetLabel(100L))
@@ -148,7 +188,17 @@ class SubtitleSyncTest {
         val status = client.probeSubtitleStatus("m1", 3, 10_000L)
         assertTrue(status is SubsyncResult.Ok)
         assertTrue((status as SubsyncResult.Ok).data.canWrite)
+        assertTrue(status.data.effectiveCanShiftFile)
+        assertTrue(status.data.effectiveCanAutoSync)
         assertTrue(status.data.hasBackup)
+
+        val splitPayload = client.json.decodeFromString(
+            com.neekhar.jellyfinprojectortv.data.subsync.PcApiSubtitleStatusResponse.serializer(),
+            """{"ok":true,"itemId":"m1","subtitleIndex":3,"isExternal":true,"canWrite":true,"canShiftFile":false,"canAutoSync":true,"hasBackup":false}""",
+        )
+        assertTrue(splitPayload.canWrite)
+        assertFalse(splitPayload.effectiveCanShiftFile)
+        assertTrue(splitPayload.effectiveCanAutoSync)
 
         val auto = client.autoSyncSubtitle("m1", 3)
         assertTrue(auto is SubsyncResult.Ok)

@@ -427,6 +427,11 @@ internal fun detectNewlyAddedSubtitleTrack(
     return null
 }
 
+internal data class DownloadedSubtitleResolution(
+    val track: PlayerSubtitleTrack?,
+    val isNewlyDetected: Boolean,
+)
+
 /**
  * Selects the subtitle track to auto-enable after polling PlaybackInfo finishes:
  * prefers a freshly detected stream, otherwise falls back to the best matching external track
@@ -444,18 +449,151 @@ internal fun resolveDownloadedSubtitleTrack(
 }
 
 /**
- * Text subtitle tracks that PlayerScreen attaches to the ExoPlayer MediaItem as VTT sidecars.
- * Embedded bitmap tracks (PGS/VobSub) decode natively and are never attached; HLS only gets
- * external tracks plus the currently selected one.
+ * Resolves a downloaded remote subtitle while distinguishing a freshly detected stream from a
+ * fallback to a pre-existing external track so the UI never misreports a fallback as newly enabled.
+ */
+internal fun resolveDownloadedSubtitleResult(
+    previousTracks: List<PlayerSubtitleTrack>,
+    updatedTracks: List<PlayerSubtitleTrack>,
+    preferredLanguage: String? = null,
+): DownloadedSubtitleResolution {
+    detectNewlyAddedSubtitleTrack(previousTracks, updatedTracks, preferredLanguage)?.let {
+        return DownloadedSubtitleResolution(track = it, isNewlyDetected = true)
+    }
+    val fallback = resolveDownloadedSubtitleTrack(previousTracks, updatedTracks, preferredLanguage)
+    return DownloadedSubtitleResolution(track = fallback, isNewlyDetected = false)
+}
+
+/**
+ * Determines whether the selected subtitle track should be rendered by the decoupled in-memory
+ * [WebVttShifter] `SubtitleView` cue pipeline instead of ExoPlayer's internal text renderer:
+ * - All external text subtitles (eliminates MediaItem reloads & Media3 SubtitleExtractor rewind drops)
+ * - All text subtitles in HLS mode (allows switching to any embedded or external text track)
+ * - Any text subtitle with a non-zero live timing offset or forced in-memory reload
+ *
+ * Direct Play embedded MKV text & bitmap tracks with 0ms offset decode natively via MatroskaExtractor.
+ */
+internal fun shouldUseInMemorySubtitleOverlay(
+    track: PlayerSubtitleTrack?,
+    isHls: Boolean,
+    subtitleOffsetMs: Long,
+    forceInMemoryOverlay: Boolean = false,
+): Boolean {
+    if (track == null || track.isBitmapSubtitle || !track.isTextSubtitle || track.deliveryUri.isBlank()) {
+        return false
+    }
+    return track.isExternal || isHls || subtitleOffsetMs != 0L || forceInMemoryOverlay
+}
+
+internal data class EmbeddedSubtitleCandidate(
+    val isBitmap: Boolean,
+    val language: String,
+    val label: String,
+    val isForced: Boolean,
+)
+
+/**
+ * Matches an embedded [PlayerSubtitleTrack] to its ExoPlayer container track index using
+ * container ordinal + bitmap/text type + normalized language + forced flag + label.
+ * Returns -1 if no matching container track is available yet (callers must keep TRACK_TYPE_TEXT
+ * disabled rather than leaving it un-overridden).
+ */
+internal fun matchEmbeddedSubtitleTrackIndex(
+    targetSub: PlayerSubtitleTrack,
+    subtitleTracks: List<PlayerSubtitleTrack>,
+    containerTracks: List<EmbeddedSubtitleCandidate>,
+): Int {
+    if (containerTracks.isEmpty() || targetSub.isExternal) return -1
+    val embeddedTracks = subtitleTracks.filter { !it.isExternal }
+    val embeddedOrdinal = embeddedTracks.indexOfFirst { it.id == targetSub.id }
+    val targetLang = normalizeSubtitleLanguage(targetSub.language)
+
+    fun langCompatible(c: EmbeddedSubtitleCandidate): Boolean {
+        if (targetLang.isEmpty()) return true
+        val cLang = normalizeSubtitleLanguage(c.language)
+        return cLang.isEmpty() || cLang == targetLang
+    }
+
+    fun langExact(c: EmbeddedSubtitleCandidate): Boolean =
+        targetLang.isNotEmpty() && subtitleLanguagesMatch(c.language, targetSub.language)
+
+    // Pass 1: exact MKV container ordinal with matching type, compatible language, and forced flag
+    if (embeddedOrdinal in containerTracks.indices) {
+        val cand = containerTracks[embeddedOrdinal]
+        if (cand.isBitmap == targetSub.isBitmapSubtitle &&
+            langCompatible(cand) &&
+            cand.isForced == targetSub.isForced
+        ) {
+            return embeddedOrdinal
+        }
+    }
+
+    // Pass 2: same-type ordinal (handles containers where an unsupported codec track was skipped)
+    val sameTypeTracks = embeddedTracks.filter { it.isBitmapSubtitle == targetSub.isBitmapSubtitle }
+    val sameTypeOrdinal = sameTypeTracks.indexOfFirst { it.id == targetSub.id }
+    val sameTypeIndices = containerTracks.indices.filter { containerTracks[it].isBitmap == targetSub.isBitmapSubtitle }
+    if (sameTypeIndices.isEmpty()) return -1
+
+    if (sameTypeOrdinal in sameTypeIndices.indices) {
+        val idx = sameTypeIndices[sameTypeOrdinal]
+        val cand = containerTracks[idx]
+        if (langCompatible(cand) && cand.isForced == targetSub.isForced) {
+            return idx
+        }
+    }
+
+    val targetLabelClean = targetSub.label.trim()
+    fun closestToOrdinal(indices: List<Int>): Int? {
+        if (indices.isEmpty()) return null
+        val ref = if (embeddedOrdinal >= 0) embeddedOrdinal else 0
+        return indices.minByOrNull { kotlin.math.abs(it - ref) }
+    }
+
+    // Pass 3: exact language + forced + label
+    if (targetLabelClean.isNotEmpty()) {
+        val exactAll = sameTypeIndices.filter { i ->
+            val c = containerTracks[i]
+            langExact(c) && c.isForced == targetSub.isForced &&
+                c.label.trim().equals(targetLabelClean, ignoreCase = true)
+        }
+        closestToOrdinal(exactAll)?.let { return it }
+    }
+
+    // Pass 4: exact language + forced flag
+    val langForced = sameTypeIndices.filter { i ->
+        val c = containerTracks[i]
+        langExact(c) && c.isForced == targetSub.isForced
+    }
+    closestToOrdinal(langForced)?.let { return it }
+
+    // Pass 5: exact language
+    val langOnly = sameTypeIndices.filter { i -> langExact(containerTracks[i]) }
+    closestToOrdinal(langOnly)?.let { return it }
+
+    // Pass 6: same-type ordinal fallback (e.g. untagged container tracks)
+    if (embeddedOrdinal in containerTracks.indices &&
+        containerTracks[embeddedOrdinal].isBitmap == targetSub.isBitmapSubtitle
+    ) {
+        return embeddedOrdinal
+    }
+    if (sameTypeOrdinal in sameTypeIndices.indices) {
+        return sameTypeIndices[sameTypeOrdinal]
+    }
+    return -1
+}
+
+/**
+ * Text subtitle tracks attached to ExoPlayer's MediaItem as HTTP VTT sidecars.
+ * Always empty: embedded MKV tracks decode natively via MatroskaExtractor in Direct Play
+ * (avoiding concurrent Jellyfin ffmpeg extractions and preserving ASS styling), while all
+ * external text tracks, HLS text tracks, and offset/reloaded tracks render via the decoupled
+ * in-memory [WebVttShifter] cue overlay with zero ExoPlayer reloads.
  */
 internal fun selectSidecarSubtitleTracks(
     subtitleTracks: List<PlayerSubtitleTrack>,
     isHls: Boolean,
     selectedSubtitleId: String?,
-): List<PlayerSubtitleTrack> =
-    subtitleTracks
-        .filter { it.isTextSubtitle && it.deliveryUri.isNotBlank() }
-        .filter { !isHls || it.isExternal || it.id == selectedSubtitleId }
+): List<PlayerSubtitleTrack> = emptyList()
 
 /** True when two track entries describe the same subtitle file/stream (ids are just `sub:<index>`). */
 internal fun subtitleTrackIdentityMatches(a: PlayerSubtitleTrack, b: PlayerSubtitleTrack): Boolean =
@@ -469,22 +607,14 @@ internal fun subtitleTrackIdentityMatches(a: PlayerSubtitleTrack, b: PlayerSubti
         subtitleLanguagesMatch(a.language, b.language)
 
 /**
- * Whether selecting [track] requires re-preparing ExoPlayer so the sidecar actually gets attached.
- *
- * [attachedSidecars] is the set of sidecars (by id) on the MediaItem ExoPlayer is currently playing,
- * or null if nothing has been prepared yet. A newly discovered external text track (downloaded from
- * PC Control / Jellyfin Web after playback started) is missing from that map, and an external track
- * whose stream index got reused by a different file no longer matches its attached entry.
+ * Subtitle selection never requires re-preparing ExoPlayer's MediaItem: embedded tracks switch
+ * natively via TrackSelectionParameters in Direct Play, and external/HLS/offset text tracks
+ * render via the decoupled in-memory [WebVttShifter] cue overlay (so SyncPlay never buffers).
  */
 internal fun subtitleSelectionNeedsPlayerReload(
     track: PlayerSubtitleTrack?,
     attachedSidecars: Map<String, PlayerSubtitleTrack>?,
-): Boolean {
-    if (track == null || attachedSidecars == null) return false
-    if (!track.isExternal || !track.isTextSubtitle || track.deliveryUri.isBlank()) return false
-    val attached = attachedSidecars[track.id] ?: return true
-    return !subtitleTrackIdentityMatches(attached, track)
-}
+): Boolean = false
 
 /**
  * Autoplay flag for in-place stream reloads that only re-attach subtitles.
@@ -521,13 +651,14 @@ internal data class SubtitleTrackRefreshPlan(
     val tracks: List<PlayerSubtitleTrack>,
     val selectedSubtitleId: String?,
     val reloadRequired: Boolean,
+    val cuesRefreshRequired: Boolean = false,
 )
 
 /**
  * Decides how to apply a background PlaybackInfo refresh (Subtitles drawer opened).
  * Returns null when no new subtitle tracks appeared, so the UI state is left untouched.
  * Keeps the current selection pointed at the same subtitle file even if Jellyfin re-indexed it,
- * and only requests a player reload when the selected sidecar no longer matches what ExoPlayer has.
+ * and signals [cuesRefreshRequired] when in-memory cues should be refreshed without reloading ExoPlayer.
  */
 internal fun planSubtitleTrackRefresh(
     previousTracks: List<PlayerSubtitleTrack>,
@@ -556,10 +687,14 @@ internal fun planSubtitleTrackRefresh(
         }
     }
     val newSelected = updatedTracks.firstOrNull { it.id == newSelectedId }
+    val cuesRefresh = newSelected != null &&
+        newSelected.isTextSubtitle &&
+        (prevSelected == null || newSelected.id != prevSelected.id || !subtitleTrackIdentityMatches(newSelected, prevSelected))
     return SubtitleTrackRefreshPlan(
         tracks = updatedTracks,
         selectedSubtitleId = newSelectedId,
-        reloadRequired = subtitleSelectionNeedsPlayerReload(newSelected, attachedSidecars),
+        reloadRequired = false,
+        cuesRefreshRequired = cuesRefresh,
     )
 }
 
@@ -607,12 +742,16 @@ data class PlayerUiState(
     val selectedSubtitleId: String? = null,
     val subtitleOffsetMs: Long = 0L,
     val activeSubtitleCues: List<WebVttCue> = emptyList(),
+    val forceInMemorySubtitleOverlay: Boolean = false,
     val subtitleCacheBust: Long = 0L,
     val shiftedSubtitleUri: String? = null,
     val shiftedSubtitleTrackId: String? = null,
     val applyingSubtitleOffset: Boolean = false,
     val subtitleSyncServerConfigured: Boolean = false,
+    val subtitleCapabilitiesProbed: Boolean = false,
     val subtitleCanWriteFile: Boolean = false,
+    val subtitleCanShiftFile: Boolean = false,
+    val subtitleCanAutoSync: Boolean = false,
     val subtitleHasBackup: Boolean = false,
     val subtitleAutoSyncBusy: Boolean = false,
     val subtitleSaveBusy: Boolean = false,
@@ -716,12 +855,19 @@ class PlayerViewModel(
     private var progressJob: Job? = null
     private var nextEpCountdownJob: Job? = null
     private var toastJob: Job? = null
-    private var subOffsetJob: Job? = null
+    private var subCueFetchJob: Job? = null
+    private var activeCueFetchKey: String? = null
+    private var rollbackOffsetForActiveFetch: Long? = null
+    private var showSyncToastForActiveFetch: Boolean = false
     private var subStatusProbeJob: Job? = null
     private var subAutoSyncJob: Job? = null
     private var subSaveJob: Job? = null
     private var subRestoreJob: Job? = null
     private var subtitleTracksRefreshJob: Job? = null
+    private var remoteSubtitleJob: Job? = null
+    private var remoteSubDownloadJob: Job? = null
+    private var remoteSubSearchJob: Job? = null
+    private var lastRemoteSubtitleVersion: String? = null
 
     /** Sidecars (by track id) attached to the MediaItem ExoPlayer is currently playing; reported by PlayerScreen. */
     private var attachedSidecarSubtitles: Map<String, PlayerSubtitleTrack>? = null
@@ -804,7 +950,11 @@ class PlayerViewModel(
                         selectAudioTrack(cmd.streamIndex, closeAfter = false)
                     }
                     is SyncPlayPlayerCommand.RemoteSetSubtitleStream -> {
-                        handleRemoteSubtitleSelection(cmd.streamIndex)
+                        handleRemoteSubtitleSelection(
+                            streamIndex = cmd.streamIndex,
+                            reload = cmd.reload,
+                            version = cmd.version,
+                        )
                     }
                     is SyncPlayPlayerCommand.RemoteSetPlaybackRate -> {
                         setPlaybackRate(cmd.rate)
@@ -874,11 +1024,15 @@ class PlayerViewModel(
         loadJob?.cancel()
         progressJob?.cancel()
         nextEpCountdownJob?.cancel()
-        subOffsetJob?.cancel()
-        subStatusProbeJob?.cancel()
-        subAutoSyncJob?.cancel()
-        subSaveJob?.cancel()
-        subRestoreJob?.cancel()
+        cancelTrackScopedSubtitleJobs()
+        remoteSubtitleJob?.cancel()
+        remoteSubtitleJob = null
+        subtitleTracksRefreshJob?.cancel()
+        subtitleTracksRefreshJob = null
+        remoteSubDownloadJob?.cancel()
+        remoteSubDownloadJob = null
+        remoteSubSearchJob?.cancel()
+        remoteSubSearchJob = null
         volumeDebouncer.cancelPending()
 
         startedReported = false
@@ -887,8 +1041,8 @@ class PlayerViewModel(
         hasStartedOrSeeked = false
         stopReportedForSessionId = ""
         lastProgressReportMonoMs = 0L
-        rawVttCache.clear()
-        parsedVttCuesCache.clear()
+        lastRemoteSubtitleVersion = null
+        clearVttCaches()
 
         loadJob = viewModelScope.launch {
             _uiState.update {
@@ -902,20 +1056,26 @@ class PlayerViewModel(
                     trickplay = null,
                     subtitleOffsetMs = 0L,
                     activeSubtitleCues = emptyList(),
+                    forceInMemorySubtitleOverlay = false,
                     subtitleCacheBust = 0L,
                     shiftedSubtitleUri = null,
                     shiftedSubtitleTrackId = null,
                     applyingSubtitleOffset = false,
                     subtitleSyncServerConfigured = pcApiSubsyncClient?.isConfigured == true,
+                    subtitleCapabilitiesProbed = false,
                     subtitleCanWriteFile = false,
+                    subtitleCanShiftFile = false,
+                    subtitleCanAutoSync = false,
                     subtitleHasBackup = false,
                     subtitleAutoSyncBusy = false,
                     subtitleSaveBusy = false,
                     subtitleRestoreBusy = false,
                     subtitleSyncStatusMessage = null,
                     subtitleSyncError = null,
+                    remoteSubSearching = false,
                     remoteSubResults = emptyList(),
                     remoteSubError = null,
+                    downloadingRemoteSubId = null,
                     previousEpisode = null,
                     nextEpisode = null,
                     nextEpisodeDismissed = false,
@@ -991,6 +1151,7 @@ class PlayerViewModel(
                     }
 
                     startPeriodicProgressReporting()
+                    syncInMemorySubtitlesIfNeeded()
                     fetchMediaSegments(item.id)
                     if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
                         fetchAdjacentEpisodes(item)
@@ -1102,8 +1263,11 @@ class PlayerViewModel(
             reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
         }
         hlsFallbackAttempted = false
-        rawVttCache.clear()
-        parsedVttCuesCache.clear()
+        cancelTrackScopedSubtitleJobs()
+        remoteSubtitleJob?.cancel()
+        remoteSubtitleJob = null
+        lastRemoteSubtitleVersion = null
+        clearVttCaches()
         val chosenSource = switched.mediaSources.firstOrNull { it.id == switched.mediaSourceId }
         showToast("Version: ${chosenSource?.label ?: switched.mediaSourceId}")
 
@@ -1115,16 +1279,25 @@ class PlayerViewModel(
                 isHls = false,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                autoPlayOnLoad = subtitleReloadAutoPlay(cur),
                 audioTracks = audioTracks,
                 selectedAudioIndex = defaultAudio,
                 subtitleTracks = subtitleTracks,
                 selectedSubtitleId = defaultSub,
                 subtitleOffsetMs = 0L,
                 activeSubtitleCues = emptyList(),
+                forceInMemorySubtitleOverlay = false,
                 shiftedSubtitleUri = null,
                 shiftedSubtitleTrackId = null,
+                applyingSubtitleOffset = false,
+                subtitleCapabilitiesProbed = false,
+                subtitleCanWriteFile = false,
+                subtitleCanShiftFile = false,
+                subtitleCanAutoSync = false,
                 subtitleHasBackup = false,
+                subtitleAutoSyncBusy = false,
+                subtitleSaveBusy = false,
+                subtitleRestoreBusy = false,
                 subtitleSyncStatusMessage = null,
                 subtitleSyncError = null,
                 isBuffering = true,
@@ -1132,6 +1305,7 @@ class PlayerViewModel(
                 error = null,
             )
         }
+        syncInMemorySubtitlesIfNeeded()
     }
 
     fun switchToHlsFallback(reason: String = "Switching to transcoded stream…") {
@@ -1154,11 +1328,12 @@ class PlayerViewModel(
                 isHls = true,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                autoPlayOnLoad = !syncPlayManager.state.value.joined,
+                autoPlayOnLoad = subtitleReloadAutoPlay(cur),
                 isBuffering = true,
                 error = null,
             )
         }
+        syncInMemorySubtitlesIfNeeded()
     }
 
     fun switchToDirectPlay() {
@@ -1178,11 +1353,12 @@ class PlayerViewModel(
                 isHls = false,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                autoPlayOnLoad = !syncPlayManager.state.value.joined,
+                autoPlayOnLoad = subtitleReloadAutoPlay(cur),
                 isBuffering = true,
                 error = null,
             )
         }
+        syncInMemorySubtitlesIfNeeded()
     }
 
     fun setAspectMode(mode: AspectMode) {
@@ -1231,6 +1407,7 @@ class PlayerViewModel(
                     streamUrl = hlsUrl,
                     streamVersion = cur.streamVersion + 1,
                     startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                    autoPlayOnLoad = subtitleReloadAutoPlay(cur),
                     isBuffering = true,
                     activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
                 )
@@ -1298,46 +1475,132 @@ class PlayerViewModel(
     }
 
     fun resetAudioDelay() {
+        if (_uiState.value.playerPrefs.audioDelayMs == 0L) return
         persistPlayerPrefsUpdate { it.copy(audioDelayMs = 0L) }
         showToast("Audio delay reset")
     }
 
     // ------------------------------------------------------------------ Subtitles, Styling, Offset & Remote Search
 
+    private fun subtitleCueCacheKey(
+        itemId: String,
+        mediaSourceId: String,
+        streamIndex: Int,
+        cacheBust: Long,
+    ): String = "$itemId:$mediaSourceId:$streamIndex:$cacheBust"
+
+    private fun clearVttCaches() {
+        rawVttCache.clear()
+        parsedVttCuesCache.clear()
+    }
+
+    private fun nextCacheBust(): Long {
+        val now = System.currentTimeMillis()
+        val prev = _uiState.value.subtitleCacheBust
+        return if (now > prev) now else prev + 1L
+    }
+
+    private fun cancelTrackScopedSubtitleJobs() {
+        subCueFetchJob?.cancel()
+        subCueFetchJob = null
+        activeCueFetchKey = null
+        rollbackOffsetForActiveFetch = null
+        showSyncToastForActiveFetch = false
+        subStatusProbeJob?.cancel()
+        subStatusProbeJob = null
+        subAutoSyncJob?.cancel()
+        subAutoSyncJob = null
+        subSaveJob?.cancel()
+        subSaveJob = null
+        subRestoreJob?.cancel()
+        subRestoreJob = null
+    }
+
+    private fun isSameSubtitleTrackContext(
+        itemId: String,
+        mediaSourceId: String,
+        trackId: String,
+        cacheBust: Long,
+    ): Boolean {
+        val cur = _uiState.value
+        val curItem = cur.item ?: return false
+        return curItem.id == itemId &&
+            curItem.mediaSourceId == mediaSourceId &&
+            cur.selectedSubtitleId == trackId &&
+            cur.subtitleCacheBust == cacheBust
+    }
+
+    private fun syncInMemorySubtitlesIfNeeded(
+        rollbackOffsetOnFailure: Long? = null,
+        showSyncToastOnSuccess: Boolean = false,
+    ) {
+        val st = _uiState.value
+        val item = st.item ?: return
+        val track = st.selectedSubtitleTrack
+        if (shouldUseInMemorySubtitleOverlay(
+                track = track,
+                isHls = st.isHls,
+                subtitleOffsetMs = st.subtitleOffsetMs,
+                forceInMemoryOverlay = st.forceInMemorySubtitleOverlay,
+            ) && track != null
+        ) {
+            ensureInMemorySubtitleCuesLoaded(
+                item = item,
+                track = track,
+                cacheBust = st.subtitleCacheBust,
+                rollbackOffsetOnFailure = rollbackOffsetOnFailure,
+                showSyncToastOnSuccess = showSyncToastOnSuccess,
+            )
+        } else {
+            subCueFetchJob?.cancel()
+            subCueFetchJob = null
+            activeCueFetchKey = null
+            rollbackOffsetForActiveFetch = null
+            showSyncToastForActiveFetch = false
+            if (st.applyingSubtitleOffset) {
+                _uiState.update { it.copy(applyingSubtitleOffset = false) }
+            }
+        }
+    }
+
     fun selectSubtitleTrack(
         subtitleId: String?,
         closeAfter: Boolean = true,
         persistPreference: Boolean = true,
     ) {
-        subOffsetJob?.cancel()
-        subStatusProbeJob?.cancel()
+        val curBefore = _uiState.value
+        val trackChanged = curBefore.selectedSubtitleId != subtitleId
+        if (trackChanged) {
+            cancelTrackScopedSubtitleJobs()
+            remoteSubtitleJob?.cancel()
+            remoteSubtitleJob = null
+        }
         val chosenTrack = subtitleId?.let { id ->
-            _uiState.value.subtitleTracks.firstOrNull { it.id == id }
+            curBefore.subtitleTracks.firstOrNull { it.id == id }
         }
-        // A track discovered after ExoPlayer prepared the MediaItem has no sidecar attached yet:
-        // re-prepare in place so ExoPlayer actually loads and renders it.
-        val needsReload = subtitleSelectionNeedsPlayerReload(chosenTrack, attachedSidecarSubtitles)
-        if (needsReload) {
-            rawVttCache.clear()
-            parsedVttCuesCache.clear()
-        }
+        val configured = pcApiSubsyncClient?.isConfigured == true
+        val optimisticWrite = configured && chosenTrack?.isExternal == true && !chosenTrack.isBitmapSubtitle
         _uiState.update { cur ->
-            val trackChanged = cur.selectedSubtitleId != subtitleId
+            val changed = cur.selectedSubtitleId != subtitleId
             cur.copy(
                 selectedSubtitleId = subtitleId,
-                subtitleOffsetMs = if (trackChanged) 0L else cur.subtitleOffsetMs,
-                activeSubtitleCues = if (trackChanged) emptyList() else cur.activeSubtitleCues,
-                shiftedSubtitleUri = if (trackChanged) null else cur.shiftedSubtitleUri,
-                shiftedSubtitleTrackId = if (trackChanged) null else cur.shiftedSubtitleTrackId,
-                subtitleHasBackup = if (trackChanged) false else cur.subtitleHasBackup,
-                subtitleCanWriteFile = if (trackChanged) (chosenTrack?.isExternal == true) else cur.subtitleCanWriteFile,
-                subtitleSyncStatusMessage = if (trackChanged) null else cur.subtitleSyncStatusMessage,
-                subtitleSyncError = if (trackChanged) null else cur.subtitleSyncError,
+                subtitleOffsetMs = if (changed) 0L else cur.subtitleOffsetMs,
+                activeSubtitleCues = if (changed) emptyList() else cur.activeSubtitleCues,
+                forceInMemorySubtitleOverlay = if (changed) false else cur.forceInMemorySubtitleOverlay,
+                shiftedSubtitleUri = if (changed) null else cur.shiftedSubtitleUri,
+                shiftedSubtitleTrackId = if (changed) null else cur.shiftedSubtitleTrackId,
+                applyingSubtitleOffset = if (changed) false else cur.applyingSubtitleOffset,
+                subtitleCapabilitiesProbed = if (changed) false else cur.subtitleCapabilitiesProbed,
+                subtitleHasBackup = if (changed) false else cur.subtitleHasBackup,
+                subtitleCanWriteFile = if (changed) optimisticWrite else cur.subtitleCanWriteFile,
+                subtitleCanShiftFile = if (changed) optimisticWrite else cur.subtitleCanShiftFile,
+                subtitleCanAutoSync = if (changed) optimisticWrite else cur.subtitleCanAutoSync,
+                subtitleAutoSyncBusy = if (changed) false else cur.subtitleAutoSyncBusy,
+                subtitleSaveBusy = if (changed) false else cur.subtitleSaveBusy,
+                subtitleRestoreBusy = if (changed) false else cur.subtitleRestoreBusy,
+                subtitleSyncStatusMessage = if (changed) null else cur.subtitleSyncStatusMessage,
+                subtitleSyncError = if (changed) null else cur.subtitleSyncError,
                 activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
-                subtitleCacheBust = if (needsReload) System.currentTimeMillis() else cur.subtitleCacheBust,
-                streamVersion = if (needsReload) cur.streamVersion + 1 else cur.streamVersion,
-                startPositionMs = if (needsReload) cur.currentPositionMs.coerceAtLeast(0L) else cur.startPositionMs,
-                autoPlayOnLoad = if (needsReload) subtitleReloadAutoPlay(cur) else cur.autoPlayOnLoad,
             )
         }
         if (persistPreference) {
@@ -1357,6 +1620,7 @@ class PlayerViewModel(
                 }
             }
         }
+        syncInMemorySubtitlesIfNeeded()
         showToast(if (subtitleId == null) "Subtitles off" else "Subtitles updated")
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
     }
@@ -1364,21 +1628,21 @@ class PlayerViewModel(
     private fun subtitleReloadAutoPlay(cur: PlayerUiState): Boolean {
         val sp = syncPlayManager.state.value
         return resolveSubtitleReloadAutoPlay(
-            localIsPlaying = cur.isPlaying,
+            localIsPlaying = cur.isPlaying || (!hasStartedOrSeeked && cur.autoPlayOnLoad),
             syncPlayJoined = sp.joined,
             syncPlayGroupState = sp.groupState,
         )
     }
 
-    /** Called by PlayerScreen every time it hands a new MediaItem (with VTT sidecars) to ExoPlayer. */
+    /** Called by PlayerScreen every time it hands a new MediaItem to ExoPlayer. */
     fun onSubtitleSidecarsAttached(sidecars: List<PlayerSubtitleTrack>) {
         attachedSidecarSubtitles = sidecars.associateBy { it.id }
     }
 
     /**
      * Picks up subtitles added outside the app (PC Control, Jellyfin Web) while this item is playing.
-     * Only touches UI state when new tracks appeared; playback continues untouched unless the
-     * currently selected sidecar was re-indexed by Jellyfin and must be re-attached.
+     * Only touches UI state when new tracks appeared; playback continues untouched and any moved
+     * external track refreshes its cues in memory without reloading ExoPlayer.
      */
     private fun refreshSubtitleTracksInBackground() {
         val st = _uiState.value
@@ -1397,60 +1661,138 @@ class PlayerViewModel(
                 selectedSubtitleId = cur0.selectedSubtitleId,
                 attachedSidecars = attachedSidecarSubtitles,
             ) ?: return@launch
-            rawVttCache.clear()
-            parsedVttCuesCache.clear()
+            clearVttCaches()
             val selectionMoved = plan.selectedSubtitleId != cur0.selectedSubtitleId
+            val needsCueRefresh = selectionMoved || plan.cuesRefreshRequired
+            val nextBust = if (needsCueRefresh) nextCacheBust() else cur0.subtitleCacheBust
+            if (needsCueRefresh) {
+                subCueFetchJob?.cancel()
+                subCueFetchJob = null
+                activeCueFetchKey = null
+            }
             _uiState.update { cur ->
                 cur.copy(
                     item = refreshed,
                     subtitleTracks = plan.tracks,
                     selectedSubtitleId = plan.selectedSubtitleId,
-                    activeSubtitleCues = if (selectionMoved) emptyList() else cur.activeSubtitleCues,
-                    shiftedSubtitleUri = if (selectionMoved) null else cur.shiftedSubtitleUri,
-                    shiftedSubtitleTrackId = if (selectionMoved) null else cur.shiftedSubtitleTrackId,
-                    subtitleCacheBust = if (plan.reloadRequired) System.currentTimeMillis() else cur.subtitleCacheBust,
-                    streamVersion = if (plan.reloadRequired) cur.streamVersion + 1 else cur.streamVersion,
-                    startPositionMs = if (plan.reloadRequired) cur.currentPositionMs.coerceAtLeast(0L) else cur.startPositionMs,
-                    autoPlayOnLoad = if (plan.reloadRequired) subtitleReloadAutoPlay(cur) else cur.autoPlayOnLoad,
+                    activeSubtitleCues = if (needsCueRefresh) emptyList() else cur.activeSubtitleCues,
+                    shiftedSubtitleUri = if (needsCueRefresh) null else cur.shiftedSubtitleUri,
+                    shiftedSubtitleTrackId = if (needsCueRefresh) null else cur.shiftedSubtitleTrackId,
+                    subtitleCacheBust = nextBust,
                 )
+            }
+            if (needsCueRefresh) {
+                syncInMemorySubtitlesIfNeeded()
             }
             val added = plan.tracks.size - cur0.subtitleTracks.size
             if (added > 0) showToast(if (added == 1) "New subtitle found" else "$added new subtitles found")
         }
     }
 
-    private fun handleRemoteSubtitleSelection(streamIndex: Int) {
+    private fun handleRemoteSubtitleSelection(
+        streamIndex: Int,
+        reload: Boolean = false,
+        version: String? = null,
+    ) {
+        val cleanVersion = version?.trim()?.takeIf { it.isNotEmpty() }
+        val versionChanged = cleanVersion != null && cleanVersion != lastRemoteSubtitleVersion
+        if (cleanVersion != null) {
+            lastRemoteSubtitleVersion = cleanVersion
+        }
+
         if (streamIndex < 0) {
-            selectSubtitleTrack(null, closeAfter = false)
+            remoteSubtitleJob?.cancel()
+            remoteSubtitleJob = null
+            selectSubtitleTrack(null, closeAfter = false, persistPreference = false)
             return
         }
-        val existing = _uiState.value.subtitleTracks.firstOrNull { it.streamIndex == streamIndex }
-        if (existing != null) {
-            selectSubtitleTrack(existing.id, closeAfter = false)
+
+        val forceReload = reload || versionChanged
+        val curState = _uiState.value
+        val existing = curState.subtitleTracks.firstOrNull { it.streamIndex == streamIndex }
+        if (existing != null && !forceReload) {
+            selectSubtitleTrack(existing.id, closeAfter = false, persistPreference = false)
             return
         }
-        // Newly added subtitle from remote device — refresh PlaybackInfo (falling back to getItem) and reload
-        val item = _uiState.value.item ?: return
-        viewModelScope.launch {
-            val refreshed = fetchRefreshedMediaItem(item) ?: return@launch
-            val tracks = buildSubtitleTracks(refreshed)
-            val target = tracks.firstOrNull { it.streamIndex == streamIndex } ?: return@launch
-            rawVttCache.clear()
-            parsedVttCuesCache.clear()
+
+        val item = curState.item ?: return
+        remoteSubtitleJob?.cancel()
+        remoteSubtitleJob = viewModelScope.launch {
+            var resolvedItem: MediaItem? = null
+            var resolvedTracks: List<PlayerSubtitleTrack> = emptyList()
+            var target: PlayerSubtitleTrack? = null
+
+            if (existing != null) {
+                // Force reload of an existing track (modified/auto-synced/saved/restored/overwritten at same index)
+                val refreshed = fetchRefreshedMediaItem(item) ?: item
+                if (_uiState.value.item?.id != item.id) return@launch
+                val tracks = buildSubtitleTracks(refreshed)
+                resolvedItem = refreshed
+                resolvedTracks = tracks
+                target = tracks.firstOrNull { it.streamIndex == streamIndex } ?: existing
+            } else {
+                // Newly added subtitle from remote device — retry PlaybackInfo with backoff while Jellyfin indexes
+                val retryDelaysMs = longArrayOf(0L, 600L, 1_200L, 1_800L)
+                for (delayMs in retryDelaysMs) {
+                    if (delayMs > 0L) delay(delayMs)
+                    if (_uiState.value.item?.id != item.id) return@launch
+                    val refreshed = fetchRefreshedMediaItem(item) ?: continue
+                    val tracks = buildSubtitleTracks(refreshed)
+                    val found = tracks.firstOrNull { it.streamIndex == streamIndex }
+                    if (found != null) {
+                        resolvedItem = refreshed
+                        resolvedTracks = tracks
+                        target = found
+                        break
+                    }
+                }
+            }
+
+            val finalItem = resolvedItem ?: return@launch
+            val finalTarget = target ?: return@launch
+            if (_uiState.value.item?.id != item.id) return@launch
+
+            val wasAlreadySelected = _uiState.value.selectedSubtitleId == finalTarget.id
+            cancelTrackScopedSubtitleJobs()
+            clearVttCaches()
+            val bust = nextCacheBust()
+            val configured = pcApiSubsyncClient?.isConfigured == true
+            val optimisticWrite = configured && finalTarget.isExternal && !finalTarget.isBitmapSubtitle
+            val useForcedOverlay = forceReload && finalTarget.isTextSubtitle && finalTarget.deliveryUri.isNotBlank()
+
             _uiState.update { cur ->
                 cur.copy(
-                    item = refreshed,
-                    subtitleTracks = tracks,
-                    selectedSubtitleId = target.id,
+                    item = finalItem,
+                    subtitleTracks = resolvedTracks.ifEmpty { cur.subtitleTracks },
+                    selectedSubtitleId = finalTarget.id,
                     subtitleOffsetMs = 0L,
                     activeSubtitleCues = emptyList(),
-                    subtitleCacheBust = System.currentTimeMillis(),
-                    streamVersion = cur.streamVersion + 1,
-                    startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                    autoPlayOnLoad = subtitleReloadAutoPlay(cur),
+                    forceInMemorySubtitleOverlay = useForcedOverlay,
+                    subtitleCacheBust = bust,
+                    shiftedSubtitleUri = null,
+                    shiftedSubtitleTrackId = null,
+                    applyingSubtitleOffset = false,
+                    subtitleCapabilitiesProbed = false,
+                    subtitleCanWriteFile = optimisticWrite,
+                    subtitleCanShiftFile = optimisticWrite,
+                    subtitleCanAutoSync = optimisticWrite,
+                    subtitleHasBackup = false,
+                    subtitleAutoSyncBusy = false,
+                    subtitleSaveBusy = false,
+                    subtitleRestoreBusy = false,
+                    subtitleSyncStatusMessage = null,
+                    subtitleSyncError = null,
                 )
             }
-            showToast("Subtitles: ${target.label}")
+            syncInMemorySubtitlesIfNeeded()
+            sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+            showToast(
+                if (forceReload && wasAlreadySelected) {
+                    "Subtitles reloaded: ${finalTarget.label}"
+                } else {
+                    "Subtitles: ${finalTarget.label}"
+                },
+            )
         }
     }
 
@@ -1500,13 +1842,28 @@ class PlayerViewModel(
     fun resetSubtitleOffset() {
         val st = _uiState.value
         if (st.subtitleOffsetMs == 0L) return
-        subOffsetJob?.cancel()
-        _uiState.update {
-            it.copy(
+        val stillNeedsOverlay = shouldUseInMemorySubtitleOverlay(
+            track = st.selectedSubtitleTrack,
+            isHls = st.isHls,
+            subtitleOffsetMs = 0L,
+            forceInMemoryOverlay = st.forceInMemorySubtitleOverlay,
+        )
+        if (!stillNeedsOverlay) {
+            subCueFetchJob?.cancel()
+            subCueFetchJob = null
+            activeCueFetchKey = null
+            rollbackOffsetForActiveFetch = null
+            showSyncToastForActiveFetch = false
+        } else {
+            rollbackOffsetForActiveFetch = null
+            showSyncToastForActiveFetch = false
+        }
+        _uiState.update { cur ->
+            cur.copy(
                 subtitleOffsetMs = 0L,
                 shiftedSubtitleUri = null,
                 shiftedSubtitleTrackId = null,
-                applyingSubtitleOffset = false,
+                applyingSubtitleOffset = if (stillNeedsOverlay) cur.applyingSubtitleOffset else false,
                 subtitleSyncError = null,
             )
         }
@@ -1515,7 +1872,8 @@ class PlayerViewModel(
 
     /**
      * Applies live subtitle offset in memory via parsed WebVTT cues — ZERO video stream reload
-     * and instant (<1ms) response on subsequent coarse/fine nudges.
+     * and instant (<1ms) response on subsequent coarse/fine nudges. Rapid keypresses while the
+     * one-time VTT fetch is in flight update only `subtitleOffsetMs` without cancelling the HTTP fetch.
      */
     private fun applyInMemorySubtitleOffset(track: PlayerSubtitleTrack, targetOffsetMs: Long) {
         val st = _uiState.value
@@ -1525,10 +1883,9 @@ class PlayerViewModel(
             return
         }
 
-        val cacheKey = "${item.id}:${item.mediaSourceId}:${track.streamIndex}:${st.subtitleCacheBust}"
+        val cacheKey = subtitleCueCacheKey(item.id, item.mediaSourceId, track.streamIndex, st.subtitleCacheBust)
         val cachedCues = parsedVttCuesCache[cacheKey]
         if (cachedCues != null) {
-            subOffsetJob?.cancel()
             _uiState.update { cur ->
                 cur.copy(
                     subtitleOffsetMs = targetOffsetMs,
@@ -1541,45 +1898,153 @@ class PlayerViewModel(
             return
         }
 
-        _uiState.update {
-            it.copy(
+        val previousOffsetMs = st.subtitleOffsetMs
+        if (activeCueFetchKey == cacheKey && subCueFetchJob?.isActive == true) {
+            // Deduplicate: keep the in-flight HTTP fetch running and update only the target offset
+            if (rollbackOffsetForActiveFetch == null) {
+                rollbackOffsetForActiveFetch = previousOffsetMs
+            }
+            showSyncToastForActiveFetch = true
+            _uiState.update { cur ->
+                cur.copy(
+                    subtitleOffsetMs = targetOffsetMs,
+                    applyingSubtitleOffset = true,
+                    subtitleSyncError = null,
+                )
+            }
+            return
+        }
+
+        _uiState.update { cur ->
+            cur.copy(
                 subtitleOffsetMs = targetOffsetMs,
                 applyingSubtitleOffset = true,
                 subtitleSyncError = null,
             )
         }
-        subOffsetJob?.cancel()
-        subOffsetJob = viewModelScope.launch {
-            val effectiveUri = WebVttShifter.withCacheBustQueryParam(track.deliveryUri, _uiState.value.subtitleCacheBust)
-            val rawVtt = rawVttCache[cacheKey] ?: when (val fetched = jellyfinApi.fetchSubtitleVttText(effectiveUri)) {
-                is JfResult.Ok -> fetched.data.also { rawVttCache[cacheKey] = it }
-                is JfResult.Err -> {
-                    _uiState.update {
-                        it.copy(
-                            applyingSubtitleOffset = false,
-                            subtitleSyncError = "Could not load subtitle for live sync",
-                        )
-                    }
-                    showToast("Could not load subtitle for offset")
-                    return@launch
+        ensureInMemorySubtitleCuesLoaded(
+            item = item,
+            track = track,
+            cacheBust = st.subtitleCacheBust,
+            rollbackOffsetOnFailure = previousOffsetMs,
+            showSyncToastOnSuccess = true,
+        )
+    }
+
+    /**
+     * Fetches and parses WebVTT cues once per `(itemId, mediaSourceId, streamIndex, cacheBust)`
+     * for the decoupled in-memory `SubtitleView` cue overlay.
+     */
+    private fun ensureInMemorySubtitleCuesLoaded(
+        item: MediaItem,
+        track: PlayerSubtitleTrack,
+        cacheBust: Long,
+        rollbackOffsetOnFailure: Long? = null,
+        showSyncToastOnSuccess: Boolean = false,
+    ) {
+        if (!track.isTextSubtitle || track.isBitmapSubtitle || track.deliveryUri.isBlank()) return
+        val cacheKey = subtitleCueCacheKey(item.id, item.mediaSourceId, track.streamIndex, cacheBust)
+        val cachedCues = parsedVttCuesCache[cacheKey]
+        if (cachedCues != null) {
+            if (activeCueFetchKey != cacheKey) {
+                subCueFetchJob?.cancel()
+                subCueFetchJob = null
+                activeCueFetchKey = null
+                rollbackOffsetForActiveFetch = null
+                showSyncToastForActiveFetch = false
+            }
+            if (isSameSubtitleTrackContext(item.id, item.mediaSourceId, track.id, cacheBust)) {
+                val finalOffsetMs = _uiState.value.subtitleOffsetMs
+                _uiState.update { cur ->
+                    cur.copy(
+                        activeSubtitleCues = cachedCues,
+                        applyingSubtitleOffset = false,
+                        subtitleSyncError = null,
+                    )
+                }
+                if (showSyncToastOnSuccess && finalOffsetMs != 0L) {
+                    showToast("Subtitle sync ${WebVttShifter.formatOffsetLabel(finalOffsetMs)}")
                 }
             }
+            return
+        }
 
-            val parsedCues = withContext(Dispatchers.Default) {
-                WebVttShifter.parseCues(rawVtt)
+        if (activeCueFetchKey == cacheKey && subCueFetchJob?.isActive == true) {
+            if (rollbackOffsetOnFailure != null && rollbackOffsetForActiveFetch == null) {
+                rollbackOffsetForActiveFetch = rollbackOffsetOnFailure
             }
-            parsedVttCuesCache[cacheKey] = parsedCues
-            if (_uiState.value.selectedSubtitleId != track.id) return@launch
+            if (showSyncToastOnSuccess) {
+                showSyncToastForActiveFetch = true
+            }
+            return
+        }
 
-            val finalOffsetMs = _uiState.value.subtitleOffsetMs
-            _uiState.update { cur ->
-                cur.copy(
-                    activeSubtitleCues = parsedCues,
-                    applyingSubtitleOffset = false,
-                    subtitleSyncError = null,
-                )
+        subCueFetchJob?.cancel()
+        activeCueFetchKey = cacheKey
+        rollbackOffsetForActiveFetch = rollbackOffsetOnFailure
+        showSyncToastForActiveFetch = showSyncToastOnSuccess
+
+        _uiState.update { cur ->
+            if (cur.item?.id == item.id && cur.selectedSubtitleId == track.id) {
+                cur.copy(applyingSubtitleOffset = true, subtitleSyncError = null)
+            } else {
+                cur
             }
-            showToast("Subtitle sync ${WebVttShifter.formatOffsetLabel(finalOffsetMs)}")
+        }
+
+        subCueFetchJob = viewModelScope.launch {
+            try {
+                val effectiveUri = WebVttShifter.withCacheBustQueryParam(track.deliveryUri, cacheBust)
+                val rawVtt = rawVttCache[cacheKey] ?: when (val fetched = jellyfinApi.fetchSubtitleVttText(effectiveUri)) {
+                    is JfResult.Ok -> fetched.data.also { rawVttCache[cacheKey] = it }
+                    is JfResult.Err -> {
+                        if (isSameSubtitleTrackContext(item.id, item.mediaSourceId, track.id, cacheBust)) {
+                            val rollback = rollbackOffsetForActiveFetch
+                            val errMsg = if (rollback != null) {
+                                "Could not load subtitle for live sync"
+                            } else {
+                                "Could not load subtitle"
+                            }
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    subtitleOffsetMs = rollback ?: cur.subtitleOffsetMs,
+                                    applyingSubtitleOffset = false,
+                                    subtitleSyncError = errMsg,
+                                )
+                            }
+                            showToast(errMsg)
+                        }
+                        return@launch
+                    }
+                }
+
+                val parsedCues = withContext(Dispatchers.Default) {
+                    WebVttShifter.parseCues(rawVtt)
+                }
+                parsedVttCuesCache[cacheKey] = parsedCues
+                if (!isSameSubtitleTrackContext(item.id, item.mediaSourceId, track.id, cacheBust)) {
+                    return@launch
+                }
+
+                val finalOffsetMs = _uiState.value.subtitleOffsetMs
+                val shouldToast = showSyncToastForActiveFetch
+                _uiState.update { cur ->
+                    cur.copy(
+                        activeSubtitleCues = parsedCues,
+                        applyingSubtitleOffset = false,
+                        subtitleSyncError = null,
+                    )
+                }
+                if (shouldToast && finalOffsetMs != 0L) {
+                    showToast("Subtitle sync ${WebVttShifter.formatOffsetLabel(finalOffsetMs)}")
+                }
+            } finally {
+                if (activeCueFetchKey == cacheKey) {
+                    activeCueFetchKey = null
+                    rollbackOffsetForActiveFetch = null
+                    showSyncToastForActiveFetch = false
+                }
+            }
         }
     }
 
@@ -1589,10 +2054,14 @@ class PlayerViewModel(
         val item = st.item
         val track = st.selectedSubtitleTrack
         val configured = client?.isConfigured == true
+        val optimisticWrite = configured && track?.isExternal == true && !track.isBitmapSubtitle
         _uiState.update {
             it.copy(
                 subtitleSyncServerConfigured = configured,
-                subtitleCanWriteFile = configured && track?.isExternal == true,
+                subtitleCapabilitiesProbed = false,
+                subtitleCanWriteFile = optimisticWrite,
+                subtitleCanShiftFile = optimisticWrite,
+                subtitleCanAutoSync = optimisticWrite,
             )
         }
         if (!configured || client == null || item == null || track == null || track.isBitmapSubtitle) {
@@ -1612,7 +2081,10 @@ class PlayerViewModel(
                     if (_uiState.value.selectedSubtitleId == track.id && _uiState.value.item?.id == item.id) {
                         _uiState.update { cur ->
                             cur.copy(
+                                subtitleCapabilitiesProbed = true,
                                 subtitleCanWriteFile = res.data.canWrite,
+                                subtitleCanShiftFile = res.data.effectiveCanShiftFile,
+                                subtitleCanAutoSync = res.data.effectiveCanAutoSync,
                                 subtitleHasBackup = res.data.hasBackup,
                             )
                         }
@@ -1645,9 +2117,14 @@ class PlayerViewModel(
             }
             return
         }
+        if (st.subtitleCapabilitiesProbed && !st.subtitleCanAutoSync) {
+            _uiState.update {
+                it.copy(subtitleSyncError = "Auto-Sync is not available for this subtitle file on the server.")
+            }
+            return
+        }
         if (st.subtitleAutoSyncBusy || st.subtitleSaveBusy || st.subtitleRestoreBusy) return
 
-        subOffsetJob?.cancel()
         subAutoSyncJob?.cancel()
         _uiState.update {
             it.copy(
@@ -1665,28 +2142,42 @@ class PlayerViewModel(
                 )
             ) {
                 is SubsyncResult.Ok -> {
+                    val cur0 = _uiState.value
+                    if (cur0.item?.id != item.id || cur0.selectedSubtitleId != track.id) return@launch
                     val data = res.data
                     val offsetLabel = WebVttShifter.formatOffsetLabel(data.offsetMs)
                     val summary = "Synced $offsetLabel · Backup saved"
                     _uiState.update { cur ->
-                        cur.copy(
-                            subtitleAutoSyncBusy = false,
-                            subtitleHasBackup = data.hasBackup,
-                            subtitleSyncStatusMessage = summary,
-                            subtitleSyncError = null,
-                        )
+                        if (cur.item?.id != item.id || cur.selectedSubtitleId != track.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                subtitleAutoSyncBusy = false,
+                                subtitleHasBackup = data.hasBackup,
+                                subtitleSyncStatusMessage = summary,
+                                subtitleSyncError = null,
+                            )
+                        }
                     }
                     showToast(summary)
                     reloadActiveSubtitleTrackInPlace(
+                        expectedItemId = item.id,
+                        expectedTrackId = track.id,
                         preferredStreamIndex = data.subtitleIndex.takeIf { it >= 0 } ?: track.streamIndex,
                     )
                 }
                 is SubsyncResult.Err -> {
+                    val cur0 = _uiState.value
+                    if (cur0.item?.id != item.id || cur0.selectedSubtitleId != track.id) return@launch
                     _uiState.update { cur ->
-                        cur.copy(
-                            subtitleAutoSyncBusy = false,
-                            subtitleSyncError = res.message,
-                        )
+                        if (cur.item?.id != item.id || cur.selectedSubtitleId != track.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                subtitleAutoSyncBusy = false,
+                                subtitleSyncError = res.message,
+                            )
+                        }
                     }
                     showToast("Auto-Sync failed")
                 }
@@ -1710,9 +2201,14 @@ class PlayerViewModel(
             _uiState.update { it.copy(subtitleSyncError = "Save to .srt requires an external subtitle file.") }
             return
         }
+        if (st.subtitleCapabilitiesProbed && !st.subtitleCanShiftFile) {
+            _uiState.update {
+                it.copy(subtitleSyncError = "This subtitle file is read-only or cannot be shifted on the server.")
+            }
+            return
+        }
         if (st.subtitleAutoSyncBusy || st.subtitleSaveBusy || st.subtitleRestoreBusy) return
 
-        subOffsetJob?.cancel()
         subSaveJob?.cancel()
         _uiState.update {
             it.copy(
@@ -1730,27 +2226,41 @@ class PlayerViewModel(
                 )
             ) {
                 is SubsyncResult.Ok -> {
+                    val cur0 = _uiState.value
+                    if (cur0.item?.id != item.id || cur0.selectedSubtitleId != track.id) return@launch
                     val data = res.data
                     val summary = "Saved ${WebVttShifter.formatOffsetLabel(data.offsetMs)} to .srt"
                     _uiState.update { cur ->
-                        cur.copy(
-                            subtitleSaveBusy = false,
-                            subtitleHasBackup = data.hasBackup,
-                            subtitleSyncStatusMessage = summary,
-                            subtitleSyncError = null,
-                        )
+                        if (cur.item?.id != item.id || cur.selectedSubtitleId != track.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                subtitleSaveBusy = false,
+                                subtitleHasBackup = data.hasBackup,
+                                subtitleSyncStatusMessage = summary,
+                                subtitleSyncError = null,
+                            )
+                        }
                     }
                     showToast(summary)
                     reloadActiveSubtitleTrackInPlace(
+                        expectedItemId = item.id,
+                        expectedTrackId = track.id,
                         preferredStreamIndex = data.subtitleIndex.takeIf { it >= 0 } ?: track.streamIndex,
                     )
                 }
                 is SubsyncResult.Err -> {
+                    val cur0 = _uiState.value
+                    if (cur0.item?.id != item.id || cur0.selectedSubtitleId != track.id) return@launch
                     _uiState.update { cur ->
-                        cur.copy(
-                            subtitleSaveBusy = false,
-                            subtitleSyncError = res.message,
-                        )
+                        if (cur.item?.id != item.id || cur.selectedSubtitleId != track.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                subtitleSaveBusy = false,
+                                subtitleSyncError = res.message,
+                            )
+                        }
                     }
                     showToast("Save to .srt failed")
                 }
@@ -1769,7 +2279,6 @@ class PlayerViewModel(
         }
         if (st.subtitleAutoSyncBusy || st.subtitleSaveBusy || st.subtitleRestoreBusy) return
 
-        subOffsetJob?.cancel()
         subRestoreJob?.cancel()
         _uiState.update {
             it.copy(
@@ -1786,27 +2295,41 @@ class PlayerViewModel(
                 )
             ) {
                 is SubsyncResult.Ok -> {
+                    val cur0 = _uiState.value
+                    if (cur0.item?.id != item.id || cur0.selectedSubtitleId != track.id) return@launch
                     val data = res.data
                     val summary = "Restored original subtitle (.orig)"
                     _uiState.update { cur ->
-                        cur.copy(
-                            subtitleRestoreBusy = false,
-                            subtitleHasBackup = data.hasBackup,
-                            subtitleSyncStatusMessage = summary,
-                            subtitleSyncError = null,
-                        )
+                        if (cur.item?.id != item.id || cur.selectedSubtitleId != track.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                subtitleRestoreBusy = false,
+                                subtitleHasBackup = data.hasBackup,
+                                subtitleSyncStatusMessage = summary,
+                                subtitleSyncError = null,
+                            )
+                        }
                     }
                     showToast(summary)
                     reloadActiveSubtitleTrackInPlace(
+                        expectedItemId = item.id,
+                        expectedTrackId = track.id,
                         preferredStreamIndex = data.subtitleIndex.takeIf { it >= 0 } ?: track.streamIndex,
                     )
                 }
                 is SubsyncResult.Err -> {
+                    val cur0 = _uiState.value
+                    if (cur0.item?.id != item.id || cur0.selectedSubtitleId != track.id) return@launch
                     _uiState.update { cur ->
-                        cur.copy(
-                            subtitleRestoreBusy = false,
-                            subtitleSyncError = res.message,
-                        )
+                        if (cur.item?.id != item.id || cur.selectedSubtitleId != track.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                subtitleRestoreBusy = false,
+                                subtitleSyncError = res.message,
+                            )
+                        }
                     }
                     showToast("Restore failed")
                 }
@@ -1814,32 +2337,53 @@ class PlayerViewModel(
         }
     }
 
-    private suspend fun reloadActiveSubtitleTrackInPlace(preferredStreamIndex: Int) {
+    /**
+     * Reloads the active subtitle track in memory (cache-busted VTT fetch + cue swap) without
+     * re-preparing ExoPlayer so playback continues seamlessly and SyncPlay never reports Buffering.
+     */
+    private suspend fun reloadActiveSubtitleTrackInPlace(
+        expectedItemId: String,
+        expectedTrackId: String,
+        preferredStreamIndex: Int,
+    ) {
         val st = _uiState.value
         val currentItem = st.item ?: return
+        if (currentItem.id != expectedItemId || st.selectedSubtitleId != expectedTrackId) return
         val refreshed = fetchRefreshedMediaItem(currentItem) ?: currentItem
+        val latest = _uiState.value
+        if (latest.item?.id != expectedItemId || latest.selectedSubtitleId != expectedTrackId) return
+
         val updatedTracks = buildSubtitleTracks(refreshed)
         val chosen = updatedTracks.firstOrNull { it.streamIndex == preferredStreamIndex }
-            ?: updatedTracks.firstOrNull { it.id == st.selectedSubtitleId }
-        rawVttCache.clear()
-        parsedVttCuesCache.clear()
-        val bust = System.currentTimeMillis()
+            ?: updatedTracks.firstOrNull { it.id == latest.selectedSubtitleId }
+        subCueFetchJob?.cancel()
+        subCueFetchJob = null
+        activeCueFetchKey = null
+        rollbackOffsetForActiveFetch = null
+        showSyncToastForActiveFetch = false
+        clearVttCaches()
+        val bust = nextCacheBust()
+        val useForcedOverlay = chosen != null && chosen.isTextSubtitle && chosen.deliveryUri.isNotBlank()
         _uiState.update { cur ->
-            cur.copy(
-                item = refreshed,
-                subtitleTracks = updatedTracks,
-                selectedSubtitleId = chosen?.id ?: cur.selectedSubtitleId,
-                subtitleOffsetMs = 0L,
-                activeSubtitleCues = emptyList(),
-                subtitleCacheBust = bust,
-                shiftedSubtitleUri = null,
-                shiftedSubtitleTrackId = null,
-                applyingSubtitleOffset = false,
-                streamVersion = cur.streamVersion + 1,
-                startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                autoPlayOnLoad = subtitleReloadAutoPlay(cur),
-            )
+            if (cur.item?.id != expectedItemId || cur.selectedSubtitleId != expectedTrackId) {
+                cur
+            } else {
+                cur.copy(
+                    item = refreshed,
+                    subtitleTracks = updatedTracks,
+                    selectedSubtitleId = chosen?.id ?: cur.selectedSubtitleId,
+                    subtitleOffsetMs = 0L,
+                    activeSubtitleCues = emptyList(),
+                    forceInMemorySubtitleOverlay = useForcedOverlay,
+                    subtitleCacheBust = bust,
+                    shiftedSubtitleUri = null,
+                    shiftedSubtitleTrackId = null,
+                    applyingSubtitleOffset = false,
+                )
+            }
         }
+        syncInMemorySubtitlesIfNeeded()
+        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
     }
 
     fun openRemoteSubtitleSearch(language: String = _uiState.value.remoteSubSearchLang) {
@@ -1855,7 +2399,8 @@ class PlayerViewModel(
 
     fun searchRemoteSubtitles(language: String) {
         val itemId = _uiState.value.item?.id ?: return
-        viewModelScope.launch {
+        remoteSubSearchJob?.cancel()
+        remoteSubSearchJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     remoteSubSearchLang = language,
@@ -1865,6 +2410,7 @@ class PlayerViewModel(
             }
             when (val res = jellyfinApi.searchRemoteSubtitles(itemId, language)) {
                 is JfResult.Ok -> {
+                    if (_uiState.value.item?.id != itemId) return@launch
                     _uiState.update {
                         it.copy(
                             remoteSubSearching = false,
@@ -1874,6 +2420,7 @@ class PlayerViewModel(
                     }
                 }
                 is JfResult.Err -> {
+                    if (_uiState.value.item?.id != itemId) return@launch
                     _uiState.update {
                         it.copy(
                             remoteSubSearching = false,
@@ -1892,23 +2439,33 @@ class PlayerViewModel(
         val previousTracks = st.subtitleTracks
         val preferredLang = result.language.ifBlank { st.remoteSubSearchLang }
 
-        viewModelScope.launch {
+        remoteSubDownloadJob?.cancel()
+        remoteSubDownloadJob = viewModelScope.launch {
             _uiState.update { it.copy(downloadingRemoteSubId = result.id, remoteSubError = null) }
             when (val dl = jellyfinApi.downloadRemoteSubtitle(item.id, result.id)) {
                 is JfResult.Err -> {
-                    _uiState.update {
-                        it.copy(downloadingRemoteSubId = null, remoteSubError = dl.message)
+                    if (_uiState.value.item?.id == item.id) {
+                        _uiState.update {
+                            it.copy(downloadingRemoteSubId = null, remoteSubError = dl.message)
+                        }
+                        showToast("Subtitle download failed")
                     }
-                    showToast("Subtitle download failed")
                 }
                 is JfResult.Ok -> {
-                    showToast("Subtitle downloaded — loading…")
+                    showToast("Subtitle downloaded — indexing…")
+                    // Prompt Jellyfin to scan and index the newly downloaded sidecar immediately
+                    runCatching { jellyfinApi.refreshItemMetadata(item.id) }
+
                     var refreshedItem: MediaItem? = null
                     var detectedTrack: PlayerSubtitleTrack? = null
-                    val pollDelaysMs = longArrayOf(700L, 800L, 900L, 1_000L, 1_000L)
+                    // Backoff polling up to ~12 seconds for slower disks / network libraries
+                    val pollDelaysMs = longArrayOf(600L, 800L, 1_000L, 1_200L, 1_500L, 1_800L, 2_200L, 2_900L)
 
                     for (delayMs in pollDelaysMs) {
                         delay(delayMs)
+                        if (_uiState.value.item?.id != item.id) {
+                            return@launch
+                        }
                         val got = fetchRefreshedMediaItem(item)
                         if (got != null) {
                             refreshedItem = got
@@ -1927,45 +2484,68 @@ class PlayerViewModel(
 
                     // If the user switched items while polling, abort cleanly
                     if (_uiState.value.item?.id != item.id) {
-                        _uiState.update { it.copy(downloadingRemoteSubId = null) }
                         return@launch
                     }
 
                     val finalItem = refreshedItem ?: item
                     val finalTracks = buildSubtitleTracks(finalItem)
-                    val chosen = detectedTrack ?: resolveDownloadedSubtitleTrack(
-                        previousTracks = previousTracks,
-                        updatedTracks = finalTracks,
-                        preferredLanguage = preferredLang,
-                    )
+                    val resolution = if (detectedTrack != null) {
+                        DownloadedSubtitleResolution(track = detectedTrack, isNewlyDetected = true)
+                    } else {
+                        resolveDownloadedSubtitleResult(
+                            previousTracks = previousTracks,
+                            updatedTracks = finalTracks,
+                            preferredLanguage = preferredLang,
+                        )
+                    }
+                    val chosen = resolution.track
+                    val isNewlyDetected = resolution.isNewlyDetected
 
-                    subOffsetJob?.cancel()
-                    rawVttCache.clear()
-                    parsedVttCuesCache.clear()
+                    val shouldApplyTrack = chosen != null && (isNewlyDetected || chosen.id == _uiState.value.selectedSubtitleId)
+                    val shouldBustCache = shouldApplyTrack || finalTracks != previousTracks
+                    if (shouldApplyTrack) {
+                        cancelTrackScopedSubtitleJobs()
+                    }
+                    if (shouldBustCache) {
+                        clearVttCaches()
+                    }
+                    val nextBust = if (shouldBustCache) nextCacheBust() else _uiState.value.subtitleCacheBust
+                    val configured = pcApiSubsyncClient?.isConfigured == true
+                    val optimisticWrite = configured && chosen?.isExternal == true && !chosen.isBitmapSubtitle
 
-                    val shouldReloadPlayer = chosen != null || finalTracks != previousTracks
+                    // External text tracks render via the decoupled in-memory cue pipeline — zero ExoPlayer reload
+                    val shouldReloadPlayer = false
                     _uiState.update { cur ->
                         cur.copy(
                             item = finalItem,
                             subtitleTracks = finalTracks,
-                            selectedSubtitleId = chosen?.id ?: cur.selectedSubtitleId,
-                            subtitleOffsetMs = if (chosen != null) 0L else cur.subtitleOffsetMs,
-                            activeSubtitleCues = if (chosen != null) emptyList() else cur.activeSubtitleCues,
-                            subtitleCacheBust = if (shouldReloadPlayer) System.currentTimeMillis() else cur.subtitleCacheBust,
-                            shiftedSubtitleUri = if (chosen != null) null else cur.shiftedSubtitleUri,
-                            shiftedSubtitleTrackId = if (chosen != null) null else cur.shiftedSubtitleTrackId,
-                            subtitleHasBackup = if (chosen != null) false else cur.subtitleHasBackup,
-                            subtitleSyncStatusMessage = if (chosen != null) null else cur.subtitleSyncStatusMessage,
-                            subtitleSyncError = if (chosen != null) null else cur.subtitleSyncError,
+                            selectedSubtitleId = if (shouldApplyTrack) chosen!!.id else cur.selectedSubtitleId,
+                            subtitleOffsetMs = if (shouldApplyTrack) 0L else cur.subtitleOffsetMs,
+                            activeSubtitleCues = if (shouldApplyTrack) emptyList() else cur.activeSubtitleCues,
+                            forceInMemorySubtitleOverlay = if (shouldApplyTrack) false else cur.forceInMemorySubtitleOverlay,
+                            subtitleCacheBust = nextBust,
+                            shiftedSubtitleUri = if (shouldApplyTrack) null else cur.shiftedSubtitleUri,
+                            shiftedSubtitleTrackId = if (shouldApplyTrack) null else cur.shiftedSubtitleTrackId,
+                            applyingSubtitleOffset = if (shouldApplyTrack) false else cur.applyingSubtitleOffset,
+                            subtitleCapabilitiesProbed = if (shouldApplyTrack) false else cur.subtitleCapabilitiesProbed,
+                            subtitleCanWriteFile = if (shouldApplyTrack) optimisticWrite else cur.subtitleCanWriteFile,
+                            subtitleCanShiftFile = if (shouldApplyTrack) optimisticWrite else cur.subtitleCanShiftFile,
+                            subtitleCanAutoSync = if (shouldApplyTrack) optimisticWrite else cur.subtitleCanAutoSync,
+                            subtitleHasBackup = if (shouldApplyTrack) false else cur.subtitleHasBackup,
+                            subtitleAutoSyncBusy = if (shouldApplyTrack) false else cur.subtitleAutoSyncBusy,
+                            subtitleSaveBusy = if (shouldApplyTrack) false else cur.subtitleSaveBusy,
+                            subtitleRestoreBusy = if (shouldApplyTrack) false else cur.subtitleRestoreBusy,
+                            subtitleSyncStatusMessage = if (shouldApplyTrack) null else cur.subtitleSyncStatusMessage,
+                            subtitleSyncError = if (shouldApplyTrack) null else cur.subtitleSyncError,
                             downloadingRemoteSubId = null,
                             activeDrawer = PlayerDrawer.NONE,
                             streamVersion = if (shouldReloadPlayer) cur.streamVersion + 1 else cur.streamVersion,
-                            startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                            autoPlayOnLoad = subtitleReloadAutoPlay(cur),
+                            startPositionMs = if (shouldReloadPlayer) cur.currentPositionMs.coerceAtLeast(0L) else cur.startPositionMs,
+                            autoPlayOnLoad = if (shouldReloadPlayer) subtitleReloadAutoPlay(cur) else cur.autoPlayOnLoad,
                         )
                     }
 
-                    if (chosen != null) {
+                    if (isNewlyDetected && chosen != null) {
                         val normLang = normalizeSubtitleLanguage(chosen.language)
                             .ifBlank { normalizeSubtitleLanguage(preferredLang) }
                         persistPlayerPrefsUpdate { cur ->
@@ -1975,8 +2555,13 @@ class PlayerViewModel(
                                 preferredSubtitleForced = chosen.isForced,
                             )
                         }
+                        syncInMemorySubtitlesIfNeeded()
                         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
                         showToast("Subtitle downloaded & enabled")
+                    } else if (shouldApplyTrack) {
+                        syncInMemorySubtitlesIfNeeded()
+                        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+                        showToast("Subtitle downloaded — refreshed existing track")
                     } else {
                         showToast("Subtitle downloaded — check Audio & Subtitles")
                     }
@@ -2346,11 +2931,11 @@ class PlayerViewModel(
     }
 
     override fun onCleared() {
-        subOffsetJob?.cancel()
-        subStatusProbeJob?.cancel()
-        subAutoSyncJob?.cancel()
-        subSaveJob?.cancel()
-        subRestoreJob?.cancel()
+        cancelTrackScopedSubtitleJobs()
+        remoteSubtitleJob?.cancel()
+        subtitleTracksRefreshJob?.cancel()
+        remoteSubDownloadJob?.cancel()
+        remoteSubSearchJob?.cancel()
         volumeDebouncer.cancelPending()
         reportStopSync()
         syncPlayManager.setPlayerActive(false)

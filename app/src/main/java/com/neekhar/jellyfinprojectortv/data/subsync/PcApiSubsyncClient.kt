@@ -37,9 +37,14 @@ data class PcApiSubtitleStatusResponse(
     val subtitleIndex: Int = -1,
     val isExternal: Boolean = false,
     val canWrite: Boolean = false,
+    val canShiftFile: Boolean? = null,
+    val canAutoSync: Boolean? = null,
     val hasBackup: Boolean = false,
     val error: String? = null,
-)
+) {
+    val effectiveCanShiftFile: Boolean get() = canShiftFile ?: canWrite
+    val effectiveCanAutoSync: Boolean get() = canAutoSync ?: canWrite
+}
 
 @Serializable
 data class PcApiAutoSyncRequest(

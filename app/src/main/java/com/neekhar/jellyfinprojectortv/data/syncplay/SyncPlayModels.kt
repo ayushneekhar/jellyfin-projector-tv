@@ -467,6 +467,8 @@ sealed interface SyncPlayPlayerCommand {
 
     data class RemoteSetSubtitleStream(
         val streamIndex: Int,
+        val reload: Boolean = false,
+        val version: String? = null,
     ) : SyncPlayPlayerCommand
 
     data class RemoteSetPlaybackRate(

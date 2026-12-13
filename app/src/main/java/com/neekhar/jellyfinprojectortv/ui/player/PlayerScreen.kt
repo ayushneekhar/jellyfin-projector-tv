@@ -296,10 +296,8 @@ fun PlayerScreen(
     var isActionRowFocused by remember { mutableStateOf(false) }
     var autoFadedSegmentStartMs by remember { mutableStateOf<Long?>(null) }
 
-    val audioDelayMsRef = remember { AtomicLong(0L) }
-    LaunchedEffect(state.playerPrefs.audioDelayMs) {
-        audioDelayMsRef.set(state.playerPrefs.audioDelayMs)
-    }
+    val audioDelayMsRef = remember { AtomicLong(state.playerPrefs.audioDelayMs) }
+    var lastAppliedAudioDelayMs by remember { mutableLongStateOf(state.playerPrefs.audioDelayMs) }
 
     val rootFocusRequester = remember { FocusRequester() }
     val scrubBarFocusRequester = remember { FocusRequester() }
@@ -380,9 +378,7 @@ fun PlayerScreen(
                 return object : ForwardingAudioSink(base) {
                     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
                         val posUs = super.getCurrentPositionUs(sourceEnded)
-                        if (posUs == AudioSink.CURRENT_POSITION_NOT_SET) return posUs
-                        val offsetUs = audioDelayMsRef.get() * 1_000L
-                        return (posUs + offsetUs).coerceAtLeast(0L)
+                        return applyAudioDelayUs(posUs, audioDelayMsRef.get())
                     }
                 }
             }
@@ -396,6 +392,22 @@ fun PlayerScreen(
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+    }
+
+    // Keep BT lip-sync delay in sync; trigger a clean discontinuity/micro-seek when delay decreases
+    // so MediaCodecAudioRenderer's monotonic clock clamp never freezes video + subtitles mid-playback.
+    LaunchedEffect(state.playerPrefs.audioDelayMs, exoPlayer) {
+        val nextDelayMs = state.playerPrefs.audioDelayMs
+        val prevDelayMs = lastAppliedAudioDelayMs
+        audioDelayMsRef.set(nextDelayMs)
+        lastAppliedAudioDelayMs = nextDelayMs
+        if (nextDelayMs < prevDelayMs &&
+            exoPlayer.playbackState != Player.STATE_IDLE &&
+            exoPlayer.playbackState != Player.STATE_ENDED
+        ) {
+            val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            exoPlayer.seekTo(curPos)
+        }
     }
 
     // Night Mode / Dialogue Boost via Android LoudnessEnhancer
@@ -664,10 +676,12 @@ fun PlayerScreen(
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
     }
 
-    val useInMemorySubtitleOverlay = state.subtitleOffsetMs != 0L &&
-        state.activeSubtitleCues.isNotEmpty() &&
-        state.selectedSubtitleTrack != null &&
-        !state.selectedSubtitleTrack!!.isBitmapSubtitle
+    val useInMemorySubtitleOverlay = shouldUseInMemorySubtitleOverlay(
+        track = state.selectedSubtitleTrack,
+        isHls = state.isHls,
+        subtitleOffsetMs = state.subtitleOffsetMs,
+        forceInMemoryOverlay = state.forceInMemorySubtitleOverlay,
+    )
 
     // Load MediaItem whenever streamUrl or streamVersion changes
     var loadedPlaySessionId by remember { mutableStateOf("") }
@@ -1903,7 +1917,10 @@ fun PlayerScreen(
                     subtitleOffsetMs = state.subtitleOffsetMs,
                     applyingOffset = state.applyingSubtitleOffset,
                     syncServerConfigured = state.subtitleSyncServerConfigured,
+                    capabilitiesProbed = state.subtitleCapabilitiesProbed,
                     canWriteFile = state.subtitleCanWriteFile,
+                    canShiftFile = state.subtitleCanShiftFile,
+                    canAutoSync = state.subtitleCanAutoSync,
                     hasBackup = state.subtitleHasBackup,
                     autoSyncBusy = state.subtitleAutoSyncBusy,
                     saveBusy = state.subtitleSaveBusy,
@@ -2554,6 +2571,17 @@ private fun applySubtitleViewPrefs(
 }
 
 @OptIn(UnstableApi::class)
+internal fun applyAudioDelayUs(posUs: Long, audioDelayMs: Long): Long {
+    if (posUs == AudioSink.CURRENT_POSITION_NOT_SET) return posUs
+    val shifted = posUs + (audioDelayMs * 1_000L)
+    return if (shifted == AudioSink.CURRENT_POSITION_NOT_SET || shifted == C.TIME_UNSET) {
+        0L
+    } else {
+        shifted
+    }
+}
+
+@OptIn(UnstableApi::class)
 private fun applySubtitleSelection(
     player: ExoPlayer,
     selectedSubtitleId: String?,
@@ -2568,66 +2596,44 @@ private fun applySubtitleSelection(
         return
     }
 
-    builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-    val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
     val targetSub = subtitleTracks.firstOrNull { it.id == selectedSubtitleId }
-
-    val matchedGroup = if (targetSub?.isBitmapSubtitle == true) {
-        // Embedded bitmap subtitle (PGS / VobSub / DVB) — match container text tracks directly
-        val embeddedGroups = textGroups.filter { g ->
-            (0 until g.length).none { idx -> g.getTrackFormat(idx).id?.startsWith("sub:") == true }
-        }
-        val bitmapGroups = embeddedGroups.filter { g ->
-            (0 until g.length).any { idx ->
-                val mime = g.getTrackFormat(idx).sampleMimeType.orEmpty()
-                mime == MimeTypes.APPLICATION_PGS ||
-                    mime == MimeTypes.APPLICATION_VOBSUB ||
-                    mime == MimeTypes.APPLICATION_DVBSUBS
-            }
-        }.ifEmpty { embeddedGroups }
-
-        val bitmapOrdinal = subtitleTracks
-            .filter { it.isBitmapSubtitle }
-            .indexOfFirst { it.id == selectedSubtitleId }
-
-        bitmapGroups.firstOrNull { g ->
-            targetSub.language.isNotBlank() && (0 until g.length).any { idx ->
-                val lang = g.getTrackFormat(idx).language.orEmpty()
-                lang.equals(targetSub.language, ignoreCase = true) ||
-                    lang.take(2).equals(targetSub.language.take(2), ignoreCase = true)
-            }
-        } ?: bitmapGroups.getOrNull(bitmapOrdinal)
-            ?: embeddedGroups.firstOrNull()
-    } else {
-        // Pass 1: exact sidecar track ID match (prevents embedded tracks with the same label from hijacking)
-        textGroups.firstOrNull { group ->
-            (0 until group.length).any { idx ->
-                val fmtId = group.getTrackFormat(idx).id
-                fmtId == selectedSubtitleId || fmtId?.endsWith(":$selectedSubtitleId") == true
-            }
-        } ?: textGroups.firstOrNull { group ->
-            // Pass 2: label match on attached VTT sidecars first
-            targetSub != null && (0 until group.length).any { idx ->
-                val fmt = group.getTrackFormat(idx)
-                fmt.id?.contains("sub:") == true && !fmt.label.isNullOrBlank() && fmt.label == targetSub.label
-            }
-        } ?: textGroups.firstOrNull { group ->
-            // Pass 3: label match on any text track
-            targetSub != null && (0 until group.length).any { idx ->
-                val fmt = group.getTrackFormat(idx)
-                !fmt.label.isNullOrBlank() && fmt.label == targetSub.label
-            }
-        } ?: textGroups.firstOrNull { group ->
-            // Pass 4: language fallback
-            targetSub != null && targetSub.language.isNotBlank() && (0 until group.length).any { idx ->
-                val lang = group.getTrackFormat(idx).language.orEmpty()
-                lang.equals(targetSub.language, ignoreCase = true) ||
-                    lang.take(2).equals(targetSub.language.take(2), ignoreCase = true)
-            }
-        }
+    if (targetSub == null || targetSub.isExternal) {
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        player.trackSelectionParameters = builder.build()
+        return
     }
 
-    if (matchedGroup != null) {
+    val embeddedGroups = player.currentTracks.groups.filter { g ->
+        g.type == C.TRACK_TYPE_TEXT &&
+            g.length > 0 &&
+            (0 until g.length).none { idx -> g.getTrackFormat(idx).id?.startsWith("sub:") == true }
+    }
+    val candidates = embeddedGroups.map { g ->
+        val fmt = g.getTrackFormat(0)
+        val mime = fmt.sampleMimeType.orEmpty()
+        val isBitmap = mime == MimeTypes.APPLICATION_PGS ||
+            mime == MimeTypes.APPLICATION_VOBSUB ||
+            mime == MimeTypes.APPLICATION_DVBSUBS
+        val isForced = (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0
+        EmbeddedSubtitleCandidate(
+            isBitmap = isBitmap,
+            language = fmt.language.orEmpty(),
+            label = fmt.label.orEmpty(),
+            isForced = isForced,
+        )
+    }
+
+    val matchedIdx = matchEmbeddedSubtitleTrackIndex(
+        targetSub = targetSub,
+        subtitleTracks = subtitleTracks,
+        containerTracks = candidates,
+    )
+    val matchedGroup = embeddedGroups.getOrNull(matchedIdx)
+    if (matchedGroup == null) {
+        // Keep TRACK_TYPE_TEXT disabled until container tracks arrive and match explicitly
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+    } else {
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
         builder.setOverrideForType(TrackSelectionOverride(matchedGroup.mediaTrackGroup, listOf(0)))
     }
     player.trackSelectionParameters = builder.build()

@@ -44,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -343,6 +344,38 @@ internal fun AudioSubtitlesOverlay(
     }
 }
 
+internal data class SubtitleServerFileOpsCapability(
+    val canRunAutoSync: Boolean,
+    val canRunSaveToSrt: Boolean,
+) {
+    val canRunAny: Boolean get() = canRunAutoSync || canRunSaveToSrt
+}
+
+internal fun resolveSubtitleServerFileOpsCapability(
+    offsetEnabled: Boolean,
+    syncServerConfigured: Boolean,
+    capabilitiesProbed: Boolean,
+    canWriteFile: Boolean,
+    canShiftFile: Boolean,
+    canAutoSync: Boolean,
+    isExternalTrack: Boolean,
+): SubtitleServerFileOpsCapability {
+    if (!offsetEnabled || !syncServerConfigured) {
+        return SubtitleServerFileOpsCapability(canRunAutoSync = false, canRunSaveToSrt = false)
+    }
+    if (capabilitiesProbed) {
+        return SubtitleServerFileOpsCapability(
+            canRunAutoSync = canAutoSync,
+            canRunSaveToSrt = canShiftFile,
+        )
+    }
+    val optimistic = canWriteFile || isExternalTrack
+    return SubtitleServerFileOpsCapability(
+        canRunAutoSync = canAutoSync || optimistic,
+        canRunSaveToSrt = canShiftFile || optimistic,
+    )
+}
+
 /**
  * Subtitle Sync (Auto-Sync, Coarse/Fine live nudges, Save to .srt, Undo .orig) +
  * Text Size / Background / Margin drawer opened from Audio & Subtitles.
@@ -353,7 +386,10 @@ internal fun SubtitleStyleDrawer(
     subtitleOffsetMs: Long,
     applyingOffset: Boolean,
     syncServerConfigured: Boolean,
+    capabilitiesProbed: Boolean = false,
     canWriteFile: Boolean,
+    canShiftFile: Boolean = canWriteFile,
+    canAutoSync: Boolean = canWriteFile,
     hasBackup: Boolean,
     autoSyncBusy: Boolean,
     saveBusy: Boolean,
@@ -373,10 +409,28 @@ internal fun SubtitleStyleDrawer(
     onClose: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    val closeButtonFocus = remember { FocusRequester() }
+    val minusFineFocus = remember { FocusRequester() }
+    val backButtonFocus = remember { FocusRequester() }
     var drawerHasFocus by remember { mutableStateOf(false) }
+    var autoSyncFocused by remember { mutableStateOf(false) }
+    var resetFocused by remember { mutableStateOf(false) }
+    var saveFocused by remember { mutableStateOf(false) }
+    var restoreFocused by remember { mutableStateOf(false) }
+
     val offsetEnabled = selectedSubtitleTrack != null && !selectedSubtitleTrack.isBitmapSubtitle
     val anyFileOpBusy = autoSyncBusy || saveBusy || restoreBusy
-    val canRunServerFileOp = offsetEnabled && syncServerConfigured && (canWriteFile || selectedSubtitleTrack?.isExternal == true)
+    val fileOps = resolveSubtitleServerFileOpsCapability(
+        offsetEnabled = offsetEnabled,
+        syncServerConfigured = syncServerConfigured,
+        capabilitiesProbed = capabilitiesProbed,
+        canWriteFile = canWriteFile,
+        canShiftFile = canShiftFile,
+        canAutoSync = canAutoSync,
+        isExternalTrack = selectedSubtitleTrack?.isExternal == true,
+    )
+    val canRunAutoSync = fileOps.canRunAutoSync
+    val canRunSaveToSrt = fileOps.canRunSaveToSrt
     val activeSizeIdx = remember(prefs.subtitleSizeScale) {
         SUBTITLE_SIZE_PRESETS.indexOfFirst { (_, scale) ->
             abs(prefs.subtitleSizeScale - scale) < 0.08f
@@ -387,14 +441,45 @@ internal fun SubtitleStyleDrawer(
         focusRequester = firstFocus,
         enabled = true,
         key1 = offsetEnabled,
-        key2 = canRunServerFileOp,
+        key2 = canRunAutoSync,
         isTargetFocused = { drawerHasFocus },
     )
+
+    // Guard against async probe/state updates disabling whichever button currently holds D-pad focus
+    LaunchedEffect(canRunAutoSync, canRunSaveToSrt, hasBackup, subtitleOffsetMs, anyFileOpBusy, offsetEnabled) {
+        when {
+            autoSyncFocused && (!canRunAutoSync || anyFileOpBusy) -> {
+                if (offsetEnabled && !anyFileOpBusy) {
+                    runCatching { minusFineFocus.requestFocus() }
+                } else {
+                    runCatching { closeButtonFocus.requestFocus() }
+                }
+            }
+            resetFocused && (!offsetEnabled || subtitleOffsetMs == 0L || anyFileOpBusy) -> {
+                if (offsetEnabled && !anyFileOpBusy) {
+                    runCatching { minusFineFocus.requestFocus() }
+                } else {
+                    runCatching { backButtonFocus.requestFocus() }
+                }
+            }
+            saveFocused && (!canRunSaveToSrt || subtitleOffsetMs == 0L || anyFileOpBusy) -> {
+                if (offsetEnabled && !anyFileOpBusy) {
+                    runCatching { minusFineFocus.requestFocus() }
+                } else {
+                    runCatching { backButtonFocus.requestFocus() }
+                }
+            }
+            restoreFocused && (!hasBackup || anyFileOpBusy) -> {
+                runCatching { backButtonFocus.requestFocus() }
+            }
+        }
+    }
 
     DrawerScaffold(
         title = "Sync & Style",
         widthDp = 520,
         onClose = onClose,
+        closeButtonFocusRequester = closeButtonFocus,
         onDrawerFocusChanged = { drawerHasFocus = it },
     ) {
         Column(
@@ -450,15 +535,19 @@ internal fun SubtitleStyleDrawer(
 
                         TvButton(
                             label = if (autoSyncBusy) "Syncing with audio…" else "Auto-Sync with Audio",
-                            onClick = onAutoSync,
-                            variant = if (canRunServerFileOp) TvButtonVariant.Primary else TvButtonVariant.Secondary,
+                            onClick = {
+                                runCatching { closeButtonFocus.requestFocus() }
+                                onAutoSync()
+                            },
+                            variant = if (canRunAutoSync) TvButtonVariant.Primary else TvButtonVariant.Secondary,
                             icon = Icons.Rounded.GraphicEq,
-                            enabled = canRunServerFileOp && !anyFileOpBusy,
+                            enabled = canRunAutoSync && !anyFileOpBusy,
                             busy = autoSyncBusy,
                             compact = true,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .then(if (canRunServerFileOp) Modifier.focusRequester(firstFocus) else Modifier),
+                                .onFocusChanged { autoSyncFocused = it.isFocused }
+                                .then(if (canRunAutoSync) Modifier.focusRequester(firstFocus) else Modifier),
                         )
 
                         when {
@@ -472,6 +561,13 @@ internal fun SubtitleStyleDrawer(
                             selectedSubtitleTrack != null && !selectedSubtitleTrack.isExternal && !selectedSubtitleTrack.isBitmapSubtitle -> {
                                 Text(
                                     text = "Auto-Sync & Save to .srt require an external subtitle file. Live nudges work below.",
+                                    color = TvColors.textFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            capabilitiesProbed && selectedSubtitleTrack?.isExternal == true && !fileOps.canRunAny -> {
+                                Text(
+                                    text = "Subtitle file is read-only or unsupported for server writing. Live nudges work below.",
                                     color = TvColors.textFaint,
                                     fontSize = 11.5.sp,
                                 )
@@ -547,7 +643,7 @@ internal fun SubtitleStyleDrawer(
                                 compact = true,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .then(if (offsetEnabled && !canRunServerFileOp) Modifier.focusRequester(firstFocus) else Modifier),
+                                    .then(if (offsetEnabled && !canRunAutoSync) Modifier.focusRequester(firstFocus) else Modifier),
                             )
                             TvButton(
                                 label = "-0.5s",
@@ -586,15 +682,22 @@ internal fun SubtitleStyleDrawer(
                                 variant = TvButtonVariant.Secondary,
                                 enabled = offsetEnabled && !anyFileOpBusy,
                                 compact = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(minusFineFocus),
                             )
                             TvButton(
                                 label = "Reset",
-                                onClick = onResetOffset,
+                                onClick = {
+                                    runCatching { minusFineFocus.requestFocus() }
+                                    onResetOffset()
+                                },
                                 variant = if (subtitleOffsetMs != 0L) TvButtonVariant.Primary else TvButtonVariant.Secondary,
                                 enabled = offsetEnabled && subtitleOffsetMs != 0L && !anyFileOpBusy,
                                 compact = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onFocusChanged { resetFocused = it.isFocused },
                             )
                             TvButton(
                                 label = "+0.1s",
@@ -607,33 +710,43 @@ internal fun SubtitleStyleDrawer(
                         }
 
                         // Persist / Restore row: Save to .srt + Undo (.orig)
-                        if (canRunServerFileOp || hasBackup) {
+                        if (canRunSaveToSrt || hasBackup) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                if (canRunServerFileOp) {
+                                if (canRunSaveToSrt) {
                                     TvButton(
                                         label = if (saveBusy) "Saving…" else "Save to .srt",
-                                        onClick = onSaveToSrt,
+                                        onClick = {
+                                            runCatching { backButtonFocus.requestFocus() }
+                                            onSaveToSrt()
+                                        },
                                         variant = if (subtitleOffsetMs != 0L) TvButtonVariant.Primary else TvButtonVariant.Secondary,
                                         icon = Icons.Rounded.Save,
                                         enabled = subtitleOffsetMs != 0L && !anyFileOpBusy,
                                         busy = saveBusy,
                                         compact = true,
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .onFocusChanged { saveFocused = it.isFocused },
                                     )
                                 }
                                 if (hasBackup) {
                                     TvButton(
                                         label = if (restoreBusy) "Restoring…" else "Undo (.orig)",
-                                        onClick = onRestoreBackup,
+                                        onClick = {
+                                            runCatching { backButtonFocus.requestFocus() }
+                                            onRestoreBackup()
+                                        },
                                         variant = TvButtonVariant.Danger,
                                         icon = Icons.Rounded.History,
                                         enabled = !anyFileOpBusy,
                                         busy = restoreBusy,
                                         compact = true,
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .onFocusChanged { restoreFocused = it.isFocused },
                                     )
                                 }
                             }
@@ -762,7 +875,9 @@ internal fun SubtitleStyleDrawer(
                     onClick = onBackToAudioSubtitles,
                     variant = TvButtonVariant.Secondary,
                     compact = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(backButtonFocus),
                 )
             }
         }
