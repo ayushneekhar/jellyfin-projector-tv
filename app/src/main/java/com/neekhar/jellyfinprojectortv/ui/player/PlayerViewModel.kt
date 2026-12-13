@@ -22,6 +22,7 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
 import com.neekhar.jellyfinprojectortv.data.subsync.PcApiSubsyncClient
 import com.neekhar.jellyfinprojectortv.data.subsync.SubsyncResult
 import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
+import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayGroupState
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayManager
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayPlayerCommand
 import kotlinx.coroutines.CoroutineScope
@@ -442,6 +443,126 @@ internal fun resolveDownloadedSubtitleTrack(
     return pickBestDownloadedSubtitleCandidate(externals, preferredLanguage)
 }
 
+/**
+ * Text subtitle tracks that PlayerScreen attaches to the ExoPlayer MediaItem as VTT sidecars.
+ * Embedded bitmap tracks (PGS/VobSub) decode natively and are never attached; HLS only gets
+ * external tracks plus the currently selected one.
+ */
+internal fun selectSidecarSubtitleTracks(
+    subtitleTracks: List<PlayerSubtitleTrack>,
+    isHls: Boolean,
+    selectedSubtitleId: String?,
+): List<PlayerSubtitleTrack> =
+    subtitleTracks
+        .filter { it.isTextSubtitle && it.deliveryUri.isNotBlank() }
+        .filter { !isHls || it.isExternal || it.id == selectedSubtitleId }
+
+/** True when two track entries describe the same subtitle file/stream (ids are just `sub:<index>`). */
+internal fun subtitleTrackIdentityMatches(a: PlayerSubtitleTrack, b: PlayerSubtitleTrack): Boolean =
+    a.id == b.id &&
+        a.streamIndex == b.streamIndex &&
+        a.deliveryUri == b.deliveryUri &&
+        a.label == b.label &&
+        a.codec == b.codec &&
+        a.isExternal == b.isExternal &&
+        a.isForced == b.isForced &&
+        subtitleLanguagesMatch(a.language, b.language)
+
+/**
+ * Whether selecting [track] requires re-preparing ExoPlayer so the sidecar actually gets attached.
+ *
+ * [attachedSidecars] is the set of sidecars (by id) on the MediaItem ExoPlayer is currently playing,
+ * or null if nothing has been prepared yet. A newly discovered external text track (downloaded from
+ * PC Control / Jellyfin Web after playback started) is missing from that map, and an external track
+ * whose stream index got reused by a different file no longer matches its attached entry.
+ */
+internal fun subtitleSelectionNeedsPlayerReload(
+    track: PlayerSubtitleTrack?,
+    attachedSidecars: Map<String, PlayerSubtitleTrack>?,
+): Boolean {
+    if (track == null || attachedSidecars == null) return false
+    if (!track.isExternal || !track.isTextSubtitle || track.deliveryUri.isBlank()) return false
+    val attached = attachedSidecars[track.id] ?: return true
+    return !subtitleTrackIdentityMatches(attached, track)
+}
+
+/**
+ * Autoplay flag for in-place stream reloads that only re-attach subtitles.
+ * Playback resumes if it was playing locally or the SyncPlay group is playing; an explicitly paused
+ * SyncPlay group stays paused.
+ */
+internal fun resolveSubtitleReloadAutoPlay(
+    localIsPlaying: Boolean,
+    syncPlayJoined: Boolean,
+    syncPlayGroupState: SyncPlayGroupState,
+): Boolean {
+    if (!syncPlayJoined) return localIsPlaying
+    return when (syncPlayGroupState) {
+        SyncPlayGroupState.PLAYING -> true
+        SyncPlayGroupState.PAUSED -> false
+        SyncPlayGroupState.WAITING, SyncPlayGroupState.IDLE -> localIsPlaying
+    }
+}
+
+/**
+ * playWhenReady to apply when PlayerScreen hands ExoPlayer a new MediaItem.
+ * Outside SyncPlay an in-place reload (same play session) keeps ExoPlayer's own play/pause state.
+ * Inside SyncPlay, or on a fresh load, the ViewModel's [autoPlayOnLoad] decides: for subtitle
+ * reloads it is true while the group is playing, so the projector doesn't get stuck paused.
+ */
+internal fun resolveReloadPlayWhenReady(
+    isInPlaceReload: Boolean,
+    syncPlayJoined: Boolean,
+    exoPlayWhenReady: Boolean,
+    autoPlayOnLoad: Boolean,
+): Boolean = if (isInPlaceReload && !syncPlayJoined) exoPlayWhenReady else autoPlayOnLoad
+
+internal data class SubtitleTrackRefreshPlan(
+    val tracks: List<PlayerSubtitleTrack>,
+    val selectedSubtitleId: String?,
+    val reloadRequired: Boolean,
+)
+
+/**
+ * Decides how to apply a background PlaybackInfo refresh (Subtitles drawer opened).
+ * Returns null when no new subtitle tracks appeared, so the UI state is left untouched.
+ * Keeps the current selection pointed at the same subtitle file even if Jellyfin re-indexed it,
+ * and only requests a player reload when the selected sidecar no longer matches what ExoPlayer has.
+ */
+internal fun planSubtitleTrackRefresh(
+    previousTracks: List<PlayerSubtitleTrack>,
+    updatedTracks: List<PlayerSubtitleTrack>,
+    selectedSubtitleId: String?,
+    attachedSidecars: Map<String, PlayerSubtitleTrack>?,
+): SubtitleTrackRefreshPlan? {
+    if (detectNewlyAddedSubtitleTrack(previousTracks, updatedTracks) == null) return null
+    val prevSelected = previousTracks.firstOrNull { it.id == selectedSubtitleId }
+    val newSelectedId = if (prevSelected == null) {
+        selectedSubtitleId?.takeIf { id -> updatedTracks.any { it.id == id } }
+    } else {
+        val sameSlot = updatedTracks.firstOrNull { it.id == prevSelected.id }
+        if (sameSlot != null && subtitleTrackIdentityMatches(sameSlot, prevSelected)) {
+            sameSlot.id
+        } else {
+            val moved = updatedTracks.firstOrNull {
+                it.id != prevSelected.id &&
+                    it.isExternal == prevSelected.isExternal &&
+                    it.label == prevSelected.label &&
+                    it.codec == prevSelected.codec &&
+                    it.isForced == prevSelected.isForced &&
+                    subtitleLanguagesMatch(it.language, prevSelected.language)
+            }
+            (moved ?: sameSlot)?.id
+        }
+    }
+    val newSelected = updatedTracks.firstOrNull { it.id == newSelectedId }
+    return SubtitleTrackRefreshPlan(
+        tracks = updatedTracks,
+        selectedSubtitleId = newSelectedId,
+        reloadRequired = subtitleSelectionNeedsPlayerReload(newSelected, attachedSidecars),
+    )
+}
+
 private fun pickBestDownloadedSubtitleCandidate(
     candidates: List<PlayerSubtitleTrack>,
     preferredLanguage: String?,
@@ -600,6 +721,10 @@ class PlayerViewModel(
     private var subAutoSyncJob: Job? = null
     private var subSaveJob: Job? = null
     private var subRestoreJob: Job? = null
+    private var subtitleTracksRefreshJob: Job? = null
+
+    /** Sidecars (by track id) attached to the MediaItem ExoPlayer is currently playing; reported by PlayerScreen. */
+    private var attachedSidecarSubtitles: Map<String, PlayerSubtitleTrack>? = null
     private val pendingPrefsWrites = AtomicInteger(0)
 
     private var startedReported = false
@@ -1189,6 +1314,13 @@ class PlayerViewModel(
         val chosenTrack = subtitleId?.let { id ->
             _uiState.value.subtitleTracks.firstOrNull { it.id == id }
         }
+        // A track discovered after ExoPlayer prepared the MediaItem has no sidecar attached yet:
+        // re-prepare in place so ExoPlayer actually loads and renders it.
+        val needsReload = subtitleSelectionNeedsPlayerReload(chosenTrack, attachedSidecarSubtitles)
+        if (needsReload) {
+            rawVttCache.clear()
+            parsedVttCuesCache.clear()
+        }
         _uiState.update { cur ->
             val trackChanged = cur.selectedSubtitleId != subtitleId
             cur.copy(
@@ -1202,6 +1334,10 @@ class PlayerViewModel(
                 subtitleSyncStatusMessage = if (trackChanged) null else cur.subtitleSyncStatusMessage,
                 subtitleSyncError = if (trackChanged) null else cur.subtitleSyncError,
                 activeDrawer = if (closeAfter) PlayerDrawer.NONE else cur.activeDrawer,
+                subtitleCacheBust = if (needsReload) System.currentTimeMillis() else cur.subtitleCacheBust,
+                streamVersion = if (needsReload) cur.streamVersion + 1 else cur.streamVersion,
+                startPositionMs = if (needsReload) cur.currentPositionMs.coerceAtLeast(0L) else cur.startPositionMs,
+                autoPlayOnLoad = if (needsReload) subtitleReloadAutoPlay(cur) else cur.autoPlayOnLoad,
             )
         }
         if (persistPreference) {
@@ -1223,6 +1359,64 @@ class PlayerViewModel(
         }
         showToast(if (subtitleId == null) "Subtitles off" else "Subtitles updated")
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+    }
+
+    private fun subtitleReloadAutoPlay(cur: PlayerUiState): Boolean {
+        val sp = syncPlayManager.state.value
+        return resolveSubtitleReloadAutoPlay(
+            localIsPlaying = cur.isPlaying,
+            syncPlayJoined = sp.joined,
+            syncPlayGroupState = sp.groupState,
+        )
+    }
+
+    /** Called by PlayerScreen every time it hands a new MediaItem (with VTT sidecars) to ExoPlayer. */
+    fun onSubtitleSidecarsAttached(sidecars: List<PlayerSubtitleTrack>) {
+        attachedSidecarSubtitles = sidecars.associateBy { it.id }
+    }
+
+    /**
+     * Picks up subtitles added outside the app (PC Control, Jellyfin Web) while this item is playing.
+     * Only touches UI state when new tracks appeared; playback continues untouched unless the
+     * currently selected sidecar was re-indexed by Jellyfin and must be re-attached.
+     */
+    private fun refreshSubtitleTracksInBackground() {
+        val st = _uiState.value
+        val item = st.item ?: return
+        if (st.loading || st.downloadingRemoteSubId != null) return
+        if (subtitleTracksRefreshJob?.isActive == true) return
+        subtitleTracksRefreshJob = viewModelScope.launch {
+            val refreshed = runCatching { fetchRefreshedMediaItem(item) }.getOrNull() ?: return@launch
+            val cur0 = _uiState.value
+            val curItem = cur0.item ?: return@launch
+            if (curItem.id != item.id || curItem.mediaSourceId != item.mediaSourceId) return@launch
+            if (cur0.downloadingRemoteSubId != null) return@launch
+            val plan = planSubtitleTrackRefresh(
+                previousTracks = cur0.subtitleTracks,
+                updatedTracks = buildSubtitleTracks(refreshed),
+                selectedSubtitleId = cur0.selectedSubtitleId,
+                attachedSidecars = attachedSidecarSubtitles,
+            ) ?: return@launch
+            rawVttCache.clear()
+            parsedVttCuesCache.clear()
+            val selectionMoved = plan.selectedSubtitleId != cur0.selectedSubtitleId
+            _uiState.update { cur ->
+                cur.copy(
+                    item = refreshed,
+                    subtitleTracks = plan.tracks,
+                    selectedSubtitleId = plan.selectedSubtitleId,
+                    activeSubtitleCues = if (selectionMoved) emptyList() else cur.activeSubtitleCues,
+                    shiftedSubtitleUri = if (selectionMoved) null else cur.shiftedSubtitleUri,
+                    shiftedSubtitleTrackId = if (selectionMoved) null else cur.shiftedSubtitleTrackId,
+                    subtitleCacheBust = if (plan.reloadRequired) System.currentTimeMillis() else cur.subtitleCacheBust,
+                    streamVersion = if (plan.reloadRequired) cur.streamVersion + 1 else cur.streamVersion,
+                    startPositionMs = if (plan.reloadRequired) cur.currentPositionMs.coerceAtLeast(0L) else cur.startPositionMs,
+                    autoPlayOnLoad = if (plan.reloadRequired) subtitleReloadAutoPlay(cur) else cur.autoPlayOnLoad,
+                )
+            }
+            val added = plan.tracks.size - cur0.subtitleTracks.size
+            if (added > 0) showToast(if (added == 1) "New subtitle found" else "$added new subtitles found")
+        }
     }
 
     private fun handleRemoteSubtitleSelection(streamIndex: Int) {
@@ -1253,7 +1447,7 @@ class PlayerViewModel(
                     subtitleCacheBust = System.currentTimeMillis(),
                     streamVersion = cur.streamVersion + 1,
                     startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                    autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                    autoPlayOnLoad = subtitleReloadAutoPlay(cur),
                 )
             }
             showToast("Subtitles: ${target.label}")
@@ -1643,7 +1837,7 @@ class PlayerViewModel(
                 applyingSubtitleOffset = false,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                autoPlayOnLoad = subtitleReloadAutoPlay(cur),
             )
         }
     }
@@ -1767,7 +1961,7 @@ class PlayerViewModel(
                             activeDrawer = PlayerDrawer.NONE,
                             streamVersion = if (shouldReloadPlayer) cur.streamVersion + 1 else cur.streamVersion,
                             startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
-                            autoPlayOnLoad = if (syncPlayManager.state.value.joined) false else cur.isPlaying,
+                            autoPlayOnLoad = subtitleReloadAutoPlay(cur),
                         )
                     }
 
@@ -1803,6 +1997,9 @@ class PlayerViewModel(
 
     fun openDrawer(drawer: PlayerDrawer) {
         _uiState.update { it.copy(activeDrawer = drawer, controlsVisible = true) }
+        if (drawer == PlayerDrawer.AUDIO_SUBTITLES) {
+            refreshSubtitleTracksInBackground()
+        }
         if (drawer == PlayerDrawer.SUBTITLE_STYLE) {
             probeActiveSubtitleSyncStatus()
         }

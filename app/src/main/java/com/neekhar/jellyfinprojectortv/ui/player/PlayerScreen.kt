@@ -681,17 +681,21 @@ fun PlayerScreen(
         } else {
             state.startPositionMs.coerceAtLeast(0L)
         }
-        val preservePlayWhenReady = if (isInPlaceReload && !syncPlayState.joined) {
-            exoPlayer.playWhenReady
-        } else {
-            state.autoPlayOnLoad
-        }
+        val preservePlayWhenReady = resolveReloadPlayWhenReady(
+            isInPlaceReload = isInPlaceReload,
+            syncPlayJoined = syncPlayState.joined,
+            exoPlayWhenReady = exoPlayer.playWhenReady,
+            autoPlayOnLoad = state.autoPlayOnLoad,
+        )
         loadedPlaySessionId = state.playSessionId
 
         // Only attach VTT sidecars for text subtitles; embedded bitmap tracks (PGS/VobSub) decode natively in Direct Play
-        val subConfigs = state.subtitleTracks
-            .filter { it.isTextSubtitle && it.deliveryUri.isNotBlank() }
-            .filter { !state.isHls || it.isExternal || it.id == state.selectedSubtitleId }
+        val sidecarTracks = selectSidecarSubtitleTracks(
+            subtitleTracks = state.subtitleTracks,
+            isHls = state.isHls,
+            selectedSubtitleId = state.selectedSubtitleId,
+        )
+        val subConfigs = sidecarTracks
             .map { sub ->
                 val effectiveUri = if (state.shiftedSubtitleTrackId == sub.id && !state.shiftedSubtitleUri.isNullOrBlank()) {
                     state.shiftedSubtitleUri!!
@@ -716,6 +720,7 @@ fun PlayerScreen(
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         exoPlayer.setMediaItem(builder.build(), resumePosMs)
+        viewModel.onSubtitleSidecarsAttached(sidecarTracks)
         applySubtitleSelection(
             player = exoPlayer,
             selectedSubtitleId = state.selectedSubtitleId,
