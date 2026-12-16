@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.format.DateFormat as AndroidDateFormat
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -111,6 +112,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -121,10 +123,12 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -142,6 +146,8 @@ import coil3.compose.AsyncImage
 import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
 import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleEdgeStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleTextColor
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
@@ -153,6 +159,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem as JfMediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
+import com.neekhar.jellyfinprojectortv.data.jellyfin.extractMediaTechBadges
 import com.neekhar.jellyfinprojectortv.data.syncplay.DeviceAudioState
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemotePlaystateAction
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayChipTone
@@ -197,6 +204,7 @@ fun PlayerScreen(
     viewModel: PlayerViewModel,
     jellyfinApi: JellyfinApiClient,
     okHttpClient: OkHttpClient,
+    mediaStreamingClient: OkHttpClient = okHttpClient,
     idleTracker: IdleTracker,
     idleStage: IdleStage,
     onExit: () -> Unit,
@@ -295,6 +303,9 @@ fun PlayerScreen(
     var isScrubBarFocused by remember { mutableStateOf(false) }
     var isActionRowFocused by remember { mutableStateOf(false) }
     var autoFadedSegmentStartMs by remember { mutableStateOf<Long?>(null) }
+    var activeVideoDecoderName by remember { mutableStateOf<String?>(null) }
+    var activeAudioDecoderName by remember { mutableStateOf<String?>(null) }
+    var hudClockNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     val audioDelayMsRef = remember { AtomicLong(state.playerPrefs.audioDelayMs) }
     var lastAppliedAudioDelayMs by remember { mutableLongStateOf(state.playerPrefs.audioDelayMs) }
@@ -343,9 +354,10 @@ fun PlayerScreen(
         }
     }
 
-    // Build ExoPlayer with Jellyfin FFmpeg decoder + ForwardingAudioSink for ±500ms BT lip-sync delay
-    val exoPlayer = remember(context, okHttpClient) {
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient)
+    // Build ExoPlayer with Jellyfin FFmpeg decoder, warm streaming OkHttp client, fast-start
+    // DefaultLoadControl, and ForwardingAudioSink for ±500ms BT lip-sync delay
+    val exoPlayer = remember(context, mediaStreamingClient) {
+        val httpFactory = OkHttpDataSource.Factory(mediaStreamingClient)
             .setDefaultRequestProperties(
                 mapOf("Authorization" to jellyfinApi.buildAuthHeader()),
             )
@@ -354,8 +366,8 @@ fun PlayerScreen(
             .setBufferDurationsMs(
                 /* minBufferMs = */ 15_000,
                 /* maxBufferMs = */ 50_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+                /* bufferForPlaybackMs = */ 750,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -492,17 +504,100 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                viewModel.onPlayerError(error.message ?: error.errorCodeName)
+                var cause: Throwable? = error.cause
+                var httpStatus: Int? = null
+                while (cause != null && httpStatus == null) {
+                    if (cause is HttpDataSource.InvalidResponseCodeException) {
+                        httpStatus = cause.responseCode
+                    }
+                    cause = cause.cause
+                }
+                viewModel.onPlayerError(
+                    message = error.message ?: error.errorCodeName,
+                    errorCode = error.errorCode,
+                    httpStatusCode = httpStatus,
+                )
+            }
+        }
+        val analyticsListener = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                activeVideoDecoderName = decoderName
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                activeAudioDecoderName = decoderName
             }
         }
         exoPlayer.addListener(listener)
+        exoPlayer.addAnalyticsListener(analyticsListener)
         onDispose {
             scheduledUnpauseJob?.cancel()
             seekCommitJob?.cancel()
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             viewModel.reportStopSync(explicitPositionMs = pos.takeIf { it > 0L })
+            exoPlayer.removeAnalyticsListener(analyticsListener)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
+        }
+    }
+
+    // Pause cleanly when the Sleep Timer finishes
+    LaunchedEffect(viewModel, exoPlayer) {
+        viewModel.sleepTimerPauseEvents.collect {
+            scheduledUnpauseJob?.cancel()
+            scheduledUnpauseJob = null
+            exoPlayer.pause()
+        }
+    }
+
+    // Refresh Stats for Nerds telemetry every 1s only while the overlay is visible
+    LaunchedEffect(state.statsForNerdsVisible, exoPlayer, activeVideoDecoderName, activeAudioDecoderName) {
+        if (!state.statsForNerdsVisible) return@LaunchedEffect
+        while (true) {
+            val vFmt = exoPlayer.videoFormat
+            val aFmt = exoPlayer.audioFormat
+            val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val bufAhead = (exoPlayer.bufferedPosition - curPos).coerceAtLeast(0L)
+            val dropped = exoPlayer.videoDecoderCounters?.droppedBufferCount?.toLong()?.coerceAtLeast(0L) ?: 0L
+            val hdrFromColor = formatColorInfoHdr(vFmt?.colorInfo)
+            viewModel.updateStatsSnapshot(
+                PlayerStatsSnapshot(
+                    videoCodec = vFmt?.codecs?.takeIf { it.isNotBlank() } ?: vFmt?.sampleMimeType?.substringAfter('/'),
+                    videoDecoder = activeVideoDecoderName,
+                    videoWidth = vFmt?.width?.takeIf { it > 0 } ?: 0,
+                    videoHeight = vFmt?.height?.takeIf { it > 0 } ?: 0,
+                    videoFps = vFmt?.frameRate?.takeIf { it > 0f } ?: 0f,
+                    videoBitrateBps = vFmt?.bitrate?.toLong()?.takeIf { it > 0L } ?: 0L,
+                    hdrLabel = hdrFromColor,
+                    audioCodec = aFmt?.codecs?.takeIf { it.isNotBlank() } ?: aFmt?.sampleMimeType?.substringAfter('/'),
+                    audioDecoder = activeAudioDecoderName,
+                    audioChannels = aFmt?.channelCount?.takeIf { it > 0 } ?: 0,
+                    audioSampleRateHz = aFmt?.sampleRate?.takeIf { it > 0 } ?: 0,
+                    audioBitrateBps = aFmt?.bitrate?.toLong()?.takeIf { it > 0L } ?: 0L,
+                    droppedFrames = dropped,
+                    bufferedAheadMs = bufAhead,
+                ),
+            )
+            delay(1_000L)
+        }
+    }
+
+    // Keep HUD "Ends at" wall-clock time fresh while HUD is visible
+    LaunchedEffect(state.controlsVisible) {
+        if (!state.controlsVisible) return@LaunchedEffect
+        while (true) {
+            hudClockNowMs = System.currentTimeMillis()
+            delay(5_000L)
         }
     }
 
@@ -687,6 +782,8 @@ fun PlayerScreen(
     var loadedPlaySessionId by remember { mutableStateOf("") }
     LaunchedEffect(state.streamUrl, state.streamVersion) {
         val uriStr = state.streamUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        activeVideoDecoderName = null
+        activeAudioDecoderName = null
         val isInPlaceReload = loadedPlaySessionId.isNotEmpty() &&
             loadedPlaySessionId == state.playSessionId &&
             exoPlayer.playbackState != Player.STATE_IDLE
@@ -804,7 +901,7 @@ fun PlayerScreen(
     }
 
     // Contextual Skip Intro / Recap / Credits pill auto-fade when HUD is hidden
-    val activeSeg = state.activeSegment
+    val activeSeg = state.visibleSkipSegment
     LaunchedEffect(activeSeg?.startMs, state.controlsVisible) {
         if (activeSeg == null) {
             autoFadedSegmentStartMs = null
@@ -812,7 +909,7 @@ fun PlayerScreen(
             autoFadedSegmentStartMs = null
         } else if (autoFadedSegmentStartMs != activeSeg.startMs) {
             delay(10_000L)
-            if (!latestState.controlsVisible && latestState.activeSegment?.startMs == activeSeg.startMs) {
+            if (!latestState.controlsVisible && latestState.visibleSkipSegment?.startMs == activeSeg.startMs) {
                 autoFadedSegmentStartMs = activeSeg.startMs
                 rootFocusRequester.requestFocusWithRetry()
             }
@@ -895,7 +992,7 @@ fun PlayerScreen(
     }
 
     val skipActiveSegment: () -> Unit = {
-        val seg = latestState.activeSegment
+        val seg = latestState.visibleSkipSegment ?: latestState.activeSegment
         if (seg != null) {
             viewModel.dismissSegment(seg.startMs)
             seekToPosition(seg.endMs)
@@ -1032,6 +1129,72 @@ fun PlayerScreen(
                     AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                         if (latestState.activeDrawer == PlayerDrawer.NONE) {
                             stepSeekBy(seekStepMsForRepeat(repeat).coerceAtLeast(15_000L))
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    AndroidKeyEvent.KEYCODE_MEDIA_NEXT,
+                    AndroidKeyEvent.KEYCODE_CHANNEL_UP,
+                    -> {
+                        if (latestState.activeDrawer == PlayerDrawer.NONE && repeat == 0) {
+                            val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            val nextChapterMs = resolveNextChapterTargetMs(latestState.chapters, curPos)
+                            when {
+                                nextChapterMs != null -> {
+                                    seekToPosition(nextChapterMs)
+                                    val chTitle = latestState.chapterTitleAt(nextChapterMs)
+                                    viewModel.showToast(
+                                        if (!chTitle.isNullOrBlank()) "Chapter: $chTitle"
+                                        else "Chapter · ${Formatters.formatDurationMs(nextChapterMs)}",
+                                    )
+                                }
+                                latestState.nextEpisode != null -> viewModel.playNextEpisodeNow()
+                                else -> viewModel.showToast("No next chapter or episode")
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                    AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
+                    -> {
+                        if (latestState.activeDrawer == PlayerDrawer.NONE && repeat == 0) {
+                            val curPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            val prevChapterMs = resolvePreviousChapterTargetMs(latestState.chapters, curPos)
+                            when {
+                                prevChapterMs != null -> {
+                                    seekToPosition(prevChapterMs)
+                                    val chTitle = latestState.chapterTitleAt(prevChapterMs)
+                                    viewModel.showToast(
+                                        if (!chTitle.isNullOrBlank()) "Chapter: $chTitle"
+                                        else "Chapter · ${Formatters.formatDurationMs(prevChapterMs)}",
+                                    )
+                                }
+                                latestState.previousEpisode != null -> viewModel.playPreviousEpisodeNow()
+                                curPos > CHAPTER_RESTART_THRESHOLD_MS -> {
+                                    seekToPosition(0L)
+                                    viewModel.showToast("Restarted")
+                                }
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    AndroidKeyEvent.KEYCODE_CAPTIONS -> {
+                        if (latestState.activeDrawer == PlayerDrawer.NONE && repeat == 0) {
+                            viewModel.toggleCaptions()
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    AndroidKeyEvent.KEYCODE_INFO -> {
+                        if (latestState.activeDrawer == PlayerDrawer.NONE && repeat == 0) {
+                            viewModel.toggleStatsForNerds()
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    AndroidKeyEvent.KEYCODE_MEDIA_STOP -> {
+                        if (repeat == 0) {
+                            scheduledUnpauseJob?.cancel()
+                            exoPlayer.pause()
+                            viewModel.reportStopSync(exoPlayer.currentPosition.coerceAtLeast(0L))
+                            latestOnExit()
                             return@onPreviewKeyEvent true
                         }
                     }
@@ -1207,7 +1370,14 @@ fun PlayerScreen(
                     )
                 }
             },
-            modifier = Modifier.fillMaxSize(),
+            modifier = if (state.aspectMode == AspectMode.RATIO_16_9) {
+                Modifier
+                    .align(Alignment.Center)
+                    .fillMaxHeight()
+                    .aspectRatio(16f / 9f, matchHeightConstraintsFirst = true)
+            } else {
+                Modifier.fillMaxSize()
+            },
         )
 
         // Decoupled in-memory SubtitleView overlay for zero-video-reload live subtitle sync
@@ -1363,15 +1533,7 @@ fun PlayerScreen(
                         }
                         TvButton(
                             label = "Retry",
-                            onClick = {
-                                state.item?.id?.let { id ->
-                                    viewModel.loadItem(
-                                        itemId = id,
-                                        overrideStartMs = state.currentPositionMs,
-                                        preferredMediaSourceId = state.item?.mediaSourceId,
-                                    )
-                                }
-                            },
+                            onClick = { viewModel.retryCurrentItem() },
                             variant = TvButtonVariant.Secondary,
                             icon = Icons.Rounded.Refresh,
                             modifier = if (state.isHls) Modifier.focusRequester(errorFocusRequester) else Modifier,
@@ -1441,6 +1603,58 @@ fun PlayerScreen(
                     }
                 }
 
+                // Top-right HUD tech & active status pills (Direct Play / HLS, resolution/HDR/codec, speed, sleep)
+                val hudTechPill = remember(state.item, state.qualityPreset) {
+                    val badges = state.item?.let { extractMediaTechBadges(it) }
+                    listOfNotNull(
+                        state.qualityPreset.shortLabel,
+                        badges?.resolution,
+                        badges?.hdr,
+                        badges?.videoCodec,
+                        badges?.audioCodec,
+                    ).joinToString(" · ")
+                }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 30.dp, end = 48.dp),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (hudTechPill.isNotBlank()) {
+                        HudMetaBadge(
+                            text = hudTechPill,
+                            accentHighlight = !state.isHls,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!syncPlayState.joined && abs(state.playbackRate - 1.0f) > 0.02f) {
+                            val speedFmt = if (state.playbackRate == state.playbackRate.toInt().toFloat()) {
+                                "${state.playbackRate.toInt()}x"
+                            } else {
+                                String.format(Locale.US, "%.2fx", state.playbackRate).replace(Regex("0+x$"), "x")
+                            }
+                            HudMetaBadge(text = speedFmt, accentHighlight = true)
+                        }
+                        if (state.sleepTimerPreset != SleepTimerPreset.OFF) {
+                            val sleepText = state.sleepTimerRemainingMs?.let {
+                                "Sleep · ${formatSleepTimerRemainingShort(it)}"
+                            } ?: "Sleep · End"
+                            HudMetaBadge(text = sleepText, accentHighlight = true)
+                        }
+                        if (state.playerPrefs.audioBoostMode != AudioBoostMode.OFF) {
+                            HudMetaBadge(text = state.playerPrefs.audioBoostMode.label)
+                        }
+                        if (state.playerPrefs.audioDelayMs != 0L) {
+                            val sign = if (state.playerPrefs.audioDelayMs > 0L) "+" else ""
+                            HudMetaBadge(text = "BT ${sign}${state.playerPrefs.audioDelayMs}ms")
+                        }
+                    }
+                }
+
                 // Bottom gradient scrim (lean cinema profile)
                 Box(
                     modifier = Modifier
@@ -1488,6 +1702,17 @@ fun PlayerScreen(
                     "-${Formatters.formatDurationMs((state.durationMs - displayPos).coerceAtLeast(0L))}"
                 } else {
                     ""
+                }
+                val is24Hour = remember(context) { AndroidDateFormat.is24HourFormat(context) }
+                val effectiveRate = if (syncPlayState.joined) 1.0f else state.playbackRate
+                val endsAtText = remember(displayPos, state.durationMs, hudClockNowMs, is24Hour, effectiveRate) {
+                    Formatters.formatEndsAt(
+                        positionMs = displayPos,
+                        durationMs = state.durationMs,
+                        nowEpochMs = hudClockNowMs,
+                        is24Hour = is24Hour,
+                        playbackRate = effectiveRate,
+                    )
                 }
 
                 Column(
@@ -1597,11 +1822,23 @@ fun PlayerScreen(
                             }
                         }
                         if (remainingText.isNotEmpty()) {
-                            Text(
-                                text = remainingText,
-                                color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = remainingText,
+                                    color = TvColors.textDim,
+                                    style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                )
+                                if (!endsAtText.isNullOrBlank()) {
+                                    Text(
+                                        text = "·  $endsAtText",
+                                        color = TvColors.textFaint,
+                                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Normal),
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -1847,6 +2084,7 @@ fun PlayerScreen(
 
         // Transient SyncPlay status pill in top-right only when waiting, buffering, reconnecting, or errored
         val showTransientSyncPlayPill = syncPlayState.joined &&
+            !hudOverlayVisible &&
             state.activeDrawer == PlayerDrawer.NONE &&
             state.error == null &&
             (
@@ -1865,6 +2103,22 @@ fun PlayerScreen(
                 .padding(top = 32.dp, end = 48.dp),
         ) {
             CompactSyncPlayChip(syncPlayState = syncPlayState)
+        }
+
+        // Toggleable Stats for Nerds telemetry card (non-focusable, Info key or Settings drawer)
+        AnimatedVisibility(
+            visible = state.statsForNerdsVisible && state.activeDrawer == PlayerDrawer.NONE && state.error == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 48.dp, top = if (hudOverlayVisible) 114.dp else 28.dp),
+        ) {
+            StatsForNerdsOverlay(
+                state = state,
+                syncPlayState = syncPlayState,
+                useInMemorySubtitleOverlay = useInMemorySubtitleOverlay,
+            )
         }
 
         // Toast pill (always above HUD scrims)
@@ -1916,6 +2170,8 @@ fun PlayerScreen(
                     selectedSubtitleTrack = state.selectedSubtitleTrack,
                     subtitleOffsetMs = state.subtitleOffsetMs,
                     applyingOffset = state.applyingSubtitleOffset,
+                    nearbyCues = state.nearbySubtitleCues,
+                    loadingNearbyCues = state.loadingNearbyCues,
                     syncServerConfigured = state.subtitleSyncServerConfigured,
                     capabilitiesProbed = state.subtitleCapabilitiesProbed,
                     canWriteFile = state.subtitleCanWriteFile,
@@ -1930,11 +2186,15 @@ fun PlayerScreen(
                     prefs = state.playerPrefs,
                     onAdjustOffset = { viewModel.adjustSubtitleOffset(it) },
                     onResetOffset = { viewModel.resetSubtitleOffset() },
+                    onRefreshNearbyCues = { viewModel.refreshNearbySubtitleCues() },
+                    onApplyHeardItNowCue = { cue -> viewModel.applyHeardItNowCue(cue) },
                     onAutoSync = { viewModel.autoSyncActiveSubtitle() },
                     onSaveToSrt = { viewModel.saveSubtitleOffsetToSrt() },
                     onRestoreBackup = { viewModel.restoreSubtitleBackup() },
                     onSelectSize = { viewModel.setSubtitleSizeScale(it) },
                     onSelectBgStyle = { viewModel.setSubtitleBgStyle(it) },
+                    onSelectEdgeStyle = { viewModel.setSubtitleEdgeStyle(it) },
+                    onSelectTextColor = { viewModel.setSubtitleTextColor(it) },
                     onSelectMarginPct = { viewModel.setSubtitleBottomMarginPct(it) },
                     onBackToAudioSubtitles = { viewModel.openDrawer(PlayerDrawer.AUDIO_SUBTITLES) },
                     onClose = { viewModel.closeDrawer() },
@@ -1971,28 +2231,29 @@ fun PlayerScreen(
             }
             PlayerDrawer.SETTINGS -> {
                 val streamSpecs = remember(state.item) {
-                    listOfNotNull(
-                        Formatters.formatResolution(state.item?.width, state.item?.height).takeIf { it.isNotEmpty() },
-                        state.item?.videoCodec?.uppercase(Locale.US)?.takeIf { it.isNotBlank() },
-                        state.item?.audioCodec?.uppercase(Locale.US)?.takeIf { it.isNotBlank() },
-                    ).joinToString(" · ")
+                    val badges = state.item?.let { extractMediaTechBadges(it) }
+                    badges?.toDisplayList()?.take(4)?.joinToString(" · ").orEmpty()
                 }
                 PlaybackSettingsDrawer(
                     aspectMode = state.aspectMode,
                     playbackRate = state.playbackRate,
                     syncPlayJoined = syncPlayState.joined,
                     prefs = state.playerPrefs,
-                    isHls = state.isHls,
+                    qualityPreset = state.qualityPreset,
+                    sleepTimerPreset = state.sleepTimerPreset,
+                    sleepTimerRemainingMs = state.sleepTimerRemainingMs,
+                    statsForNerdsVisible = state.statsForNerdsVisible,
                     streamSpecsSummary = streamSpecs,
                     sources = state.item?.mediaSources.orEmpty(),
                     selectedSourceId = state.item?.mediaSourceId.orEmpty(),
                     onSelectAspect = { viewModel.setAspectMode(it) },
                     onSelectSpeed = { viewModel.setPlaybackRate(it) },
+                    onSelectSleepTimer = { viewModel.setSleepTimer(it) },
+                    onToggleStatsForNerds = { viewModel.toggleStatsForNerds() },
                     onSelectBoost = { viewModel.setAudioBoostMode(it) },
                     onAdjustAudioDelay = { viewModel.adjustAudioDelay(it) },
                     onResetAudioDelay = { viewModel.resetAudioDelay() },
-                    onSelectDirectPlay = { viewModel.switchToDirectPlay() },
-                    onSelectHls = { viewModel.switchToHlsFallback() },
+                    onSelectQualityPreset = { viewModel.selectQualityPreset(it) },
                     onSelectSource = { src -> viewModel.selectMediaSource(src.id) },
                     onClose = { viewModel.closeDrawer() },
                 )
@@ -2453,11 +2714,160 @@ private fun TrickplayScrubPopup(
     }
 }
 
+@Composable
+private fun HudMetaBadge(
+    text: String,
+    accentHighlight: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xA6141414))
+            .border(
+                width = 1.dp,
+                color = if (accentHighlight) TvColors.accent.copy(alpha = 0.55f) else TvColors.hairline,
+                shape = RoundedCornerShape(999.dp),
+            )
+            .padding(horizontal = 11.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = text,
+            color = if (accentHighlight) TvColors.accent else TvColors.textDim,
+            style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun StatsForNerdsOverlay(
+    state: PlayerUiState,
+    syncPlayState: SyncPlayUiState,
+    useInMemorySubtitleOverlay: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val snap = state.statsSnapshot
+    val badges = remember(state.item) { state.item?.let { extractMediaTechBadges(it) } }
+    val resLabel = when {
+        snap.videoWidth > 0 && snap.videoHeight > 0 -> {
+            val fpsPart = if (snap.videoFps > 0f) String.format(Locale.US, " @ %.2f fps", snap.videoFps) else ""
+            "${snap.videoWidth}×${snap.videoHeight}$fpsPart"
+        }
+        state.item?.width != null && state.item.height != null -> "${state.item.width}×${state.item.height}"
+        else -> "—"
+    }
+    val hdrLabel = snap.hdrLabel ?: badges?.hdr ?: "SDR"
+    val vCodecLabel = listOfNotNull(
+        (snap.videoCodec ?: badges?.videoCodec)?.uppercase(Locale.US),
+        snap.videoDecoder?.takeIf { it.isNotBlank() },
+    ).joinToString(" · ").ifBlank { "—" }
+    val aCodecLabel = listOfNotNull(
+        (snap.audioCodec ?: badges?.audioCodec)?.uppercase(Locale.US),
+        if (snap.audioChannels > 0) "${snap.audioChannels}ch" else badges?.audioChannels,
+        if (snap.audioSampleRateHz > 0) "${snap.audioSampleRateHz / 1000} kHz" else null,
+        snap.audioDecoder?.takeIf { it.isNotBlank() },
+    ).joinToString(" · ").ifBlank { "—" }
+    val activeSourceBitrate = remember(state.item) {
+        state.item?.mediaSources?.firstOrNull {
+            it.id.equals(state.item.mediaSourceId, ignoreCase = true)
+        }?.bitrate
+    }
+    val bitrateLabel = buildList {
+        val vBps = snap.videoBitrateBps.takeIf { it > 0L } ?: activeSourceBitrate
+        Formatters.formatBitrate(vBps).takeIf { it.isNotEmpty() }?.let { add("V $it") }
+        Formatters.formatBitrate(snap.audioBitrateBps.takeIf { it > 0L }).takeIf { it.isNotEmpty() }?.let { add("A $it") }
+    }.joinToString(" / ").ifBlank { "—" }
+    val subMode = when {
+        state.selectedSubtitleTrack == null -> "Off"
+        useInMemorySubtitleOverlay -> {
+            val off = if (state.subtitleOffsetMs != 0L) " (${WebVttShifter.formatOffsetLabel(state.subtitleOffsetMs)})" else ""
+            "Overlay VTT$off"
+        }
+        state.selectedSubtitleTrack?.isBitmapSubtitle == true -> "Native Bitmap"
+        else -> "Native MKV"
+    }
+    val bufSec = snap.bufferedAheadMs / 1_000.0
+    val bufferLine = String.format(Locale.US, "%.1fs ahead · %d dropped", bufSec, snap.droppedFrames)
+
+    Column(
+        modifier = modifier
+            .widthIn(min = 310.dp, max = 420.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xCC0D0E11))
+            .border(1.dp, TvColors.hairline, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = "STATS FOR NERDS",
+            color = TvColors.accent,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+        )
+        StatsRow("Transport", "${state.qualityPreset.label} (${state.item?.container?.uppercase(Locale.US) ?: "—"})")
+        StatsRow("Video", "$resLabel · $hdrLabel")
+        StatsRow("V-Decoder", vCodecLabel)
+        StatsRow("Audio", aCodecLabel)
+        StatsRow("Bitrate", bitrateLabel)
+        StatsRow("Buffer", bufferLine)
+        StatsRow("Subtitles", subMode)
+        if (state.playerPrefs.audioBoostMode != AudioBoostMode.OFF || state.playerPrefs.audioDelayMs != 0L) {
+            val sign = if (state.playerPrefs.audioDelayMs > 0L) "+" else ""
+            StatsRow("Audio FX", "${state.playerPrefs.audioBoostMode.label} · BT ${sign}${state.playerPrefs.audioDelayMs}ms")
+        }
+        if (syncPlayState.joined) {
+            val pingPart = syncPlayState.pingMs?.let { " · ping ${it}ms" }.orEmpty()
+            StatsRow(
+                "SyncPlay",
+                "${syncPlayState.groupState.name} · drift ${syncPlayState.driftMs}ms$pingPart",
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatsRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = label,
+            color = TvColors.textFaint,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.width(68.dp),
+        )
+        Text(
+            text = value,
+            color = TvColors.text,
+            style = TabularNumStyle.copy(fontSize = 11.sp),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@OptIn(UnstableApi::class)
+private fun formatColorInfoHdr(colorInfo: ColorInfo?): String? {
+    if (colorInfo == null) return null
+    return when (colorInfo.colorTransfer) {
+        C.COLOR_TRANSFER_ST2084 -> "HDR10"
+        C.COLOR_TRANSFER_HLG -> "HLG"
+        else -> null
+    }
+}
+
 @OptIn(UnstableApi::class)
 private fun aspectModeToResizeMode(mode: AspectMode): Int = when (mode) {
     AspectMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
     AspectMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
     AspectMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    AspectMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
 }
 
 private const val SUBTITLE_BASE_TEXT_SIZE_FRACTION = 0.054f
@@ -2520,11 +2930,22 @@ private fun applySubtitleViewPrefs(
     hudLiftProgress: Float = 0f,
     hudClearancePx: Int = 0,
 ) {
-    val (bgColor, edgeType) = when (prefs.subtitleBgStyle) {
-        SubtitleBgStyle.SEMI -> AndroidColor.argb(170, 0, 0, 0) to CaptionStyleCompat.EDGE_TYPE_OUTLINE
-        SubtitleBgStyle.SOLID -> AndroidColor.argb(240, 0, 0, 0) to CaptionStyleCompat.EDGE_TYPE_NONE
-        SubtitleBgStyle.OUTLINE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_OUTLINE
-        SubtitleBgStyle.NONE -> AndroidColor.TRANSPARENT to CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+    val bgColor = when (prefs.subtitleBgStyle) {
+        SubtitleBgStyle.SEMI -> AndroidColor.argb(170, 0, 0, 0)
+        SubtitleBgStyle.SOLID -> AndroidColor.argb(240, 0, 0, 0)
+        SubtitleBgStyle.OUTLINE -> AndroidColor.TRANSPARENT
+        SubtitleBgStyle.NONE -> AndroidColor.TRANSPARENT
+    }
+    val edgeType = when {
+        prefs.subtitleBgStyle == SubtitleBgStyle.OUTLINE && prefs.subtitleEdgeStyle == SubtitleEdgeStyle.NONE ->
+            CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        prefs.subtitleEdgeStyle == SubtitleEdgeStyle.OUTLINE -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        prefs.subtitleEdgeStyle == SubtitleEdgeStyle.DROP_SHADOW -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+        else -> CaptionStyleCompat.EDGE_TYPE_NONE
+    }
+    val foregroundColor = when (prefs.subtitleTextColor) {
+        SubtitleTextColor.WHITE -> AndroidColor.WHITE
+        SubtitleTextColor.YELLOW -> AndroidColor.rgb(255, 224, 102)
     }
     val containerHeightPx = subtitleView.height.takeIf { it > 0 } ?: fallbackContainerHeightPx
     val bottomPaddingPx = computeEffectiveSubtitleBottomPaddingPx(
@@ -2543,7 +2964,7 @@ private fun applySubtitleViewPrefs(
     subtitleView.setApplyEmbeddedFontSizes(false)
     subtitleView.setStyle(
         CaptionStyleCompat(
-            AndroidColor.WHITE,
+            foregroundColor,
             bgColor,
             AndroidColor.TRANSPARENT,
             edgeType,
@@ -2651,18 +3072,20 @@ private fun applyDirectAudioSelection(
     val trackOrdinal = audioTracks.indexOfFirst { it.streamIndex == selectedStreamIndex }
     val targetEntry = audioTracks.getOrNull(trackOrdinal)
 
-    val matchedGroup = audioGroups.getOrNull(trackOrdinal)
-        ?: audioGroups.firstOrNull { group ->
-            targetEntry != null && targetEntry.language.isNotBlank() && (0 until group.length).any { idx ->
-                val lang = group.getTrackFormat(idx).language.orEmpty()
-                lang.equals(targetEntry.language, ignoreCase = true) ||
-                    lang.take(2).equals(targetEntry.language.take(2), ignoreCase = true)
-            }
+    val matchedGroup = audioGroups.getOrNull(trackOrdinal)?.takeIf { g ->
+        (0 until g.length).any { idx -> g.isTrackSupported(idx) }
+    } ?: audioGroups.firstOrNull { group ->
+        targetEntry != null && targetEntry.language.isNotBlank() && (0 until group.length).any { idx ->
+            if (!group.isTrackSupported(idx)) return@any false
+            val lang = group.getTrackFormat(idx).language.orEmpty()
+            lang.equals(targetEntry.language, ignoreCase = true) ||
+                lang.take(2).equals(targetEntry.language.take(2), ignoreCase = true)
         }
-        ?: return
+    } ?: return
 
+    val supportedTrackIdx = (0 until matchedGroup.length).firstOrNull { matchedGroup.isTrackSupported(it) } ?: return
     val builder = player.trackSelectionParameters.buildUpon()
     builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-    builder.setOverrideForType(TrackSelectionOverride(matchedGroup.mediaTrackGroup, listOf(0)))
+    builder.setOverrideForType(TrackSelectionOverride(matchedGroup.mediaTrackGroup, listOf(supportedTrackIdx)))
     player.trackSelectionParameters = builder.build()
 }

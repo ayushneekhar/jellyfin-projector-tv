@@ -16,6 +16,9 @@ import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import okhttp3.Cache
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -24,12 +27,46 @@ class AppContainer(application: Application) {
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val cacheDir: File = application.cacheDir
 
+    private val sharedConnectionPool: ConnectionPool = ConnectionPool(
+        maxIdleConnections = 12,
+        keepAliveDuration = 5,
+        timeUnit = TimeUnit.MINUTES,
+    )
+
+    private val sharedDispatcher: Dispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 20
+    }
+
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(sharedConnectionPool)
+        .dispatcher(sharedDispatcher)
+        .cache(Cache(File(application.cacheDir, "http_cache"), 15L * 1024L * 1024L))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    /**
+     * Dedicated streaming OkHttpClient for ExoPlayer Direct Play & HLS:
+     * shares the warm connection pool & dispatcher with API calls, disables disk caching
+     * for multi-GB media streams, and clears callTimeout so long movies never hit a call deadline.
+     */
+    val mediaStreamingClient: OkHttpClient = okHttpClient.newBuilder()
+        .cache(null)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    fun evictIdleConnections() {
+        runCatching { sharedConnectionPool.evictAll() }
+    }
 
     val sessionStore: SessionStore = SessionStore(application)
     val apkUpdater: ApkUpdater = ApkUpdater(application, okHttpClient)

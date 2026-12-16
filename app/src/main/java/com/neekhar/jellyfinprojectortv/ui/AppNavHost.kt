@@ -735,6 +735,7 @@ private fun SignedInShell(
                             initialAudioStreamIndex = currentRoute.audioStreamIndex,
                             initialSubtitleStreamIndex = currentRoute.subtitleStreamIndex,
                             pcApiSubsyncClient = container.pcApiSubsyncClient,
+                            onEvictIdleConnections = { container.evictIdleConnections() },
                         )
                     },
                 )
@@ -742,6 +743,7 @@ private fun SignedInShell(
                     viewModel = playerVm,
                     jellyfinApi = container.jellyfinApi,
                     okHttpClient = container.okHttpClient,
+                    mediaStreamingClient = container.mediaStreamingClient,
                     idleTracker = container.idleTracker,
                     idleStage = idleStage,
                     onExit = {

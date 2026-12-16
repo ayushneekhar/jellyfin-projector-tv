@@ -252,6 +252,12 @@ data class JfPlaybackStopRequest(
 )
 
 @Serializable
+data class JfUserDataUpdateRequest(
+    @SerialName("Played") val played: Boolean,
+    @SerialName("PlaybackPositionTicks") val playbackPositionTicks: Long,
+)
+
+@Serializable
 data class JfSessionCapabilitiesRequest(
     @SerialName("PlayableMediaTypes") val playableMediaTypes: List<String> = listOf("Video"),
     @SerialName("SupportedCommands") val supportedCommands: List<String> = listOf(
@@ -262,6 +268,7 @@ data class JfSessionCapabilitiesRequest(
         "SendString",
         "SetAudioStreamIndex",
         "SetSubtitleStreamIndex",
+        "SetPlaybackRate",
         "VolumeUp",
         "VolumeDown",
         "ToggleMute",
@@ -595,7 +602,213 @@ data class RemoteSubtitleResult(
     val isHashMatch: Boolean,
     val isHearingImpaired: Boolean,
     val providerName: String,
+    val releaseMatchScore: Int = 0,
 )
+
+enum class QualityPreset(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val maxBitrate: Long?,
+    val maxWidth: Int?,
+    val audioBitrate: Long?,
+) {
+    ORIGINAL("original", "Original · Direct Play", "Direct Play", null, null, null),
+    HLS_1080P_HIGH("1080p_high", "1080p High · 15 Mbps", "1080p · 15M", 15_000_000L, 1920, 320_000L),
+    HLS_1080P("1080p", "1080p · 8 Mbps", "1080p · 8M", 8_000_000L, 1920, 256_000L),
+    HLS_720P("720p", "720p · 4 Mbps", "720p · 4M", 4_000_000L, 1280, 192_000L),
+    HLS_480P("480p", "480p · 1.5 Mbps", "480p · 1.5M", 1_500_000L, 854, 128_000L),
+    ;
+
+    val isDirectPlay: Boolean get() = this == ORIGINAL
+}
+
+data class ReleaseTokens(
+    val resolution: String? = null,
+    val source: String? = null,
+    val releaseGroup: String? = null,
+)
+
+object SubtitleReleaseMatcher {
+    private val MEDIA_EXT_REGEX = Regex("""\.(mkv|mp4|m4v|avi|mov|ts|m2ts|webm|srt|ass|ssa|vtt|sub|idx)$""", RegexOption.IGNORE_CASE)
+    private val TRAILING_SUB_TAG_REGEX = Regex(
+        """(?:[.\s_-]+(?:en|eng|english|hi|sdh|cc|forced|default|offset|srt|vtt|ass)|\s*[\[(](?:en|eng|hi|sdh|cc|forced)[\])])+$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val RES_2160_REGEX = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE)
+    private val RES_1080_REGEX = Regex("""\b(1080p|1080i)\b""", RegexOption.IGNORE_CASE)
+    private val RES_720_REGEX = Regex("""\b720p\b""", RegexOption.IGNORE_CASE)
+    private val RES_480_REGEX = Regex("""\b(480p|576p)\b""", RegexOption.IGNORE_CASE)
+    private val SRC_REMUX_REGEX = Regex("""\bremux\b""", RegexOption.IGNORE_CASE)
+    private val SRC_BLURAY_REGEX = Regex("""\b(blu[\s.-]?ray|bdrip|brrip)\b""", RegexOption.IGNORE_CASE)
+    private val SRC_WEBDL_REGEX = Regex("""\bweb[\s.-]?dl\b""", RegexOption.IGNORE_CASE)
+    private val SRC_WEBRIP_REGEX = Regex("""\bweb[\s.-]?rip\b""", RegexOption.IGNORE_CASE)
+    private val SRC_WEB_REGEX = Regex("""\bweb\b""", RegexOption.IGNORE_CASE)
+    private val SRC_HDTV_REGEX = Regex("""\bhdtv\b""", RegexOption.IGNORE_CASE)
+    private val SRC_DVD_REGEX = Regex("""\b(dvdrip|dvd)\b""", RegexOption.IGNORE_CASE)
+    private val RELEASE_GROUP_REGEX = Regex("""-([A-Za-z0-9]{2,20})(?:\[[^\]]*\])?$""")
+    private val BRACKET_GROUP_REGEX = Regex("""\[([A-Za-z0-9._-]{2,20})\]$""")
+    private val HI_TAG_REGEX = Regex("""\b(sdh|hi|cc|hearing[\s._-]*impaired|closed[\s._-]*captions?)\b""", RegexOption.IGNORE_CASE)
+    private val NON_GROUP_TOKENS: Set<String> = setOf(
+        "dl", "rip", "ray", "hd", "ma", "hra", "264", "265", "x264", "x265", "h264", "h265",
+        "hevc", "avc", "av1", "10bit", "8bit", "hdr", "hdr10", "dv", "atmos", "ddp", "ddp5",
+        "aac", "ac3", "eac3", "dts", "truehd", "flac", "opus", "web", "remux", "bluray",
+        "1080p", "2160p", "720p", "480p", "proper", "repack", "extended", "unrated",
+        "directors", "cut", "sdh", "forced", "eng", "en", "hi", "cc",
+    )
+
+    private fun stripReleaseStem(rawName: String?): String {
+        val trimmed = rawName?.trim()?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val noExt = MEDIA_EXT_REGEX.replace(trimmed, "")
+        return TRAILING_SUB_TAG_REGEX.replace(noExt, "").trim()
+    }
+
+    fun parseReleaseTokens(rawName: String?): ReleaseTokens {
+        val stem = stripReleaseStem(rawName)
+        if (stem.isEmpty()) return ReleaseTokens()
+
+        val resolution = when {
+            RES_2160_REGEX.containsMatchIn(stem) -> "2160p"
+            RES_1080_REGEX.containsMatchIn(stem) -> "1080p"
+            RES_720_REGEX.containsMatchIn(stem) -> "720p"
+            RES_480_REGEX.containsMatchIn(stem) -> "480p"
+            else -> null
+        }
+
+        val source = when {
+            SRC_REMUX_REGEX.containsMatchIn(stem) -> "remux"
+            SRC_BLURAY_REGEX.containsMatchIn(stem) -> "bluray"
+            SRC_WEBDL_REGEX.containsMatchIn(stem) -> "web-dl"
+            SRC_WEBRIP_REGEX.containsMatchIn(stem) -> "webrip"
+            SRC_WEB_REGEX.containsMatchIn(stem) -> "web"
+            SRC_HDTV_REGEX.containsMatchIn(stem) -> "hdtv"
+            SRC_DVD_REGEX.containsMatchIn(stem) -> "dvd"
+            else -> null
+        }
+
+        val groupCandidate = RELEASE_GROUP_REGEX.find(stem)?.groupValues?.getOrNull(1)
+            ?: BRACKET_GROUP_REGEX.find(stem)?.groupValues?.getOrNull(1)?.substringBefore('.')
+        val normalizedGroup = groupCandidate
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it.length >= 2 && it !in NON_GROUP_TOKENS && !it.all(Char::isDigit) }
+
+        return ReleaseTokens(
+            resolution = resolution,
+            source = source,
+            releaseGroup = normalizedGroup,
+        )
+    }
+
+    fun isSubtitleHearingImpaired(sub: RemoteSubtitleResult): Boolean {
+        if (sub.isHearingImpaired) return true
+        return HI_TAG_REGEX.containsMatchIn(sub.name)
+    }
+
+    fun isLabelHearingImpaired(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        return HI_TAG_REGEX.containsMatchIn(label)
+    }
+
+    fun computeReleaseMatchScore(
+        sub: RemoteSubtitleResult,
+        playingFileName: String?,
+    ): Int {
+        val playingStem = stripReleaseStem(playingFileName)
+        val playingTokens = parseReleaseTokens(playingFileName)
+        return computeReleaseMatchScoreInternal(sub, playingStem, playingTokens)
+    }
+
+    private fun computeReleaseMatchScoreInternal(
+        sub: RemoteSubtitleResult,
+        playingStem: String,
+        playingTokens: ReleaseTokens,
+    ): Int {
+        var score = 0
+        if (sub.isHashMatch) score += 6
+
+        val subStem = stripReleaseStem(sub.name)
+        if (playingStem.isNotEmpty() && subStem.isNotEmpty() && playingStem.equals(subStem, ignoreCase = true)) {
+            score += 8
+        }
+
+        val subTokens = parseReleaseTokens(sub.name)
+        val targetGroup = playingTokens.releaseGroup
+        if (targetGroup != null) {
+            val exactGroupMatch = subTokens.releaseGroup == targetGroup
+            val tokenGroupMatch = !exactGroupMatch && Regex(
+                """(?<![A-Za-z0-9])${Regex.escape(targetGroup)}(?![A-Za-z0-9])""",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(subStem)
+            if (exactGroupMatch || tokenGroupMatch) {
+                score += 4
+            }
+        }
+
+        val targetSource = playingTokens.source
+        val subSource = subTokens.source
+        if (targetSource != null && subSource != null) {
+            if (targetSource == subSource) {
+                score += 2
+            } else {
+                val webSources = setOf("web-dl", "webrip", "web")
+                val discSources = setOf("remux", "bluray")
+                if ((targetSource in webSources && subSource in webSources) ||
+                    (targetSource in discSources && subSource in discSources)
+                ) {
+                    score += 1
+                }
+            }
+        }
+
+        if (playingTokens.resolution != null && subTokens.resolution == playingTokens.resolution) {
+            score += 1
+        }
+
+        return score
+    }
+
+    /**
+     * Ranks remote subtitle search results so index 0 is the best match for the playing file.
+     * Priority:
+     * 1. Release / file match (hash, exact stem, release group, source, resolution)
+     * 2. Hearing-impaired preference matching active track (when provided)
+     * 3. Community rating (descending)
+     * 4. Download count (descending)
+     */
+    fun rankRemoteSubtitles(
+        results: List<RemoteSubtitleResult>,
+        playingFileName: String?,
+        preferHearingImpaired: Boolean? = null,
+    ): List<RemoteSubtitleResult> {
+        if (results.isEmpty()) return results
+        val playingStem = stripReleaseStem(playingFileName)
+        val playingTokens = parseReleaseTokens(playingFileName)
+
+        val scored = results.map { sub ->
+            sub.copy(releaseMatchScore = computeReleaseMatchScoreInternal(sub, playingStem, playingTokens))
+        }
+        if (scored.size <= 1) return scored
+
+        return scored.sortedWith(
+            compareByDescending<RemoteSubtitleResult> { it.releaseMatchScore }
+                .thenByDescending { sub ->
+                    if (preferHearingImpaired == null) {
+                        0
+                    } else if (isSubtitleHearingImpaired(sub) == preferHearingImpaired) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                .thenByDescending { it.communityRating ?: 0.0 }
+                .thenByDescending { it.downloadCount ?: 0 }
+                .thenBy { it.name.lowercase(Locale.US) }
+                .thenBy { it.id },
+        )
+    }
+}
 
 data class MediaItem(
     val id: String,
@@ -637,6 +850,7 @@ data class MediaItem(
     val recursiveItemCount: Int? = null,
     val sizeBytes: Long? = null,
     val remoteTrailerUrls: List<String> = emptyList(),
+    val filePath: String? = null,
 ) {
     val isMovie: Boolean get() = type.equals("Movie", ignoreCase = true)
     val isSeries: Boolean get() = type.equals("Series", ignoreCase = true)

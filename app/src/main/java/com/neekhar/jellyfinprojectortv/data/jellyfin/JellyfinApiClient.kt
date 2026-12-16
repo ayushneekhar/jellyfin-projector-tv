@@ -5,9 +5,13 @@ import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.StoredSession
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
@@ -31,6 +35,7 @@ import kotlin.coroutines.resumeWithException
 
 class JellyfinApiClient(
     baseOkHttpClient: OkHttpClient,
+    private val monoClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     val json: Json = Json {
         ignoreUnknownKeys = true
@@ -46,12 +51,127 @@ class JellyfinApiClient(
         .retryOnConnectionFailure(true)
         .build()
 
+    private data class CacheEntry<T>(val value: T, val storedAtMs: Long)
+
+    private val cacheLock = Any()
+    private val itemCache = LinkedHashMap<String, CacheEntry<MediaItem>>()
+    private val segmentsCache = LinkedHashMap<String, CacheEntry<List<MediaSegment>>>()
+    private val inFlightItems = HashMap<String, CompletableDeferred<JfResult<MediaItem>>>()
+    private val inFlightSegments = HashMap<String, CompletableDeferred<List<MediaSegment>>>()
+
     @Volatile
     var currentSession: StoredSession = StoredSession()
         private set
 
     fun updateSession(session: StoredSession) {
+        val changed = currentSession.serverUrl != session.serverUrl ||
+            currentSession.userId != session.userId ||
+            currentSession.accessToken != session.accessToken
         currentSession = session
+        if (changed) {
+            clearPlaybackCache()
+        }
+    }
+
+    private fun cacheKey(itemId: String): String {
+        val s = currentSession
+        return "${s.serverUrl.trimEnd('/')}|${s.userId.trim()}|${itemId.trim()}"
+    }
+
+    fun invalidateItemCache(itemId: String) {
+        val clean = itemId.trim()
+        if (clean.isEmpty()) return
+        synchronized(cacheLock) {
+            itemCache.keys.removeAll { it.endsWith("|$clean") }
+        }
+    }
+
+    fun clearPlaybackCache() {
+        synchronized(cacheLock) {
+            itemCache.clear()
+            segmentsCache.clear()
+        }
+    }
+
+    private fun <T> getFreshCached(map: LinkedHashMap<String, CacheEntry<T>>, key: String): T? {
+        val now = monoClockMs()
+        synchronized(cacheLock) {
+            val entry = map[key] ?: return null
+            if (now - entry.storedAtMs <= PLAYBACK_CACHE_TTL_MS) {
+                return entry.value
+            }
+            map.remove(key)
+            return null
+        }
+    }
+
+    private fun <T> putCached(map: LinkedHashMap<String, CacheEntry<T>>, key: String, value: T) {
+        val now = monoClockMs()
+        synchronized(cacheLock) {
+            map.remove(key)
+            map[key] = CacheEntry(value, now)
+            while (map.size > PLAYBACK_CACHE_MAX_ENTRIES) {
+                val eldest = map.entries.firstOrNull()?.key ?: break
+                map.remove(eldest)
+            }
+        }
+    }
+
+    private suspend fun <T> dedupeInFlight(
+        inFlightMap: MutableMap<String, CompletableDeferred<T>>,
+        key: String,
+        loader: suspend () -> T,
+    ): T {
+        while (true) {
+            var existing: CompletableDeferred<T>? = null
+            var created: CompletableDeferred<T>? = null
+            synchronized(cacheLock) {
+                existing = inFlightMap[key]
+                if (existing == null) {
+                    created = CompletableDeferred()
+                    inFlightMap[key] = created!!
+                }
+            }
+            if (existing != null) {
+                try {
+                    return existing!!.await()
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
+            }
+            val deferred = created!!
+            try {
+                val value = loader()
+                deferred.complete(value)
+                return value
+            } catch (ce: CancellationException) {
+                deferred.cancel(ce)
+                throw ce
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+                throw t
+            } finally {
+                synchronized(cacheLock) {
+                    if (inFlightMap[key] === deferred) {
+                        inFlightMap.remove(key)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Quietly prefetches item metadata & media segments (intro/recap/credits) in parallel
+     * so hitting Play from Detail or advancing to the Next Episode starts immediately.
+     */
+    suspend fun prefetchPlaybackContext(itemId: String) {
+        val clean = itemId.trim()
+        if (clean.isEmpty() || !currentSession.isSignedIn) return
+        coroutineScope {
+            launch { runCatching { getItem(clean, useCache = true) } }
+            launch { runCatching { getMediaSegments(clean, useCache = true) } }
+        }
     }
 
     fun buildAuthHeader(
@@ -254,18 +374,30 @@ class JellyfinApiClient(
         }
     }
 
-    suspend fun getItem(itemId: String): JfResult<MediaItem> {
+    suspend fun getItem(itemId: String, useCache: Boolean = false): JfResult<MediaItem> {
         val uid = currentSession.userId
         if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
-        return when (
-            val res = executeJson(
-                method = "GET",
-                path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=$DETAIL_ITEM_FIELDS",
-                serializer = JfBaseItemDto.serializer(),
-            )
-        ) {
-            is JfResult.Ok -> JfResult.Ok(mapItem(res.data), res.statusCode)
-            is JfResult.Err -> res
+        val key = cacheKey(itemId)
+        if (useCache) {
+            getFreshCached(itemCache, key)?.let { cached ->
+                return JfResult.Ok(cached, 200)
+            }
+        }
+        return dedupeInFlight(inFlightItems, key) {
+            when (
+                val res = executeJson(
+                    method = "GET",
+                    path = "/Users/${enc(uid)}/Items/${enc(itemId)}?Fields=$DETAIL_ITEM_FIELDS",
+                    serializer = JfBaseItemDto.serializer(),
+                )
+            ) {
+                is JfResult.Ok -> {
+                    val mapped = mapItem(res.data)
+                    putCached(itemCache, key, mapped)
+                    JfResult.Ok(mapped, res.statusCode)
+                }
+                is JfResult.Err -> res
+            }
         }
     }
 
@@ -339,6 +471,7 @@ class JellyfinApiClient(
         if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
         val cleanId = itemId.trim()
         if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+        invalidateItemCache(cleanId)
         return executeEmpty(
             method = if (played) "POST" else "DELETE",
             path = "/Users/${enc(uid)}/PlayedItems/${enc(cleanId)}",
@@ -346,19 +479,55 @@ class JellyfinApiClient(
         )
     }
 
-    suspend fun getMediaSegments(itemId: String): List<MediaSegment> {
+    /**
+     * Persists Jellyfin `UserData` directly (in addition to `/Sessions/Playing*`) so
+     * Continue Watching and resume timestamps stay rock-solid even if session state drops.
+     */
+    suspend fun updateUserData(
+        itemId: String,
+        played: Boolean,
+        positionTicks: Long,
+    ): JfResult<Unit> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+        invalidateItemCache(cleanId)
+        val body = json.encodeToString(
+            JfUserDataUpdateRequest.serializer(),
+            JfUserDataUpdateRequest(
+                played = played,
+                playbackPositionTicks = positionTicks.coerceAtLeast(0L),
+            ),
+        )
+        return executeEmpty(
+            method = "POST",
+            path = "/Users/${enc(uid)}/Items/${enc(cleanId)}/UserData",
+            bodyJson = body,
+        )
+    }
+
+    suspend fun getMediaSegments(itemId: String, useCache: Boolean = false): List<MediaSegment> {
         val cleanId = itemId.trim()
         if (cleanId.isEmpty() || !currentSession.isSignedIn) return emptyList()
-        val raw = executeRaw(
-            baseUrl = currentSession.serverUrl,
-            method = "GET",
-            path = "/MediaSegments/${enc(cleanId)}",
-            bodyJson = null,
-            includeToken = true,
-            deviceId = currentSession.deviceId,
-        )
-        if (raw !is JfResult.Ok) return emptyList()
-        return parseMediaSegmentsJson(raw.data)
+        val key = cacheKey(cleanId)
+        if (useCache) {
+            getFreshCached(segmentsCache, key)?.let { return it }
+        }
+        return dedupeInFlight(inFlightSegments, key) {
+            val raw = executeRaw(
+                baseUrl = currentSession.serverUrl,
+                method = "GET",
+                path = "/MediaSegments/${enc(cleanId)}",
+                bodyJson = null,
+                includeToken = true,
+                deviceId = currentSession.deviceId,
+            )
+            if (raw !is JfResult.Ok) return@dedupeInFlight emptyList()
+            val parsed = parseMediaSegmentsJson(raw.data)
+            putCached(segmentsCache, key, parsed)
+            parsed
+        }
     }
 
     fun parseMediaSegmentsJson(body: String): List<MediaSegment> {
@@ -420,7 +589,7 @@ class JellyfinApiClient(
                         { -(it.communityRating ?: 0.0) },
                         { it.name.lowercase() },
                     ),
-                ).take(25)
+                ).take(30)
                 JfResult.Ok(mapped, res.statusCode)
             }
         }
@@ -430,6 +599,7 @@ class JellyfinApiClient(
         val cleanId = itemId.trim()
         val cleanSub = subtitleId.trim()
         if (cleanId.isEmpty() || cleanSub.isEmpty()) return JfResult.Err(400, "Missing item or subtitle ID")
+        invalidateItemCache(cleanId)
         return executeEmpty(
             method = "POST",
             path = "/Items/${enc(cleanId)}/RemoteSearch/Subtitles/${enc(cleanSub)}",
@@ -440,6 +610,7 @@ class JellyfinApiClient(
     suspend fun refreshItemMetadata(itemId: String): JfResult<Unit> {
         val cleanId = itemId.trim()
         if (cleanId.isEmpty()) return JfResult.Err(400, "Missing item ID")
+        invalidateItemCache(cleanId)
         return executeEmpty(
             method = "POST",
             path = "/Items/${enc(cleanId)}/Refresh?MetadataRefreshMode=Default",
@@ -542,12 +713,14 @@ class JellyfinApiClient(
             bodyJson = json.encodeToString(JfPlaybackProgressRequest.serializer(), request),
         )
 
-    suspend fun reportPlaybackStopped(request: JfPlaybackStopRequest): JfResult<Unit> =
-        executeEmpty(
+    suspend fun reportPlaybackStopped(request: JfPlaybackStopRequest): JfResult<Unit> {
+        invalidateItemCache(request.itemId)
+        return executeEmpty(
             method = "POST",
             path = "/Sessions/Playing/Stopped",
             bodyJson = json.encodeToString(JfPlaybackStopRequest.serializer(), request),
         )
+    }
 
     suspend fun stopActiveEncodings(playSessionId: String): JfResult<Unit> {
         val devId = currentSession.deviceId
@@ -575,6 +748,8 @@ class JellyfinApiClient(
         playSessionId: String,
         audioStreamIndex: Int? = null,
         maxBitrate: Long = 20_000_000L,
+        maxWidth: Int? = null,
+        audioBitrate: Long = 384_000L,
     ): String = buildHlsFallbackUrl(
         serverUrl = currentSession.serverUrl,
         itemId = itemId,
@@ -584,6 +759,24 @@ class JellyfinApiClient(
         accessToken = currentSession.accessToken,
         audioStreamIndex = audioStreamIndex,
         maxBitrate = maxBitrate,
+        maxWidth = maxWidth,
+        audioBitrate = audioBitrate,
+    )
+
+    fun hlsUrlForPreset(
+        itemId: String,
+        mediaSourceId: String,
+        playSessionId: String,
+        preset: QualityPreset,
+        audioStreamIndex: Int? = null,
+    ): String = hlsFallbackUrl(
+        itemId = itemId,
+        mediaSourceId = mediaSourceId,
+        playSessionId = playSessionId,
+        audioStreamIndex = audioStreamIndex,
+        maxBitrate = preset.maxBitrate ?: 8_000_000L,
+        maxWidth = preset.maxWidth,
+        audioBitrate = preset.audioBitrate ?: 256_000L,
     )
 
     fun subtitleVttUrl(itemId: String, mediaSourceId: String, stream: MediaStreamInfo): String =
@@ -846,6 +1039,7 @@ class JellyfinApiClient(
             recursiveItemCount = raw.recursiveItemCount,
             sizeBytes = primarySource?.sizeBytes,
             remoteTrailerUrls = remoteTrailerUrls,
+            filePath = raw.path?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -958,6 +1152,8 @@ class JellyfinApiClient(
 
     companion object {
         const val CLIENT_NAME = "Jellyfin Projector TV"
+        internal const val PLAYBACK_CACHE_TTL_MS = 60_000L
+        private const val PLAYBACK_CACHE_MAX_ENTRIES = 24
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         internal const val HOME_ITEM_FIELDS =
@@ -1001,17 +1197,20 @@ class JellyfinApiClient(
             accessToken: String,
             audioStreamIndex: Int? = null,
             maxBitrate: Long = 20_000_000L,
+            maxWidth: Int? = null,
+            audioBitrate: Long = 384_000L,
         ): String {
             val base = serverUrl.trim().trimEnd('/')
-            val audioBitrate = 384_000L
-            val videoBitrate = (maxBitrate - audioBitrate).coerceAtLeast(1_000_000L)
+            val safeMaxBitrate = maxBitrate.coerceAtLeast(500_000L)
+            val effAudioBitrate = audioBitrate.coerceAtLeast(64_000L).coerceAtMost((safeMaxBitrate / 4L).coerceAtLeast(64_000L))
+            val videoBitrate = (safeMaxBitrate - effAudioBitrate).coerceAtLeast(300_000L)
             return buildString {
                 append("$base/Videos/${enc(itemId)}/master.m3u8")
                 append("?MediaSourceId=").append(enc(mediaSourceId))
                 append("&VideoCodec=h264")
                 append("&AudioCodec=aac")
                 append("&VideoBitrate=").append(videoBitrate)
-                append("&AudioBitrate=").append(audioBitrate)
+                append("&AudioBitrate=").append(effAudioBitrate)
                 append("&TranscodingMaxAudioChannels=2")
                 append("&SegmentContainer=ts")
                 append("&SegmentLength=6")
@@ -1020,6 +1219,9 @@ class JellyfinApiClient(
                 append("&DeviceId=").append(enc(deviceId))
                 append("&RequireAvc=false")
                 append("&EnableAudioVbrEncoding=true")
+                if (maxWidth != null && maxWidth > 0) {
+                    append("&MaxWidth=").append(maxWidth)
+                }
                 if (audioStreamIndex != null) {
                     append("&AudioStreamIndex=").append(audioStreamIndex)
                 }

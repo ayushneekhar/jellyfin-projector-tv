@@ -31,6 +31,13 @@ data class PcApiErrorPayload(
 )
 
 @Serializable
+data class PcApiSubtitleCueDto(
+    val startMs: Long = 0L,
+    val endMs: Long = 0L,
+    val text: String = "",
+)
+
+@Serializable
 data class PcApiSubtitleStatusResponse(
     val ok: Boolean = false,
     val itemId: String = "",
@@ -40,6 +47,7 @@ data class PcApiSubtitleStatusResponse(
     val canShiftFile: Boolean? = null,
     val canAutoSync: Boolean? = null,
     val hasBackup: Boolean = false,
+    val cues: List<PcApiSubtitleCueDto> = emptyList(),
     val error: String? = null,
 ) {
     val effectiveCanShiftFile: Boolean get() = canShiftFile ?: canWrite
@@ -155,6 +163,7 @@ class PcApiSubsyncClient(
         subtitleIndex: Int,
         positionMs: Long = 0L,
         mediaSourceId: String? = null,
+        windowMs: Long = 20_000L,
     ): SubsyncResult<PcApiSubtitleStatusResponse> {
         val base = normalizeBaseUrl(currentConfig.baseUrl)
         if (base.isEmpty()) return SubsyncResult.Err("pc-api URL not configured")
@@ -162,7 +171,8 @@ class PcApiSubsyncClient(
         val msPart = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }?.let {
             "&mediaSourceId=${URLEncoder.encode(it, "UTF-8")}"
         }.orEmpty()
-        val path = "/pc/api/watch/subtitles/cues?itemId=$encId&subtitleIndex=$subtitleIndex&positionMs=${positionMs.coerceAtLeast(0L)}&windowMs=5000$msPart"
+        val safeWindow = windowMs.coerceIn(5_000L, 60_000L)
+        val path = "/pc/api/watch/subtitles/cues?itemId=$encId&subtitleIndex=$subtitleIndex&positionMs=${positionMs.coerceAtLeast(0L)}&windowMs=$safeWindow$msPart"
         return executeJson(
             client = shortClient,
             baseUrl = base,

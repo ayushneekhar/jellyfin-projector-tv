@@ -33,7 +33,10 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
@@ -67,6 +70,8 @@ import coil3.compose.AsyncImage
 import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
 import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleEdgeStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleTextColor
 import com.neekhar.jellyfinprojectortv.core.theme.TabularNumStyle
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
@@ -78,6 +83,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringInto
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaChapter
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSourceInfo
+import com.neekhar.jellyfinprojectortv.data.jellyfin.QualityPreset
 import com.neekhar.jellyfinprojectortv.data.jellyfin.RemoteSubtitleResult
 import java.util.Locale
 import kotlin.math.abs
@@ -91,7 +97,7 @@ private val SUBTITLE_SIZE_PRESETS = listOf(
 
 private val SUBTITLE_MARGIN_PRESETS = listOf(4, 8, 12, 16)
 
-private val PLAYBACK_SPEED_PRESETS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+private val PLAYBACK_SPEED_PRESETS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
 
 private val REMOTE_SUB_LANGUAGES = listOf(
     "eng" to "English",
@@ -385,6 +391,8 @@ internal fun SubtitleStyleDrawer(
     selectedSubtitleTrack: PlayerSubtitleTrack?,
     subtitleOffsetMs: Long,
     applyingOffset: Boolean,
+    nearbyCues: List<SubtitleDialogueCue> = emptyList(),
+    loadingNearbyCues: Boolean = false,
     syncServerConfigured: Boolean,
     capabilitiesProbed: Boolean = false,
     canWriteFile: Boolean,
@@ -399,11 +407,15 @@ internal fun SubtitleStyleDrawer(
     prefs: PlayerPreferences,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
+    onRefreshNearbyCues: () -> Unit = {},
+    onApplyHeardItNowCue: (SubtitleDialogueCue) -> Unit = {},
     onAutoSync: () -> Unit,
     onSaveToSrt: () -> Unit,
     onRestoreBackup: () -> Unit,
     onSelectSize: (Float) -> Unit,
     onSelectBgStyle: (SubtitleBgStyle) -> Unit,
+    onSelectEdgeStyle: (SubtitleEdgeStyle) -> Unit = {},
+    onSelectTextColor: (SubtitleTextColor) -> Unit = {},
     onSelectMarginPct: (Int) -> Unit,
     onBackToAudioSubtitles: () -> Unit,
     onClose: () -> Unit,
@@ -778,6 +790,120 @@ internal fun SubtitleStyleDrawer(
                     }
                 }
 
+                // 3. Heard It Now — 1-click alignment to spoken dialogue
+                if (offsetEnabled) {
+                    item(key = "sub_heard_it_now_section") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Hearing,
+                                        contentDescription = null,
+                                        tint = TvColors.accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    DrawerSectionLabel("Heard it now — tap line you just heard")
+                                }
+                                TvButton(
+                                    label = "Refresh",
+                                    onClick = onRefreshNearbyCues,
+                                    variant = TvButtonVariant.Ghost,
+                                    icon = Icons.Rounded.Refresh,
+                                    compact = true,
+                                    enabled = !loadingNearbyCues && !anyFileOpBusy,
+                                )
+                            }
+
+                            when {
+                                loadingNearbyCues -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(vertical = 6.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = TvColors.accent,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = "Loading nearby dialogue lines…",
+                                            color = TvColors.textFaint,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                }
+                                nearbyCues.isEmpty() -> {
+                                    Text(
+                                        text = "No dialogue lines within ±20s. Press Refresh during speech.",
+                                        color = TvColors.textFaint,
+                                        fontSize = 11.5.sp,
+                                    )
+                                }
+                                else -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        nearbyCues.forEach { cue ->
+                                            val cueShape = RoundedCornerShape(9.dp)
+                                            Surface(
+                                                onClick = { onApplyHeardItNowCue(cue) },
+                                                enabled = !anyFileOpBusy,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                shape = ClickableSurfaceDefaults.shape(shape = cueShape),
+                                                colors = ClickableSurfaceDefaults.colors(
+                                                    containerColor = TvColors.surfaceRaised,
+                                                    focusedContainerColor = TvColors.surfaceFocused,
+                                                ),
+                                                border = ClickableSurfaceDefaults.border(
+                                                    border = Border(BorderStroke(1.dp, TvColors.hairline), shape = cueShape),
+                                                    focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = cueShape),
+                                                ),
+                                                scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                ) {
+                                                    Text(
+                                                        text = Formatters.formatDurationMs(cue.startMs),
+                                                        color = TvColors.accent,
+                                                        style = TabularNumStyle.copy(
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                    )
+                                                    Text(
+                                                        text = cue.text,
+                                                        color = TvColors.text,
+                                                        fontSize = 12.5.sp,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 item(key = "sub_divider_1") {
                     DrawerDivider(modifier = Modifier.padding(horizontal = 20.dp))
                 }
@@ -858,6 +984,56 @@ internal fun SubtitleStyleDrawer(
                                     selected = active,
                                     highlightAccent = active,
                                     onClick = { onSelectMarginPct(pct) },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "sub_edge_section") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DrawerSectionLabel("Text edge")
+                        Row(
+                            modifier = Modifier.padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SubtitleEdgeStyle.entries.forEach { edge ->
+                                val active = prefs.subtitleEdgeStyle == edge
+                                TvNavPill(
+                                    label = edge.label,
+                                    selected = active,
+                                    highlightAccent = active,
+                                    onClick = { onSelectEdgeStyle(edge) },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "sub_color_section") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DrawerSectionLabel("Text color")
+                        Row(
+                            modifier = Modifier.padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SubtitleTextColor.entries.forEach { colorOpt ->
+                                val active = prefs.subtitleTextColor == colorOpt
+                                TvNavPill(
+                                    label = colorOpt.label,
+                                    selected = active,
+                                    highlightAccent = active,
+                                    onClick = { onSelectTextColor(colorOpt) },
                                 )
                             }
                         }
@@ -978,6 +1154,7 @@ internal fun RemoteSubtitleSearchDrawer(
                     ) {
                         itemsIndexed(results, key = { _, it -> it.id }) { idx, sub ->
                             val isDownloading = downloadingId == sub.id
+                            val isBestMatch = sub.isHashMatch || sub.releaseMatchScore >= 6
                             val shape = RoundedCornerShape(10.dp)
                             Surface(
                                 onClick = { if (downloadingId == null) onDownload(sub) },
@@ -994,7 +1171,7 @@ internal fun RemoteSubtitleSearchDrawer(
                                     border = Border(
                                         BorderStroke(
                                             1.dp,
-                                            if (sub.isHashMatch) TvColors.accent.copy(alpha = 0.5f) else TvColors.hairline,
+                                            if (isBestMatch) TvColors.accent.copy(alpha = 0.55f) else TvColors.hairline,
                                         ),
                                         shape = shape,
                                     ),
@@ -1022,16 +1199,25 @@ internal fun RemoteSubtitleSearchDrawer(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         val meta = buildList {
-                                            if (sub.isHashMatch) add("Hash match")
+                                            when {
+                                                sub.isHashMatch -> add("Exact hash")
+                                                sub.releaseMatchScore >= 6 -> add("Exact release")
+                                                sub.releaseMatchScore >= 4 -> add("Release match")
+                                            }
                                             if (sub.format.isNotBlank()) add(sub.format.uppercase(Locale.US))
-                                            sub.downloadCount?.let { add("$it dl") }
+                                            sub.communityRating?.takeIf { it > 0.0 }?.let { r ->
+                                                add(String.format(Locale.US, "★ %.1f", r))
+                                            }
+                                            Formatters.formatDownloadCount(sub.downloadCount)?.let { dl ->
+                                                add("$dl dl")
+                                            }
                                             if (sub.isHearingImpaired) add("HI")
                                             if (sub.providerName.isNotBlank()) add(sub.providerName)
                                         }.joinToString(" · ")
                                         if (meta.isNotEmpty()) {
                                             Text(
                                                 text = meta,
-                                                color = if (sub.isHashMatch) TvColors.accent else TvColors.textDim,
+                                                color = if (isBestMatch) TvColors.accent else TvColors.textDim,
                                                 style = TabularNumStyle.copy(fontSize = 11.5.sp),
                                                 maxLines = 1,
                                             )
@@ -1218,17 +1404,21 @@ internal fun PlaybackSettingsDrawer(
     playbackRate: Float,
     syncPlayJoined: Boolean,
     prefs: PlayerPreferences,
-    isHls: Boolean,
+    qualityPreset: QualityPreset,
+    sleepTimerPreset: SleepTimerPreset,
+    sleepTimerRemainingMs: Long?,
+    statsForNerdsVisible: Boolean,
     streamSpecsSummary: String,
     sources: List<MediaSourceInfo>,
     selectedSourceId: String,
     onSelectAspect: (AspectMode) -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onSelectSleepTimer: (SleepTimerPreset) -> Unit,
+    onToggleStatsForNerds: () -> Unit,
     onSelectBoost: (AudioBoostMode) -> Unit,
     onAdjustAudioDelay: (Long) -> Unit,
     onResetAudioDelay: () -> Unit,
-    onSelectDirectPlay: () -> Unit,
-    onSelectHls: () -> Unit,
+    onSelectQualityPreset: (QualityPreset) -> Unit,
     onSelectSource: (MediaSourceInfo) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1410,24 +1600,85 @@ internal fun PlaybackSettingsDrawer(
                 }
             }
 
+            // 5. Sleep Timer & Stats for Nerds
+            item(key = "settings_sleep_timer") {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        DrawerSectionLabel("Sleep timer")
+                        if (sleepTimerPreset != SleepTimerPreset.OFF) {
+                            val badge = sleepTimerRemainingMs?.let { formatSleepTimerRemainingShort(it) }
+                                ?: sleepTimerPreset.label
+                            Text(
+                                text = badge,
+                                color = TvColors.accent,
+                                style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                    }
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(SleepTimerPreset.entries) { preset ->
+                            val active = sleepTimerPreset == preset
+                            TvNavPill(
+                                label = preset.label,
+                                selected = active,
+                                highlightAccent = active,
+                                onClick = { onSelectSleepTimer(preset) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "settings_stats_for_nerds") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    DrawerSectionLabel("Stats for Nerds")
+                    TvButton(
+                        label = if (statsForNerdsVisible) "Visible" else "Hidden",
+                        onClick = onToggleStatsForNerds,
+                        variant = if (statsForNerdsVisible) TvButtonVariant.Primary else TvButtonVariant.Secondary,
+                        icon = Icons.Rounded.Info,
+                        compact = true,
+                    )
+                }
+            }
+
             item(key = "settings_div_2") {
                 DrawerDivider(modifier = Modifier.padding(horizontal = 20.dp))
             }
 
-            // 5. Stream & Version
+            // 6. Stream Quality & Version
             item(key = "settings_stream_mode") {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        DrawerSectionLabel("Stream mode")
+                        DrawerSectionLabel("Quality / Stream")
                         if (streamSpecsSummary.isNotBlank()) {
                             Spacer(Modifier.width(12.dp))
                             Text(
@@ -1440,22 +1691,20 @@ internal fun PlaybackSettingsDrawer(
                             )
                         }
                     }
-                    Row(
-                        modifier = Modifier.padding(vertical = 4.dp),
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        TvNavPill(
-                            label = "Direct Play",
-                            selected = !isHls,
-                            highlightAccent = !isHls,
-                            onClick = onSelectDirectPlay,
-                        )
-                        TvNavPill(
-                            label = "HLS Transcode",
-                            selected = isHls,
-                            highlightAccent = isHls,
-                            onClick = onSelectHls,
-                        )
+                        items(QualityPreset.entries) { preset ->
+                            val active = qualityPreset == preset
+                            TvNavPill(
+                                label = preset.shortLabel,
+                                selected = active,
+                                highlightAccent = active,
+                                onClick = { onSelectQualityPreset(preset) },
+                            )
+                        }
                     }
                 }
             }

@@ -7,7 +7,9 @@ import com.neekhar.jellyfinprojectortv.core.storage.AudioBoostMode
 import com.neekhar.jellyfinprojectortv.core.storage.PlayerPreferences
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitleBgStyle
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleEdgeStyle
 import com.neekhar.jellyfinprojectortv.core.storage.SubtitlePreferenceMode
+import com.neekhar.jellyfinprojectortv.core.storage.SubtitleTextColor
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfPlaybackProgressRequest
@@ -17,7 +19,10 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaChapter
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegment
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
+import com.neekhar.jellyfinprojectortv.data.jellyfin.QualityPreset
 import com.neekhar.jellyfinprojectortv.data.jellyfin.RemoteSubtitleResult
+import com.neekhar.jellyfinprojectortv.data.jellyfin.SubtitleReleaseMatcher
 import com.neekhar.jellyfinprojectortv.data.jellyfin.TrickplayInfo
 import com.neekhar.jellyfinprojectortv.data.subsync.PcApiSubsyncClient
 import com.neekhar.jellyfinprojectortv.data.subsync.SubsyncResult
@@ -31,8 +36,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -41,6 +49,7 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 enum class PlayerDrawer {
     NONE,
@@ -226,13 +235,201 @@ enum class AspectMode(val label: String) {
     FIT("Fit"),
     FILL("Fill"),
     ZOOM("Zoom"),
+    RATIO_16_9("16:9"),
     ;
 
     fun next(): AspectMode = when (this) {
         FIT -> FILL
         FILL -> ZOOM
-        ZOOM -> FIT
+        ZOOM -> RATIO_16_9
+        RATIO_16_9 -> FIT
     }
+}
+
+enum class SleepTimerPreset(val label: String, val durationMs: Long?) {
+    OFF("Off", null),
+    MIN_15("15 min", 15 * 60_000L),
+    MIN_30("30 min", 30 * 60_000L),
+    MIN_60("60 min", 60 * 60_000L),
+    END_OF_EPISODE("End of video", null),
+}
+
+data class SubtitleDialogueCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
+data class PlayerStatsSnapshot(
+    val videoCodec: String? = null,
+    val videoDecoder: String? = null,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val videoFps: Float = 0f,
+    val videoBitrateBps: Long = 0L,
+    val hdrLabel: String? = null,
+    val audioCodec: String? = null,
+    val audioDecoder: String? = null,
+    val audioChannels: Int = 0,
+    val audioSampleRateHz: Int = 0,
+    val audioBitrateBps: Long = 0L,
+    val droppedFrames: Long = 0L,
+    val bufferedAheadMs: Long = 0L,
+)
+
+internal const val MAX_TRANSIENT_NETWORK_RETRIES: Int = 2
+internal const val USERDATA_COMPLETE_FRACTION: Double = 0.90
+internal const val USERDATA_PROGRESS_THROTTLE_MS: Long = 15_000L
+internal const val USERDATA_POSITION_JUMP_MS: Long = 5_000L
+internal const val CHAPTER_RESTART_THRESHOLD_MS: Long = 3_000L
+
+// Media3 PlaybackException error codes (kept as integer constants so JVM tests need no Media3 runtime)
+internal const val MEDIA3_ERR_TIMEOUT: Int = 1003
+internal const val MEDIA3_ERR_IO_UNSPECIFIED: Int = 2000
+internal const val MEDIA3_ERR_IO_NETWORK_CONNECTION_FAILED: Int = 2001
+internal const val MEDIA3_ERR_IO_NETWORK_CONNECTION_TIMEOUT: Int = 2002
+internal const val MEDIA3_ERR_IO_BAD_HTTP_STATUS: Int = 2004
+internal const val MEDIA3_ERR_IO_READ_POSITION_OUT_OF_RANGE: Int = 2008
+
+internal fun isTransientPlaybackNetworkError(
+    errorCode: Int,
+    httpStatusCode: Int? = null,
+): Boolean = when (errorCode) {
+    MEDIA3_ERR_TIMEOUT,
+    MEDIA3_ERR_IO_UNSPECIFIED,
+    MEDIA3_ERR_IO_NETWORK_CONNECTION_FAILED,
+    MEDIA3_ERR_IO_NETWORK_CONNECTION_TIMEOUT,
+    MEDIA3_ERR_IO_READ_POSITION_OUT_OF_RANGE,
+    -> true
+    MEDIA3_ERR_IO_BAD_HTTP_STATUS -> httpStatusCode in setOf(408, 429, 500, 502, 503, 504)
+    else -> false
+}
+
+internal fun transientRetryDelayMs(attempt: Int): Long = when (attempt) {
+    1 -> 1_200L
+    2 -> 2_500L
+    else -> 3_000L
+}
+
+internal fun isPlaybackConsideredComplete(positionMs: Long, durationMs: Long): Boolean {
+    if (durationMs <= 0L || positionMs <= 0L) return false
+    return (positionMs.toDouble() / durationMs.toDouble()) >= USERDATA_COMPLETE_FRACTION
+}
+
+internal fun shouldWriteUserDataProgress(
+    nowMonoMs: Long,
+    lastWriteMonoMs: Long,
+    positionMs: Long,
+    lastWrittenPosMs: Long,
+    isPaused: Boolean,
+): Boolean {
+    if (isPaused || lastWriteMonoMs <= 0L) return true
+    if ((nowMonoMs - lastWriteMonoMs) >= USERDATA_PROGRESS_THROTTLE_MS) return true
+    if (abs(positionMs - lastWrittenPosMs) >= USERDATA_POSITION_JUMP_MS) return true
+    return false
+}
+
+internal fun resolveSubtitleStreamIndexForSessionReport(
+    tracks: List<PlayerSubtitleTrack>,
+    selectedSubtitleId: String?,
+): Int {
+    if (selectedSubtitleId == null) return -1
+    return tracks.firstOrNull { it.id == selectedSubtitleId }?.streamIndex ?: -1
+}
+
+internal fun computeHeardItNowOffsetMs(currentPlaybackMs: Long, cueStartMs: Long): Long =
+    (currentPlaybackMs - cueStartMs).coerceIn(
+        WebVttShifter.SUBTITLE_OFFSET_MIN_MS,
+        WebVttShifter.SUBTITLE_OFFSET_MAX_MS,
+    )
+
+internal fun selectNearbyLocalDialogueCues(
+    cues: List<WebVttCue>,
+    positionMs: Long,
+    subtitleOffsetMs: Long = 0L,
+    windowMs: Long = 20_000L,
+    maxCount: Int = 7,
+): List<SubtitleDialogueCue> {
+    if (cues.isEmpty() || maxCount <= 0) return emptyList()
+    val safePos = positionMs.coerceAtLeast(0L)
+    val shiftedCenter = (safePos - subtitleOffsetMs).coerceAtLeast(0L)
+    val safeWindow = windowMs.coerceAtLeast(5_000L)
+
+    val candidates = cues.mapNotNull { cue ->
+        val clean = cue.text
+            .replace("\r\n", " ")
+            .replace('\n', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isEmpty()) return@mapNotNull null
+        val distPos = abs(cue.startMs - safePos)
+        val distShifted = abs(cue.startMs - shiftedCenter)
+        val minDist = minOf(distPos, distShifted)
+        if (minDist <= safeWindow) {
+            minDist to SubtitleDialogueCue(startMs = cue.startMs, endMs = cue.endMs, text = clean)
+        } else {
+            null
+        }
+    }
+
+    return candidates
+        .sortedBy { it.first }
+        .take(maxCount)
+        .map { it.second }
+        .sortedBy { it.startMs }
+}
+
+internal fun resolveNextChapterTargetMs(
+    chapters: List<MediaChapter>,
+    positionMs: Long,
+): Long? {
+    if (chapters.size < 2) return null
+    val safePos = positionMs.coerceAtLeast(0L)
+    return chapters.firstOrNull { it.startMs > safePos + 500L }?.startMs
+}
+
+internal fun resolvePreviousChapterTargetMs(
+    chapters: List<MediaChapter>,
+    positionMs: Long,
+    restartThresholdMs: Long = CHAPTER_RESTART_THRESHOLD_MS,
+): Long? {
+    if (chapters.size < 2) return null
+    val safePos = positionMs.coerceAtLeast(0L)
+    val activeIdx = chapters.indexOfLast { it.startMs <= safePos + 500L }
+    if (activeIdx < 0) return null
+    val activeStart = chapters[activeIdx].startMs
+    return when {
+        safePos - activeStart > restartThresholdMs -> activeStart
+        activeIdx > 0 -> chapters[activeIdx - 1].startMs
+        else -> null
+    }
+}
+
+internal fun shouldShowNextEpisodeOverlay(
+    hasNextEpisode: Boolean,
+    dismissed: Boolean,
+    isEnded: Boolean,
+    currentPositionMs: Long,
+    durationMs: Long,
+    segments: List<MediaSegment>,
+    sleepTimerPreset: SleepTimerPreset,
+): Boolean {
+    if (!hasNextEpisode || dismissed || sleepTimerPreset == SleepTimerPreset.END_OF_EPISODE) return false
+    if (isEnded) return true
+    val inOutro = segments.any { seg ->
+        seg.type == MediaSegmentType.OUTRO &&
+            currentPositionMs >= seg.startMs &&
+            currentPositionMs < seg.endMs
+    }
+    if (inOutro) return true
+    return durationMs > 60_000L && currentPositionMs > 0L && (durationMs - currentPositionMs) <= 20_000L
+}
+
+internal fun formatSleepTimerRemainingShort(remainingMs: Long): String {
+    val totalSec = (remainingMs.coerceAtLeast(0L) + 999L) / 1_000L
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return if (mins > 0L) "${mins}m" else "${secs}s"
 }
 
 data class PlayerAudioTrack(
@@ -725,6 +922,8 @@ data class PlayerUiState(
     val playSessionId: String = "",
     val streamUrl: String? = null,
     val isHls: Boolean = false,
+    val qualityPreset: QualityPreset = QualityPreset.ORIGINAL,
+    val networkRetryAttempt: Int = 0,
     val streamVersion: Int = 0,
     val autoPlayOnLoad: Boolean = true,
     val startPositionMs: Long = 0L,
@@ -736,12 +935,18 @@ data class PlayerUiState(
     val isEnded: Boolean = false,
     val playbackRate: Float = 1.0f,
     val aspectMode: AspectMode = AspectMode.FIT,
+    val sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF,
+    val sleepTimerRemainingMs: Long? = null,
+    val statsForNerdsVisible: Boolean = false,
+    val statsSnapshot: PlayerStatsSnapshot = PlayerStatsSnapshot(),
     val audioTracks: List<PlayerAudioTrack> = emptyList(),
     val selectedAudioIndex: Int? = null,
     val subtitleTracks: List<PlayerSubtitleTrack> = emptyList(),
     val selectedSubtitleId: String? = null,
     val subtitleOffsetMs: Long = 0L,
     val activeSubtitleCues: List<WebVttCue> = emptyList(),
+    val nearbySubtitleCues: List<SubtitleDialogueCue> = emptyList(),
+    val loadingNearbyCues: Boolean = false,
     val forceInMemorySubtitleOverlay: Boolean = false,
     val subtitleCacheBust: Long = 0L,
     val shiftedSubtitleUri: String? = null,
@@ -818,11 +1023,19 @@ data class PlayerUiState(
         get() = subtitleTracks.firstOrNull { it.id == selectedSubtitleId }
 
     val showNextEpisodeCard: Boolean
-        get() {
-            if (nextEpisode == null || nextEpisodeDismissed) return false
-            if (isEnded) return true
-            val dur = durationMs
-            return dur > 60_000L && currentPositionMs > 0L && (dur - currentPositionMs) <= 20_000L
+        get() = shouldShowNextEpisodeOverlay(
+            hasNextEpisode = nextEpisode != null,
+            dismissed = nextEpisodeDismissed,
+            isEnded = isEnded,
+            currentPositionMs = currentPositionMs,
+            durationMs = durationMs,
+            segments = segments,
+            sleepTimerPreset = sleepTimerPreset,
+        )
+
+    val visibleSkipSegment: MediaSegment?
+        get() = activeSegment?.takeUnless { seg ->
+            seg.type == MediaSegmentType.OUTRO && showNextEpisodeCard
         }
 }
 
@@ -838,6 +1051,7 @@ class PlayerViewModel(
     initialAudioStreamIndex: Int? = null,
     initialSubtitleStreamIndex: Int? = null,
     private val pcApiSubsyncClient: PcApiSubsyncClient? = null,
+    private val onEvictIdleConnections: () -> Unit = {},
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -851,10 +1065,16 @@ class PlayerViewModel(
     )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
+    private val _sleepTimerPauseEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val sleepTimerPauseEvents: SharedFlow<Unit> = _sleepTimerPauseEvents.asSharedFlow()
+
     private var loadJob: Job? = null
     private var progressJob: Job? = null
     private var nextEpCountdownJob: Job? = null
     private var toastJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var networkRetryJob: Job? = null
+    private var nearbyCuesFetchJob: Job? = null
     private var subCueFetchJob: Job? = null
     private var activeCueFetchKey: String? = null
     private var rollbackOffsetForActiveFetch: Long? = null
@@ -868,6 +1088,9 @@ class PlayerViewModel(
     private var remoteSubDownloadJob: Job? = null
     private var remoteSubSearchJob: Job? = null
     private var lastRemoteSubtitleVersion: String? = null
+    private var lastSelectedSubtitleIdForToggle: String? = null
+    private var networkRetryAttempts: Int = 0
+    private var prefetchedNextEpisodeId: String? = null
 
     /** Sidecars (by track id) attached to the MediaItem ExoPlayer is currently playing; reported by PlayerScreen. */
     private var attachedSidecarSubtitles: Map<String, PlayerSubtitleTrack>? = null
@@ -881,6 +1104,12 @@ class PlayerViewModel(
 
     @Volatile
     private var lastProgressReportMonoMs: Long = 0L
+
+    @Volatile
+    private var lastUserDataWriteMonoMs: Long = 0L
+
+    @Volatile
+    private var lastUserDataWritePosMs: Long = -1L
 
     private val volumeDebouncer = VolumeChangeDebouncer(
         scope = viewModelScope,
@@ -1012,6 +1241,20 @@ class PlayerViewModel(
         )
     }
 
+    fun retryCurrentItem() {
+        val st = _uiState.value
+        val targetId = st.item?.id ?: return
+        jellyfinApi.invalidateItemCache(targetId)
+        loadItem(
+            itemId = targetId,
+            overrideStartMs = st.currentPositionMs.coerceAtLeast(0L),
+            autoPlayOnLoad = true,
+            preferredMediaSourceId = st.item.mediaSourceId,
+            preferredAudioStreamIndex = st.selectedAudioIndex,
+            preferredSubtitleStreamIndex = st.selectedSubtitleTrack?.streamIndex,
+        )
+    }
+
     fun loadItem(
         itemId: String,
         overrideStartMs: Long? = null,
@@ -1024,6 +1267,10 @@ class PlayerViewModel(
         loadJob?.cancel()
         progressJob?.cancel()
         nextEpCountdownJob?.cancel()
+        networkRetryJob?.cancel()
+        networkRetryJob = null
+        nearbyCuesFetchJob?.cancel()
+        nearbyCuesFetchJob = null
         cancelTrackScopedSubtitleJobs()
         remoteSubtitleJob?.cancel()
         remoteSubtitleJob = null
@@ -1037,11 +1284,16 @@ class PlayerViewModel(
 
         startedReported = false
         hlsFallbackAttempted = false
+        networkRetryAttempts = 0
+        prefetchedNextEpisodeId = null
         pendingInitialSeekMs = 0L
         hasStartedOrSeeked = false
         stopReportedForSessionId = ""
         lastProgressReportMonoMs = 0L
+        lastUserDataWriteMonoMs = 0L
+        lastUserDataWritePosMs = -1L
         lastRemoteSubtitleVersion = null
+        lastSelectedSubtitleIdForToggle = null
         clearVttCaches()
 
         loadJob = viewModelScope.launch {
@@ -1050,12 +1302,17 @@ class PlayerViewModel(
                     loading = true,
                     error = null,
                     isEnded = false,
+                    qualityPreset = QualityPreset.ORIGINAL,
+                    networkRetryAttempt = 0,
+                    statsSnapshot = PlayerStatsSnapshot(),
                     segments = emptyList(),
                     dismissedSegmentStarts = emptySet(),
                     chapters = emptyList(),
                     trickplay = null,
                     subtitleOffsetMs = 0L,
                     activeSubtitleCues = emptyList(),
+                    nearbySubtitleCues = emptyList(),
+                    loadingNearbyCues = false,
                     forceInMemorySubtitleOverlay = false,
                     subtitleCacheBust = 0L,
                     shiftedSubtitleUri = null,
@@ -1098,7 +1355,7 @@ class PlayerViewModel(
                 }
             }
 
-            when (val res = jellyfinApi.getItem(itemId)) {
+            when (val res = jellyfinApi.getItem(itemId, useCache = true)) {
                 is JfResult.Err -> {
                     _uiState.update { it.copy(loading = false, error = res.message) }
                 }
@@ -1122,6 +1379,9 @@ class PlayerViewModel(
                         prefs = activePrefs,
                         preferredSubtitleStreamIndex = preferredSubtitleStreamIndex,
                     )
+                    if (selectedSubId != null) {
+                        lastSelectedSubtitleIdForToggle = selectedSubId
+                    }
 
                     val directUrl = jellyfinApi.directPlayUrl(item.id, item.mediaSourceId)
                     pendingInitialSeekMs = startMs
@@ -1135,6 +1395,8 @@ class PlayerViewModel(
                             playSessionId = playSessionId,
                             streamUrl = directUrl,
                             isHls = false,
+                            qualityPreset = QualityPreset.ORIGINAL,
+                            networkRetryAttempt = 0,
                             streamVersion = cur.streamVersion + 1,
                             autoPlayOnLoad = autoPlayOnLoad,
                             startPositionMs = startMs,
@@ -1209,7 +1471,8 @@ class PlayerViewModel(
 
     private fun fetchMediaSegments(itemId: String) {
         viewModelScope.launch {
-            val segments = runCatching { jellyfinApi.getMediaSegments(itemId) }.getOrDefault(emptyList())
+            val segments = runCatching { jellyfinApi.getMediaSegments(itemId, useCache = true) }
+                .getOrDefault(emptyList())
             if (_uiState.value.item?.id == itemId && segments.isNotEmpty()) {
                 _uiState.update { it.copy(segments = segments) }
             }
@@ -1263,6 +1526,9 @@ class PlayerViewModel(
             reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
         }
         hlsFallbackAttempted = false
+        networkRetryAttempts = 0
+        networkRetryJob?.cancel()
+        networkRetryJob = null
         cancelTrackScopedSubtitleJobs()
         remoteSubtitleJob?.cancel()
         remoteSubtitleJob = null
@@ -1277,6 +1543,8 @@ class PlayerViewModel(
                 playSessionId = newSessionId,
                 streamUrl = directUrl,
                 isHls = false,
+                qualityPreset = QualityPreset.ORIGINAL,
+                networkRetryAttempt = 0,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
                 autoPlayOnLoad = subtitleReloadAutoPlay(cur),
@@ -1286,6 +1554,8 @@ class PlayerViewModel(
                 selectedSubtitleId = defaultSub,
                 subtitleOffsetMs = 0L,
                 activeSubtitleCues = emptyList(),
+                nearbySubtitleCues = emptyList(),
+                loadingNearbyCues = false,
                 forceInMemorySubtitleOverlay = false,
                 shiftedSubtitleUri = null,
                 shiftedSubtitleTrackId = null,
@@ -1308,16 +1578,67 @@ class PlayerViewModel(
         syncInMemorySubtitlesIfNeeded()
     }
 
-    fun switchToHlsFallback(reason: String = "Switching to transcoded stream…") {
+    fun selectQualityPreset(preset: QualityPreset) {
         val st = _uiState.value
         val item = st.item ?: return
-        if (st.isHls) return
+        if (st.qualityPreset == preset && st.isHls == !preset.isDirectPlay) return
+        if (preset.isDirectPlay) {
+            switchToDirectPlay()
+            return
+        }
+        val oldSession = st.playSessionId
+        val wasHls = st.isHls
         hlsFallbackAttempted = true
+        networkRetryAttempts = 0
+        networkRetryJob?.cancel()
+        networkRetryJob = null
         val newSessionId = UUID.randomUUID().toString().replace("-", "")
-        val hlsUrl = jellyfinApi.hlsFallbackUrl(
+        val hlsUrl = jellyfinApi.hlsUrlForPreset(
             itemId = item.id,
             mediaSourceId = item.mediaSourceId,
             playSessionId = newSessionId,
+            preset = preset,
+            audioStreamIndex = st.selectedAudioIndex,
+        )
+        if (wasHls) {
+            reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
+        }
+        showToast("Quality: ${preset.label}")
+        _uiState.update { cur ->
+            cur.copy(
+                playSessionId = newSessionId,
+                streamUrl = hlsUrl,
+                isHls = true,
+                qualityPreset = preset,
+                networkRetryAttempt = 0,
+                streamVersion = cur.streamVersion + 1,
+                startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                autoPlayOnLoad = subtitleReloadAutoPlay(cur),
+                isBuffering = true,
+                error = null,
+            )
+        }
+        syncInMemorySubtitlesIfNeeded()
+    }
+
+    fun switchToHlsFallback(
+        reason: String = "Switching to transcoded stream…",
+        preset: QualityPreset = QualityPreset.HLS_1080P,
+    ) {
+        val st = _uiState.value
+        val item = st.item ?: return
+        if (st.isHls) return
+        val targetPreset = if (preset.isDirectPlay) QualityPreset.HLS_1080P else preset
+        hlsFallbackAttempted = true
+        networkRetryAttempts = 0
+        networkRetryJob?.cancel()
+        networkRetryJob = null
+        val newSessionId = UUID.randomUUID().toString().replace("-", "")
+        val hlsUrl = jellyfinApi.hlsUrlForPreset(
+            itemId = item.id,
+            mediaSourceId = item.mediaSourceId,
+            playSessionId = newSessionId,
+            preset = targetPreset,
             audioStreamIndex = st.selectedAudioIndex,
         )
         showToast(reason)
@@ -1326,6 +1647,8 @@ class PlayerViewModel(
                 playSessionId = newSessionId,
                 streamUrl = hlsUrl,
                 isHls = true,
+                qualityPreset = targetPreset,
+                networkRetryAttempt = 0,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
                 autoPlayOnLoad = subtitleReloadAutoPlay(cur),
@@ -1339,18 +1662,25 @@ class PlayerViewModel(
     fun switchToDirectPlay() {
         val st = _uiState.value
         val item = st.item ?: return
-        if (!st.isHls) return
+        if (!st.isHls && st.qualityPreset == QualityPreset.ORIGINAL) return
         val oldSession = st.playSessionId
         hlsFallbackAttempted = false
+        networkRetryAttempts = 0
+        networkRetryJob?.cancel()
+        networkRetryJob = null
         val newSessionId = UUID.randomUUID().toString().replace("-", "")
         val directUrl = jellyfinApi.directPlayUrl(item.id, item.mediaSourceId)
-        reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
+        if (st.isHls) {
+            reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
+        }
         showToast("Switching to Direct Play…")
         _uiState.update { cur ->
             cur.copy(
                 playSessionId = newSessionId,
                 streamUrl = directUrl,
                 isHls = false,
+                qualityPreset = QualityPreset.ORIGINAL,
+                networkRetryAttempt = 0,
                 streamVersion = cur.streamVersion + 1,
                 startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
                 autoPlayOnLoad = subtitleReloadAutoPlay(cur),
@@ -1374,11 +1704,72 @@ class PlayerViewModel(
     }
 
     fun setPlaybackRate(rate: Float) {
-        val clamped = rate.coerceIn(0.5f, 2.0f)
+        val clamped = rate.coerceIn(0.25f, 4.0f)
         _uiState.update { it.copy(playbackRate = clamped) }
-        val fmt = if (clamped == clamped.toInt().toFloat()) "${clamped.toInt()}x" else "${clamped}x"
+        val fmt = if (clamped == clamped.toInt().toFloat()) {
+            "${clamped.toInt()}x"
+        } else {
+            String.format(Locale.US, "%.2fx", clamped).replace(Regex("0+x$"), "x")
+        }
         showToast("Speed $fmt")
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+    }
+
+    fun setSleepTimer(preset: SleepTimerPreset) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        if (preset == SleepTimerPreset.OFF) {
+            _uiState.update { it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingMs = null) }
+            showToast("Sleep timer off")
+            return
+        }
+        val durationMs = preset.durationMs
+        _uiState.update {
+            it.copy(
+                sleepTimerPreset = preset,
+                sleepTimerRemainingMs = durationMs,
+            )
+        }
+        if (durationMs == null) {
+            // End of video
+            showToast("Sleep timer: End of video")
+            return
+        }
+        showToast("Sleep timer: ${preset.label}")
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = durationMs
+            while (remaining > 0L) {
+                delay(1_000L)
+                remaining = (remaining - 1_000L).coerceAtLeast(0L)
+                _uiState.update { cur ->
+                    if (cur.sleepTimerPreset == preset) {
+                        cur.copy(sleepTimerRemainingMs = remaining)
+                    } else {
+                        cur
+                    }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    sleepTimerPreset = SleepTimerPreset.OFF,
+                    sleepTimerRemainingMs = null,
+                )
+            }
+            _sleepTimerPauseEvents.tryEmit(Unit)
+            showToast("Sleep timer paused playback")
+        }
+    }
+
+    fun toggleStatsForNerds() {
+        val next = !_uiState.value.statsForNerdsVisible
+        _uiState.update { it.copy(statsForNerdsVisible = next) }
+        showToast(if (next) "Stats for Nerds on" else "Stats for Nerds off")
+    }
+
+    fun updateStatsSnapshot(snapshot: PlayerStatsSnapshot) {
+        if (_uiState.value.statsSnapshot != snapshot) {
+            _uiState.update { it.copy(statsSnapshot = snapshot) }
+        }
     }
 
     // ------------------------------------------------------------------ Audio Track, Boost & Delay
@@ -1393,10 +1784,12 @@ class PlayerViewModel(
         if (st.isHls) {
             val oldSession = st.playSessionId
             val newSessionId = UUID.randomUUID().toString().replace("-", "")
-            val hlsUrl = jellyfinApi.hlsFallbackUrl(
+            val activePreset = if (st.qualityPreset.isDirectPlay) QualityPreset.HLS_1080P else st.qualityPreset
+            val hlsUrl = jellyfinApi.hlsUrlForPreset(
                 itemId = item.id,
                 mediaSourceId = item.mediaSourceId,
                 playSessionId = newSessionId,
+                preset = activePreset,
                 audioStreamIndex = streamIndex,
             )
             reportingScope.launch { runCatching { jellyfinApi.stopActiveEncodings(oldSession) } }
@@ -1503,6 +1896,8 @@ class PlayerViewModel(
     private fun cancelTrackScopedSubtitleJobs() {
         subCueFetchJob?.cancel()
         subCueFetchJob = null
+        nearbyCuesFetchJob?.cancel()
+        nearbyCuesFetchJob = null
         activeCueFetchKey = null
         rollbackOffsetForActiveFetch = null
         showSyncToastForActiveFetch = false
@@ -1578,6 +1973,9 @@ class PlayerViewModel(
         val chosenTrack = subtitleId?.let { id ->
             curBefore.subtitleTracks.firstOrNull { it.id == id }
         }
+        if (subtitleId != null) {
+            lastSelectedSubtitleIdForToggle = subtitleId
+        }
         val configured = pcApiSubsyncClient?.isConfigured == true
         val optimisticWrite = configured && chosenTrack?.isExternal == true && !chosenTrack.isBitmapSubtitle
         _uiState.update { cur ->
@@ -1586,6 +1984,8 @@ class PlayerViewModel(
                 selectedSubtitleId = subtitleId,
                 subtitleOffsetMs = if (changed) 0L else cur.subtitleOffsetMs,
                 activeSubtitleCues = if (changed) emptyList() else cur.activeSubtitleCues,
+                nearbySubtitleCues = if (changed) emptyList() else cur.nearbySubtitleCues,
+                loadingNearbyCues = if (changed) false else cur.loadingNearbyCues,
                 forceInMemorySubtitleOverlay = if (changed) false else cur.forceInMemorySubtitleOverlay,
                 shiftedSubtitleUri = if (changed) null else cur.shiftedSubtitleUri,
                 shiftedSubtitleTrackId = if (changed) null else cur.shiftedSubtitleTrackId,
@@ -1808,6 +2208,26 @@ class PlayerViewModel(
             ?.withMediaSource(currentItem.mediaSourceId)
     }
 
+    fun toggleCaptions() {
+        val st = _uiState.value
+        if (st.subtitleTracks.isEmpty()) {
+            showToast("No subtitles available")
+            return
+        }
+        if (st.selectedSubtitleId != null) {
+            lastSelectedSubtitleIdForToggle = st.selectedSubtitleId
+            selectSubtitleTrack(null, closeAfter = false)
+        } else {
+            val targetId = lastSelectedSubtitleIdForToggle?.takeIf { id ->
+                st.subtitleTracks.any { it.id == id }
+            } ?: resolveInitialSubtitleTrackId(
+                subtitleTracks = st.subtitleTracks,
+                prefs = st.playerPrefs.copy(subtitlePreferenceMode = SubtitlePreferenceMode.ON),
+            ) ?: st.subtitleTracks.firstOrNull()?.id
+            selectSubtitleTrack(targetId, closeAfter = false)
+        }
+    }
+
     fun setSubtitleSizeScale(scale: Float) {
         persistPlayerPrefsUpdate { it.copy(subtitleSizeScale = scale.coerceIn(0.65f, 1.6f)) }
     }
@@ -1816,8 +2236,95 @@ class PlayerViewModel(
         persistPlayerPrefsUpdate { it.copy(subtitleBgStyle = style) }
     }
 
+    fun setSubtitleEdgeStyle(style: SubtitleEdgeStyle) {
+        persistPlayerPrefsUpdate { it.copy(subtitleEdgeStyle = style) }
+    }
+
+    fun setSubtitleTextColor(color: SubtitleTextColor) {
+        persistPlayerPrefsUpdate { it.copy(subtitleTextColor = color) }
+    }
+
     fun setSubtitleBottomMarginPct(pct: Int) {
         persistPlayerPrefsUpdate { it.copy(subtitleBottomMarginPct = pct.coerceIn(2, 24)) }
+    }
+
+    /**
+     * Loads nearby dialogue cues (within ±20s of current playback time) for 1-click "Heard It Now"
+     * subtitle alignment. Uses in-memory parsed VTT cues immediately when available, or fetches
+     * VTT/pc-api cues in the background without ever reloading ExoPlayer.
+     */
+    fun refreshNearbySubtitleCues() {
+        val st = _uiState.value
+        val item = st.item ?: return
+        val track = st.selectedSubtitleTrack
+        if (track == null || track.isBitmapSubtitle || !track.isTextSubtitle || track.deliveryUri.isBlank()) {
+            _uiState.update { it.copy(nearbySubtitleCues = emptyList(), loadingNearbyCues = false) }
+            return
+        }
+
+        val cacheKey = subtitleCueCacheKey(item.id, item.mediaSourceId, track.streamIndex, st.subtitleCacheBust)
+        val cachedCues = parsedVttCuesCache[cacheKey] ?: st.activeSubtitleCues.takeIf { it.isNotEmpty() }
+        if (cachedCues != null) {
+            val nearby = selectNearbyLocalDialogueCues(
+                cues = cachedCues,
+                positionMs = st.currentPositionMs,
+                subtitleOffsetMs = st.subtitleOffsetMs,
+            )
+            _uiState.update { it.copy(nearbySubtitleCues = nearby, loadingNearbyCues = false) }
+            return
+        }
+
+        nearbyCuesFetchJob?.cancel()
+        _uiState.update { it.copy(loadingNearbyCues = true) }
+        nearbyCuesFetchJob = viewModelScope.launch {
+            val effectiveUri = WebVttShifter.withCacheBustQueryParam(track.deliveryUri, st.subtitleCacheBust)
+            val rawVtt = rawVttCache[cacheKey] ?: when (val fetched = jellyfinApi.fetchSubtitleVttText(effectiveUri)) {
+                is JfResult.Ok -> fetched.data.also { rawVttCache[cacheKey] = it }
+                is JfResult.Err -> null
+            }
+            if (rawVtt == null) {
+                if (isSameSubtitleTrackContext(item.id, item.mediaSourceId, track.id, st.subtitleCacheBust)) {
+                    _uiState.update { it.copy(loadingNearbyCues = false) }
+                }
+                return@launch
+            }
+            val parsed = withContext(Dispatchers.Default) { WebVttShifter.parseCues(rawVtt) }
+            parsedVttCuesCache[cacheKey] = parsed
+            if (!isSameSubtitleTrackContext(item.id, item.mediaSourceId, track.id, st.subtitleCacheBust)) {
+                return@launch
+            }
+            val cur = _uiState.value
+            val nearby = selectNearbyLocalDialogueCues(
+                cues = parsed,
+                positionMs = cur.currentPositionMs,
+                subtitleOffsetMs = cur.subtitleOffsetMs,
+            )
+            _uiState.update {
+                it.copy(
+                    nearbySubtitleCues = nearby,
+                    loadingNearbyCues = false,
+                )
+            }
+        }
+    }
+
+    fun applyHeardItNowCue(cue: SubtitleDialogueCue) {
+        val st = _uiState.value
+        val track = st.selectedSubtitleTrack
+        if (track == null) {
+            showToast("Select a subtitle track first")
+            return
+        }
+        if (track.isBitmapSubtitle || track.deliveryUri.isBlank()) {
+            showToast("Heard It Now requires a text subtitle")
+            return
+        }
+        val targetOffsetMs = computeHeardItNowOffsetMs(
+            currentPlaybackMs = st.currentPositionMs,
+            cueStartMs = cue.startMs,
+        )
+        applyInMemorySubtitleOffset(track, targetOffsetMs)
+        refreshNearbySubtitleCues()
     }
 
     fun adjustSubtitleOffset(deltaMs: Long) {
@@ -2079,6 +2586,12 @@ class PlayerViewModel(
             ) {
                 is SubsyncResult.Ok -> {
                     if (_uiState.value.selectedSubtitleId == track.id && _uiState.value.item?.id == item.id) {
+                        val serverCues = res.data.cues
+                            .mapNotNull { dto ->
+                                val clean = dto.text.replace("\r\n", " ").replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+                                if (clean.isEmpty()) null else SubtitleDialogueCue(dto.startMs, dto.endMs, clean)
+                            }
+                            .take(7)
                         _uiState.update { cur ->
                             cur.copy(
                                 subtitleCapabilitiesProbed = true,
@@ -2086,6 +2599,11 @@ class PlayerViewModel(
                                 subtitleCanShiftFile = res.data.effectiveCanShiftFile,
                                 subtitleCanAutoSync = res.data.effectiveCanAutoSync,
                                 subtitleHasBackup = res.data.hasBackup,
+                                nearbySubtitleCues = if (cur.nearbySubtitleCues.isEmpty() && serverCues.isNotEmpty()) {
+                                    serverCues
+                                } else {
+                                    cur.nearbySubtitleCues
+                                },
                             )
                         }
                     }
@@ -2410,12 +2928,21 @@ class PlayerViewModel(
             }
             when (val res = jellyfinApi.searchRemoteSubtitles(itemId, language)) {
                 is JfResult.Ok -> {
-                    if (_uiState.value.item?.id != itemId) return@launch
+                    val cur = _uiState.value
+                    if (cur.item?.id != itemId) return@launch
+                    val preferHi = cur.selectedSubtitleTrack?.let {
+                        SubtitleReleaseMatcher.isLabelHearingImpaired(it.label)
+                    }
+                    val ranked = SubtitleReleaseMatcher.rankRemoteSubtitles(
+                        results = res.data,
+                        playingFileName = cur.item.filePath ?: cur.item.name,
+                        preferHearingImpaired = preferHi,
+                    )
                     _uiState.update {
                         it.copy(
                             remoteSubSearching = false,
-                            remoteSubResults = res.data,
-                            remoteSubError = if (res.data.isEmpty()) "No subtitles found for this language." else null,
+                            remoteSubResults = ranked,
+                            remoteSubError = if (ranked.isEmpty()) "No subtitles found for this language." else null,
                         )
                     }
                 }
@@ -2587,6 +3114,7 @@ class PlayerViewModel(
         }
         if (drawer == PlayerDrawer.SUBTITLE_STYLE) {
             probeActiveSubtitleSyncStatus()
+            refreshNearbySubtitleCues()
         }
     }
 
@@ -2626,11 +3154,48 @@ class PlayerViewModel(
         hasStartedOrSeeked = true
         pendingInitialSeekMs = 0L
         _uiState.update { it.copy(currentPositionMs = safe) }
-        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying)
+        sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying, forceUserData = true)
     }
 
-    fun onPlayerError(message: String) {
+    fun onPlayerError(
+        message: String,
+        errorCode: Int = 0,
+        httpStatusCode: Int? = null,
+    ) {
         val st = _uiState.value
+        if (isTransientPlaybackNetworkError(errorCode, httpStatusCode) &&
+            networkRetryAttempts < MAX_TRANSIENT_NETWORK_RETRIES
+        ) {
+            networkRetryAttempts++
+            val attempt = networkRetryAttempts
+            val retryDelay = transientRetryDelayMs(attempt)
+            onEvictIdleConnections()
+            showToast("Connection interrupted — reconnecting ($attempt/$MAX_TRANSIENT_NETWORK_RETRIES)…")
+            _uiState.update {
+                it.copy(
+                    isBuffering = true,
+                    networkRetryAttempt = attempt,
+                    error = null,
+                )
+            }
+            networkRetryJob?.cancel()
+            networkRetryJob = viewModelScope.launch {
+                delay(retryDelay)
+                val latest = _uiState.value
+                if (latest.item == null || latest.loading) return@launch
+                _uiState.update { cur ->
+                    cur.copy(
+                        streamVersion = cur.streamVersion + 1,
+                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        autoPlayOnLoad = subtitleReloadAutoPlay(cur),
+                        isBuffering = true,
+                        error = null,
+                    )
+                }
+            }
+            return
+        }
+
         if (!st.isHls && !hlsFallbackAttempted) {
             switchToHlsFallback("Direct Play unsupported — switching to HLS…")
             return
@@ -2638,6 +3203,7 @@ class PlayerViewModel(
         _uiState.update {
             it.copy(
                 isBuffering = false,
+                networkRetryAttempt = 0,
                 error = message.ifBlank { "Playback error occurred." },
             )
         }
@@ -2674,6 +3240,12 @@ class PlayerViewModel(
             rawPos
         }
 
+        if (isPlaying && !isBuffering && networkRetryAttempts > 0) {
+            networkRetryAttempts = 0
+            networkRetryJob?.cancel()
+            networkRetryJob = null
+        }
+
         _uiState.update { cur ->
             cur.copy(
                 currentPositionMs = effectivePos,
@@ -2682,6 +3254,7 @@ class PlayerViewModel(
                 isPlaying = isPlaying,
                 isBuffering = isBuffering,
                 isEnded = isEnded,
+                networkRetryAttempt = if (isPlaying && !isBuffering) 0 else cur.networkRetryAttempt,
             )
         }
 
@@ -2703,15 +3276,36 @@ class PlayerViewModel(
         }
 
         if (prev.isPlaying && !isPlaying && !isEnded && canPersistPosition(updated)) {
-            sendProgressNow(eventName = "pause", isPaused = true)
+            sendProgressNow(eventName = "pause", isPaused = true, forceUserData = true)
         } else if (!justReportedStart && !prev.isPlaying && isPlaying && startedReported && canPersistPosition(updated)) {
             sendProgressNow(eventName = "unpause", isPaused = false)
+        }
+
+        // Prefetch next episode playback context quietly as we approach credits / final minute
+        val nextEp = updated.nextEpisode
+        if (nextEp != null && prefetchedNextEpisodeId != nextEp.id) {
+            val nearEnd = (safeDur > 60_000L && effectivePos > 0L && (safeDur - effectivePos) <= 60_000L) ||
+                updated.showNextEpisodeCard
+            if (nearEnd) {
+                prefetchedNextEpisodeId = nextEp.id
+                viewModelScope.launch { jellyfinApi.prefetchPlaybackContext(nextEp.id) }
+            }
         }
 
         if (isEnded && !prev.isEnded) {
             hasStartedOrSeeked = true
             reportStopSync(explicitPositionMs = safeDur.takeIf { it > 0L } ?: effectivePos)
-            if (updated.nextEpisode != null && !updated.nextEpisodeDismissed) {
+            if (updated.sleepTimerPreset == SleepTimerPreset.END_OF_EPISODE) {
+                sleepTimerJob?.cancel()
+                sleepTimerJob = null
+                _uiState.update {
+                    it.copy(
+                        sleepTimerPreset = SleepTimerPreset.OFF,
+                        sleepTimerRemainingMs = null,
+                    )
+                }
+                showToast("Sleep timer paused at end of video")
+            } else if (updated.nextEpisode != null && !updated.nextEpisodeDismissed) {
                 startNextEpisodeCountdown()
             }
         }
@@ -2817,7 +3411,7 @@ class PlayerViewModel(
         playbackRate = st.playbackRate.toDouble(),
         playMethod = if (st.isHls) "Transcode" else "DirectPlay",
         audioStreamIndex = st.selectedAudioIndex,
-        subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
+        subtitleStreamIndex = resolveSubtitleStreamIndexForSessionReport(st.subtitleTracks, st.selectedSubtitleId),
     )
 
     private fun buildPlaybackProgressRequest(
@@ -2839,7 +3433,7 @@ class PlayerViewModel(
         playMethod = if (st.isHls) "Transcode" else "DirectPlay",
         eventName = eventName,
         audioStreamIndex = st.selectedAudioIndex,
-        subtitleStreamIndex = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }?.streamIndex,
+        subtitleStreamIndex = resolveSubtitleStreamIndexForSessionReport(st.subtitleTracks, st.selectedSubtitleId),
     )
 
     private fun sendStartNow(st: PlayerUiState) {
@@ -2853,7 +3447,11 @@ class PlayerViewModel(
         }
     }
 
-    private fun sendProgressNow(eventName: String, isPaused: Boolean) {
+    private fun sendProgressNow(
+        eventName: String,
+        isPaused: Boolean,
+        forceUserData: Boolean = false,
+    ) {
         val st = _uiState.value
         val item = st.item ?: return
         if (!canPersistPosition(st)) return
@@ -2862,6 +3460,54 @@ class PlayerViewModel(
         reportingScope.launch {
             withContext(NonCancellable) {
                 runCatching { jellyfinApi.reportPlaybackProgress(req) }
+            }
+        }
+        syncUserDataProgress(
+            item = item,
+            positionMs = st.currentPositionMs,
+            durationMs = st.durationMs,
+            isPaused = isPaused,
+            force = forceUserData || eventName == "pause",
+        )
+    }
+
+    private fun syncUserDataProgress(
+        item: MediaItem,
+        positionMs: Long,
+        durationMs: Long,
+        isPaused: Boolean,
+        force: Boolean,
+    ) {
+        val now = nowMonoMs()
+        val safePos = positionMs.coerceAtLeast(0L)
+        if (!force && !shouldWriteUserDataProgress(
+                nowMonoMs = now,
+                lastWriteMonoMs = lastUserDataWriteMonoMs,
+                positionMs = safePos,
+                lastWrittenPosMs = lastUserDataWritePosMs,
+                isPaused = isPaused,
+            )
+        ) {
+            return
+        }
+        val effectiveDur = durationMs.takeIf { it > 0L } ?: Formatters.ticksToMs(item.runtimeTicks)
+        val isComplete = isPlaybackConsideredComplete(safePos, effectiveDur)
+        lastUserDataWriteMonoMs = now
+        lastUserDataWritePosMs = if (isComplete) 0L else safePos
+        reportingScope.launch {
+            withContext(NonCancellable) {
+                if (isComplete) {
+                    runCatching { jellyfinApi.updateUserData(item.id, played = true, positionTicks = 0L) }
+                    runCatching { jellyfinApi.setPlayed(item.id, played = true) }
+                } else {
+                    runCatching {
+                        jellyfinApi.updateUserData(
+                            itemId = item.id,
+                            played = false,
+                            positionTicks = Formatters.msToTicks(safePos),
+                        )
+                    }
+                }
             }
         }
     }
@@ -2911,9 +3557,25 @@ class PlayerViewModel(
         )
         val wasHls = st.isHls
         val sessionId = st.playSessionId
+        val effectiveDur = st.durationMs.takeIf { it > 0L } ?: Formatters.ticksToMs(item.runtimeTicks)
+        val isComplete = isPlaybackConsideredComplete(posMs, effectiveDur)
+        lastUserDataWriteMonoMs = nowMonoMs()
+        lastUserDataWritePosMs = if (isComplete) 0L else posMs
         reportingScope.launch {
             withContext(NonCancellable) {
                 runCatching { jellyfinApi.reportPlaybackStopped(stopReq) }
+                if (isComplete) {
+                    runCatching { jellyfinApi.updateUserData(item.id, played = true, positionTicks = 0L) }
+                    runCatching { jellyfinApi.setPlayed(item.id, played = true) }
+                } else {
+                    runCatching {
+                        jellyfinApi.updateUserData(
+                            itemId = item.id,
+                            played = false,
+                            positionTicks = Formatters.msToTicks(posMs),
+                        )
+                    }
+                }
                 if (wasHls) {
                     runCatching { jellyfinApi.stopActiveEncodings(sessionId) }
                 }
@@ -2931,6 +3593,9 @@ class PlayerViewModel(
     }
 
     override fun onCleared() {
+        sleepTimerJob?.cancel()
+        networkRetryJob?.cancel()
+        nearbyCuesFetchJob?.cancel()
         cancelTrackScopedSubtitleJobs()
         remoteSubtitleJob?.cancel()
         subtitleTracksRefreshJob?.cancel()

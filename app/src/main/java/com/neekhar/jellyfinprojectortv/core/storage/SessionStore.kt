@@ -47,6 +47,29 @@ enum class SubtitleBgStyle(val label: String) {
     }
 }
 
+enum class SubtitleEdgeStyle(val label: String) {
+    OUTLINE("Outline"),
+    DROP_SHADOW("Shadow"),
+    NONE("None"),
+    ;
+
+    companion object {
+        fun fromName(raw: String?): SubtitleEdgeStyle =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: OUTLINE
+    }
+}
+
+enum class SubtitleTextColor(val label: String) {
+    WHITE("White"),
+    YELLOW("Yellow"),
+    ;
+
+    companion object {
+        fun fromName(raw: String?): SubtitleTextColor =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: WHITE
+    }
+}
+
 enum class AudioBoostMode(val label: String, val gainMb: Int) {
     OFF("Off", 0),
     DIALOGUE("Dialogue Boost", 600),
@@ -80,6 +103,8 @@ data class PlayerPreferences(
     val preferredSubtitleForced: Boolean = false,
     val audioBoostMode: AudioBoostMode = AudioBoostMode.OFF,
     val audioDelayMs: Long = 0L,
+    val subtitleEdgeStyle: SubtitleEdgeStyle = SubtitleEdgeStyle.OUTLINE,
+    val subtitleTextColor: SubtitleTextColor = SubtitleTextColor.WHITE,
 )
 
 data class PcApiConfig(
@@ -257,6 +282,8 @@ class SessionStore internal constructor(
         private val KEY_SUB_PREF_FORCED = booleanPreferencesKey("player_sub_pref_forced")
         private val KEY_AUDIO_BOOST_MODE = stringPreferencesKey("player_audio_boost_mode")
         private val KEY_AUDIO_DELAY_MS = longPreferencesKey("player_audio_delay_ms")
+        private val KEY_SUB_EDGE_STYLE = stringPreferencesKey("player_sub_edge_style")
+        private val KEY_SUB_TEXT_COLOR = stringPreferencesKey("player_sub_text_color")
 
         private val KEY_PCAPI_URL = stringPreferencesKey("pc_api_url")
         private val KEY_PCAPI_TOKEN = stringPreferencesKey("pc_api_token")
@@ -298,6 +325,8 @@ class SessionStore internal constructor(
                     preferredSubtitleForced = prefs[KEY_SUB_PREF_FORCED] ?: false,
                     audioBoostMode = AudioBoostMode.fromName(prefs[KEY_AUDIO_BOOST_MODE]),
                     audioDelayMs = prefs[KEY_AUDIO_DELAY_MS] ?: 0L,
+                    subtitleEdgeStyle = SubtitleEdgeStyle.fromName(prefs[KEY_SUB_EDGE_STYLE]),
+                    subtitleTextColor = SubtitleTextColor.fromName(prefs[KEY_SUB_TEXT_COLOR]),
                 ),
             )
 
@@ -311,6 +340,8 @@ class SessionStore internal constructor(
             store[KEY_SUB_PREF_FORCED] = sanitized.preferredSubtitleForced
             store[KEY_AUDIO_BOOST_MODE] = sanitized.audioBoostMode.name
             store[KEY_AUDIO_DELAY_MS] = sanitized.audioDelayMs
+            store[KEY_SUB_EDGE_STYLE] = sanitized.subtitleEdgeStyle.name
+            store[KEY_SUB_TEXT_COLOR] = sanitized.subtitleTextColor.name
         }
 
         fun normalizeServerUrl(raw: String): String {

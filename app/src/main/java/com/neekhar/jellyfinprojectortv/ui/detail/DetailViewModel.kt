@@ -79,6 +79,9 @@ class DetailViewModel(
                     val item = res.data
                     _uiState.update { it.copy(loading = false, item = item, error = null) }
                     loadSimilarItems(if (item.isEpisode && !item.seriesId.isNullOrBlank()) item.seriesId else item.id)
+                    if (item.isPlayable) {
+                        viewModelScope.launch { jellyfinApi.prefetchPlaybackContext(item.id) }
+                    }
                     if (item.isSeries) {
                         loadSeriesStructure(item.id)
                     } else if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
@@ -129,6 +132,10 @@ class DetailViewModel(
                     episodes = filtered.ifEmpty { allEps },
                     loadingEpisodes = false,
                 )
+            }
+            val nextTarget = _uiState.value.primaryPlayable
+            if (nextTarget != null && nextTarget.id != itemId) {
+                viewModelScope.launch { jellyfinApi.prefetchPlaybackContext(nextTarget.id) }
             }
         }
     }
