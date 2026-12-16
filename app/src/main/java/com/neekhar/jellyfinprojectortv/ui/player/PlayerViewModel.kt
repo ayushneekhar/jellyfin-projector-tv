@@ -1737,7 +1737,7 @@ class PlayerViewModel(
         }
         showToast("Sleep timer: ${preset.label}")
         sleepTimerJob = viewModelScope.launch {
-            var remaining = durationMs
+            var remaining: Long = durationMs
             while (remaining > 0L) {
                 delay(1_000L)
                 remaining = (remaining - 1_000L).coerceAtLeast(0L)
