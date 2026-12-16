@@ -29,8 +29,8 @@ android {
         applicationId = "com.neekhar.jellyfinprojectortv"
         minSdk = 26
         targetSdk = 35
-        versionCode = (findProperty("jptv.versionCode") as? String)?.toIntOrNull() ?: 17
-        versionName = (findProperty("jptv.versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.5.2"
+        versionCode = (findProperty("jptv.versionCode") as? String)?.toIntOrNull() ?: 18
+        versionName = (findProperty("jptv.versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
