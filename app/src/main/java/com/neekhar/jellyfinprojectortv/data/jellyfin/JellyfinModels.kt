@@ -951,6 +951,21 @@ data class LibraryView(
     val name: String,
     val collectionType: String,
     val thumbUrl: String?,
+    val itemCount: Int? = null,
+)
+
+enum class PlaybackStateSyncPhase {
+    OPTIMISTIC,
+    COMMITTED,
+}
+
+data class PlaybackStateSyncEvent(
+    val itemId: String,
+    val seriesId: String? = null,
+    val played: Boolean,
+    val playbackPositionTicks: Long,
+    val phase: PlaybackStateSyncPhase,
+    val updatedAtMonoMs: Long = System.nanoTime() / 1_000_000L,
 )
 
 data class HomeFeed(

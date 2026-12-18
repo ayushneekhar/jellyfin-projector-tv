@@ -208,6 +208,7 @@ fun PlayerScreen(
     idleTracker: IdleTracker,
     idleStage: IdleStage,
     onExit: () -> Unit,
+    onAutoExitToDetails: (itemId: String, seriesId: String?) -> Unit = { _, _ -> onExit() },
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -222,6 +223,7 @@ fun PlayerScreen(
     val latestState by rememberUpdatedState(state)
     val latestSyncPlay by rememberUpdatedState(syncPlayState)
     val latestOnExit by rememberUpdatedState(onExit)
+    val latestOnAutoExitToDetails by rememberUpdatedState(onAutoExitToDetails)
 
     var interactionTick by remember { mutableIntStateOf(0) }
     var exoTracksVersion by remember { mutableIntStateOf(0) }
@@ -544,7 +546,11 @@ fun PlayerScreen(
             scheduledUnpauseJob?.cancel()
             seekCommitJob?.cancel()
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            viewModel.reportStopSync(explicitPositionMs = pos.takeIf { it > 0L })
+            val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
+            viewModel.reportStopSync(
+                explicitPositionMs = pos.takeIf { it > 0L },
+                completed = ended,
+            )
             exoPlayer.removeAnalyticsListener(analyticsListener)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
@@ -557,6 +563,18 @@ fun PlayerScreen(
             scheduledUnpauseJob?.cancel()
             scheduledUnpauseJob = null
             exoPlayer.pause()
+        }
+    }
+
+    // Auto-close player cleanly back to Details when video ends without auto-advancing
+    LaunchedEffect(viewModel, exoPlayer) {
+        viewModel.autoExitEvents.collect { ev ->
+            scheduledUnpauseJob?.cancel()
+            scheduledUnpauseJob = null
+            seekCommitJob?.cancel()
+            seekCommitJob = null
+            exoPlayer.pause()
+            latestOnAutoExitToDetails(ev.itemId, ev.seriesId)
         }
     }
 
@@ -606,8 +624,12 @@ fun PlayerScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
                 exoPlayer.pause()
-                viewModel.reportStopSync(explicitPositionMs = pos.takeIf { it > 0L })
+                viewModel.reportStopSync(
+                    explicitPositionMs = pos.takeIf { it > 0L },
+                    completed = ended,
+                )
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -747,8 +769,12 @@ fun PlayerScreen(
                         }
                         RemotePlaystateAction.STOP -> {
                             scheduledUnpauseJob?.cancel()
+                            val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
                             exoPlayer.pause()
-                            viewModel.reportStopSync(exoPlayer.currentPosition.coerceAtLeast(0L))
+                            viewModel.reportStopSync(
+                                explicitPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                completed = ended,
+                            )
                             latestOnExit()
                         }
                         RemotePlaystateAction.NEXT_TRACK -> viewModel.playNextEpisodeNow()
@@ -1028,8 +1054,12 @@ fun PlayerScreen(
             }
             PlayerBackAction.EXIT_PLAYER -> {
                 scheduledUnpauseJob?.cancel()
+                val ended = exoPlayer.playbackState == Player.STATE_ENDED || cur.isEnded
                 exoPlayer.pause()
-                viewModel.reportStopSync(exoPlayer.currentPosition.coerceAtLeast(0L))
+                viewModel.reportStopSync(
+                    explicitPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                    completed = ended,
+                )
                 latestOnExit()
             }
         }
@@ -1192,8 +1222,12 @@ fun PlayerScreen(
                     AndroidKeyEvent.KEYCODE_MEDIA_STOP -> {
                         if (repeat == 0) {
                             scheduledUnpauseJob?.cancel()
+                            val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
                             exoPlayer.pause()
-                            viewModel.reportStopSync(exoPlayer.currentPosition.coerceAtLeast(0L))
+                            viewModel.reportStopSync(
+                                explicitPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                completed = ended,
+                            )
                             latestOnExit()
                             return@onPreviewKeyEvent true
                         }

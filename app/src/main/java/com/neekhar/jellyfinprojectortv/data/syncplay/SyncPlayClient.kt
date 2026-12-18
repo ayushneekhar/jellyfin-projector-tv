@@ -68,7 +68,7 @@ class SyncPlayClient(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -174,8 +174,11 @@ class SyncPlayClient(
                     }
                     // Register session capabilities before emitting Connected so Jellyfin dispatches
                     // SyncPlay & remote-control WS events and accepts re-reported playback state cleanly.
+                    // Bound with a short timeout so a slow response on flaky Wi-Fi never blocks rejoin.
                     scope.launch(Dispatchers.IO) {
-                        runCatching { jellyfinApi.reportCapabilities() }
+                        withTimeoutOrNull(4_000L) {
+                            runCatching { jellyfinApi.reportCapabilities() }
+                        }
                         _wsEvents.tryEmit(SyncPlayWsEvent.Connected(isReconnect = isReconnect))
                     }
                 }

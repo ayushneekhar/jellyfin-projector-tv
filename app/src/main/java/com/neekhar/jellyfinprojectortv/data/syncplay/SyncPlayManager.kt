@@ -62,6 +62,24 @@ class SyncPlayManager(
     private var groupPollJob: Job? = null
     private var bufferingDebounceJob: Job? = null
     private var readySettleJob: Job? = null
+    private var rejoinJob: Job? = null
+
+    @Volatile
+    internal var intentionalLeave: Boolean = false
+        private set
+
+    @Volatile
+    internal var activeDesiredGroupId: String? = null
+        private set
+
+    @Volatile
+    private var rejoinInProgress: Boolean = false
+
+    @Volatile
+    private var pendingForceRejoin: Boolean = false
+
+    @Volatile
+    private var silentRejoinGraceUntilMonoMs: Long = 0L
 
     @Volatile
     private var activeAnchor: SyncPlayAnchor? = null
@@ -199,6 +217,7 @@ class SyncPlayManager(
                         sessionUsername = sessionUsername,
                     )
                 }
+                reconcileDesiredGroupAfterPoll(enriched, sessionUsername)
             }
             is SyncPlayHttpResult.Err -> {
                 _state.update {
@@ -231,6 +250,11 @@ class SyncPlayManager(
         positionMs: Long = 0L,
         customGroupName: String? = null,
     ) {
+        intentionalLeave = false
+        pendingForceRejoin = false
+        rejoinJob?.cancel()
+        rejoinJob = null
+        rejoinInProgress = false
         scope.launch {
             _state.update {
                 it.copy(
@@ -264,6 +288,7 @@ class SyncPlayManager(
                 }
                 is SyncPlayHttpResult.Ok -> {
                     val info = created.data
+                    activeDesiredGroupId = info.groupId.trim().takeIf { it.isNotEmpty() }
                     val cleanItem = initialItemId?.trim().orEmpty()
                     if (cleanItem.isNotEmpty()) {
                         beginSyncEpoch(afterQueue = true)
@@ -298,6 +323,11 @@ class SyncPlayManager(
     fun joinGroup(groupId: String) {
         val cleanGroupId = groupId.trim()
         if (cleanGroupId.isEmpty()) return
+        intentionalLeave = false
+        pendingForceRejoin = false
+        rejoinJob?.cancel()
+        rejoinJob = null
+        rejoinInProgress = false
         scope.launch {
             _state.update {
                 it.copy(
@@ -330,6 +360,7 @@ class SyncPlayManager(
                     _state.update { it.copy(busy = false, error = joined.message) }
                 }
                 is SyncPlayHttpResult.Ok -> {
+                    activeDesiredGroupId = cleanGroupId
                     val selfName = jellyfinApi.currentSession.username.ifBlank { "Projector" }
                     val known = _state.value.openGroups.firstOrNull { it.groupId == cleanGroupId }
                     _state.update { cur ->
@@ -422,19 +453,34 @@ class SyncPlayManager(
         val plId = st.currentPlaylistItemId
         if (isBuffering) {
             readySettleJob?.cancel()
-            val expectedToPlay = st.groupState == SyncPlayGroupState.PLAYING
-            if (expectedToPlay && !awaitingReadyAfterQueue && !awaitingReadyAfterSeek &&
-                !reportedBuffering && !plId.isNullOrBlank()
-            ) {
+            val canReportBufferingNow = shouldReportLocalBuffering(
+                joined = st.joined,
+                groupState = st.groupState,
+                connectionStatus = st.connectionStatus,
+                awaitingReadyAfterQueue = awaitingReadyAfterQueue,
+                awaitingReadyAfterSeek = awaitingReadyAfterSeek,
+                reportedBuffering = reportedBuffering,
+                hasPlaylistItemId = !plId.isNullOrBlank(),
+                isSilentRejoining = isSilentRejoinActive(),
+            )
+            if (canReportBufferingNow) {
                 _state.update { it.copy(isLocalBuffering = true) }
                 bufferingDebounceJob?.cancel()
                 bufferingDebounceJob = scope.launch {
                     delay(BUFFERING_REPORT_DEBOUNCE_MS)
                     val cur = _state.value
                     val curPl = cur.currentPlaylistItemId
-                    if (cur.joined && !lastExoReady && !reportedBuffering && !curPl.isNullOrBlank() &&
-                        !awaitingReadyAfterQueue && !awaitingReadyAfterSeek
-                    ) {
+                    val stillSafeToReport = !lastExoReady && shouldReportLocalBuffering(
+                        joined = cur.joined,
+                        groupState = cur.groupState,
+                        connectionStatus = cur.connectionStatus,
+                        awaitingReadyAfterQueue = awaitingReadyAfterQueue,
+                        awaitingReadyAfterSeek = awaitingReadyAfterSeek,
+                        reportedBuffering = reportedBuffering,
+                        hasPlaylistItemId = !curPl.isNullOrBlank(),
+                        isSilentRejoining = isSilentRejoinActive(),
+                    )
+                    if (stillSafeToReport && !curPl.isNullOrBlank()) {
                         reportedBuffering = true
                         activeAnchor = null
                         driftController.reset()
@@ -518,7 +564,14 @@ class SyncPlayManager(
     // ------------------------------------------------------------------ Leave & cleanup
 
     fun leaveGroup(disconnectSocket: Boolean = false, showLeaveToast: Boolean = true) {
-        val wasJoined = _state.value.joined
+        val wasJoined = _state.value.joined || activeDesiredGroupId != null
+        intentionalLeave = true
+        activeDesiredGroupId = null
+        pendingForceRejoin = false
+        silentRejoinGraceUntilMonoMs = 0L
+        rejoinInProgress = false
+        rejoinJob?.cancel()
+        rejoinJob = null
         resetLocalGroupState()
         if (showLeaveToast && wasJoined) {
             emitToast("Left SyncPlay group")
@@ -539,62 +592,257 @@ class SyncPlayManager(
 
     // ------------------------------------------------------------------ WebSocket handling
 
-    private suspend fun handleWsEvent(event: SyncPlayWsEvent) {
+    internal suspend fun handleWsEvent(event: SyncPlayWsEvent) {
         when (event) {
             is SyncPlayWsEvent.Connected -> {
                 _state.update { it.copy(connectionStatus = SyncPlayConnectionStatus.CONNECTED, error = null) }
                 _wsReconnected.tryEmit(Unit)
-                if (event.isReconnect && _state.value.joined) {
-                    handleReconnectRecovery()
+                val desired = activeDesiredGroupId
+                val shouldRecover = shouldAutoRejoinOnDisconnect(
+                    intentionalLeave = intentionalLeave,
+                    desiredGroupId = desired,
+                    isSignedIn = jellyfinApi.currentSession.isSignedIn,
+                )
+                if (shouldRecover && desired != null && (event.isReconnect || rejoinInProgress || pendingForceRejoin || !_state.value.joined)) {
+                    startSilentRejoin(
+                        targetGroupId = desired,
+                        forceJoin = pendingForceRejoin || !_state.value.joined,
+                    )
                 }
             }
             is SyncPlayWsEvent.Reconnecting -> {
-                if (_state.value.joined) {
-                    _state.update { it.copy(connectionStatus = SyncPlayConnectionStatus.RECONNECTING) }
+                bufferingDebounceJob?.cancel()
+                val shouldKeepAlive = shouldAutoRejoinOnDisconnect(
+                    intentionalLeave = intentionalLeave,
+                    desiredGroupId = activeDesiredGroupId,
+                    isSignedIn = jellyfinApi.currentSession.isSignedIn,
+                )
+                if (_state.value.joined || shouldKeepAlive) {
+                    _state.update {
+                        it.copy(
+                            connectionStatus = SyncPlayConnectionStatus.RECONNECTING,
+                            isLocalBuffering = false,
+                        )
+                    }
                 }
             }
             is SyncPlayWsEvent.Disconnected -> {
-                _state.update { it.copy(connectionStatus = SyncPlayConnectionStatus.DISCONNECTED) }
+                bufferingDebounceJob?.cancel()
+                val desired = activeDesiredGroupId
+                if (shouldAutoRejoinOnDisconnect(
+                        intentionalLeave = intentionalLeave,
+                        desiredGroupId = desired,
+                        isSignedIn = jellyfinApi.currentSession.isSignedIn,
+                    ) && desired != null
+                ) {
+                    _state.update {
+                        it.copy(
+                            connectionStatus = SyncPlayConnectionStatus.RECONNECTING,
+                            isLocalBuffering = false,
+                        )
+                    }
+                    startSilentRejoin(targetGroupId = desired, forceJoin = false)
+                } else {
+                    _state.update { it.copy(connectionStatus = SyncPlayConnectionStatus.DISCONNECTED) }
+                }
             }
             is SyncPlayWsEvent.Message -> handleWsMessage(event.message)
         }
     }
 
-    private suspend fun handleReconnectRecovery() {
-        runInitialTimeSyncBurst()
-        val gid = _state.value.groupId ?: return
-        val selfName = _state.value.selfUserName
-        when (val list = client.listGroups()) {
-            is SyncPlayHttpResult.Ok -> {
-                val match = list.data.firstOrNull { it.groupId == gid }
-                if (match == null) {
-                    resetLocalGroupState()
-                    emitToast("SyncPlay group ended")
-                } else {
-                    val rawParticipants = match.cleanParticipants()
-                    val resolvedSelf = selfName.ifBlank { jellyfinApi.currentSession.username.trim() }
-                    val stillIn = rawParticipants.any { it.equals(resolvedSelf, ignoreCase = true) }
+    private fun isSilentRejoinActive(): Boolean =
+        rejoinInProgress || monoClockMs() <= silentRejoinGraceUntilMonoMs
+
+    private fun reconcileDesiredGroupAfterPoll(
+        openGroups: List<SyncPlayOpenGroup>,
+        sessionUsername: String,
+    ) {
+        val desired = activeDesiredGroupId ?: return
+        if (!shouldAutoRejoinOnDisconnect(
+                intentionalLeave = intentionalLeave,
+                desiredGroupId = desired,
+                isSignedIn = jellyfinApi.currentSession.isSignedIn,
+            )
+        ) {
+            return
+        }
+        if (rejoinInProgress) return
+
+        val activeGroup = openGroups.firstOrNull { it.groupId == desired }
+        if (activeGroup == null) {
+            if (_state.value.connectionStatus == SyncPlayConnectionStatus.CONNECTED && client.isWebSocketConnected) {
+                activeDesiredGroupId = null
+                silentRejoinGraceUntilMonoMs = 0L
+                resetLocalGroupState()
+                emitToast("SyncPlay group ended")
+            }
+            return
+        }
+
+        val resolvedSelf = _state.value.selfUserName.ifBlank { sessionUsername.trim() }
+        val stillListed = resolvedSelf.isNotBlank() &&
+            activeGroup.participants.any { it.equals(resolvedSelf, ignoreCase = true) }
+        if (!stillListed) {
+            startSilentRejoin(targetGroupId = desired, forceJoin = true)
+        }
+    }
+
+    private fun startSilentRejoin(targetGroupId: String, forceJoin: Boolean) {
+        if (!shouldAutoRejoinOnDisconnect(
+                intentionalLeave = intentionalLeave,
+                desiredGroupId = targetGroupId,
+                isSignedIn = jellyfinApi.currentSession.isSignedIn,
+            )
+        ) {
+            return
+        }
+        if (forceJoin) {
+            pendingForceRejoin = true
+        }
+        rejoinJob?.cancel()
+        rejoinInProgress = true
+        rejoinJob = scope.launch {
+            try {
+                var attempt = 0
+                var mustJoin = forceJoin || pendingForceRejoin
+                while (isActive &&
+                    activeDesiredGroupId == targetGroupId &&
+                    shouldAutoRejoinOnDisconnect(
+                        intentionalLeave = intentionalLeave,
+                        desiredGroupId = activeDesiredGroupId,
+                        isSignedIn = jellyfinApi.currentSession.isSignedIn,
+                    )
+                ) {
                     _state.update {
                         it.copy(
-                            groupName = match.groupName.ifBlank { it.groupName },
-                            groupState = SyncPlayGroupState.fromWire(match.state),
-                            participants = SyncPlayHelpers.ensureParticipantIncluded(rawParticipants, resolvedSelf),
-                            selfUserName = resolvedSelf,
+                            connectionStatus = SyncPlayConnectionStatus.RECONNECTING,
+                            isLocalBuffering = false,
                         )
                     }
-                    if (!stillIn) {
-                        beginSyncEpoch(afterQueue = true)
-                        client.joinGroup(gid)
+
+                    if (!client.isWebSocketConnected) {
+                        val connected = client.ensureWebSocketConnected(timeoutMs = 8_000L)
+                        if (!connected) {
+                            delay(rejoinBackoffDelayMs(attempt++))
+                            continue
+                        }
+                    }
+
+                    when (val list = client.listGroups()) {
+                        is SyncPlayHttpResult.Err -> {
+                            delay(rejoinBackoffDelayMs(attempt++))
+                            continue
+                        }
+                        is SyncPlayHttpResult.Ok -> {
+                            val match = list.data.firstOrNull { it.groupId == targetGroupId }
+                            if (match == null) {
+                                activeDesiredGroupId = null
+                                pendingForceRejoin = false
+                                silentRejoinGraceUntilMonoMs = 0L
+                                resetLocalGroupState()
+                                emitToast("SyncPlay group ended")
+                                return@launch
+                            }
+
+                            runInitialTimeSyncBurst()
+                            val rawParticipants = match.cleanParticipants()
+                            val resolvedSelf = _state.value.selfUserName
+                                .ifBlank { jellyfinApi.currentSession.username.trim() }
+                            val stillIn = resolvedSelf.isNotBlank() &&
+                                rawParticipants.any { it.equals(resolvedSelf, ignoreCase = true) }
+
+                            if (!mustJoin && stillIn) {
+                                val pingRes = client.ping(timeSync.pingMs)
+                                when (pingRes) {
+                                    is SyncPlayHttpResult.Ok -> {
+                                        pendingForceRejoin = false
+                                        _state.update {
+                                            it.copy(
+                                                joined = true,
+                                                busy = false,
+                                                connectionStatus = SyncPlayConnectionStatus.CONNECTED,
+                                                groupId = targetGroupId,
+                                                groupName = match.groupName.ifBlank { it.groupName },
+                                                groupState = SyncPlayGroupState.fromWire(match.state),
+                                                participants = SyncPlayHelpers.ensureParticipantIncluded(
+                                                    rawParticipants,
+                                                    resolvedSelf,
+                                                ),
+                                                selfUserName = resolvedSelf,
+                                                error = null,
+                                            )
+                                        }
+                                        startPeriodicTimeSync()
+                                        return@launch
+                                    }
+                                    is SyncPlayHttpResult.Err -> {
+                                        if (pingRes.statusCode in 400..499) {
+                                            mustJoin = true
+                                        } else {
+                                            delay(rejoinBackoffDelayMs(attempt++))
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Silently re-join with a grace window so the server's PlayQueue echo does not
+                            // pause or trigger a Buffering cycle for the other watcher.
+                            silentRejoinGraceUntilMonoMs = monoClockMs() + SILENT_REJOIN_GRACE_MS
+                            when (val joined = client.joinGroup(targetGroupId)) {
+                                is SyncPlayHttpResult.Ok -> {
+                                    pendingForceRejoin = false
+                                    _state.update {
+                                        it.copy(
+                                            joined = true,
+                                            busy = false,
+                                            connectionStatus = SyncPlayConnectionStatus.CONNECTED,
+                                            groupId = targetGroupId,
+                                            groupName = match.groupName.ifBlank { it.groupName ?: "SyncPlay group" },
+                                            groupState = SyncPlayGroupState.fromWire(match.state),
+                                            participants = SyncPlayHelpers.ensureParticipantIncluded(
+                                                rawParticipants,
+                                                resolvedSelf,
+                                            ),
+                                            selfUserName = resolvedSelf,
+                                            error = null,
+                                        )
+                                    }
+                                    startPeriodicTimeSync()
+                                    if (timeSync.hasSync) {
+                                        runCatching { client.ping(timeSync.pingMs) }
+                                    }
+                                    return@launch
+                                }
+                                is SyncPlayHttpResult.Err -> {
+                                    if (joined.statusCode == 404) {
+                                        activeDesiredGroupId = null
+                                        pendingForceRejoin = false
+                                        silentRejoinGraceUntilMonoMs = 0L
+                                        resetLocalGroupState()
+                                        emitToast("SyncPlay group ended")
+                                        return@launch
+                                    }
+                                    delay(rejoinBackoffDelayMs(attempt++))
+                                }
+                            }
+                        }
                     }
                 }
+            } finally {
+                rejoinInProgress = false
             }
-            is SyncPlayHttpResult.Err -> Unit
         }
     }
 
     internal fun handleWsMessage(msg: SyncPlayWsMessage) {
         when (msg) {
             is SyncPlayWsMessage.GroupJoined -> {
+                intentionalLeave = false
+                val resolvedId = msg.groupId.ifBlank { msg.group.groupId }.trim()
+                if (resolvedId.isNotEmpty()) {
+                    activeDesiredGroupId = resolvedId
+                }
                 val sessionUsername = jellyfinApi.currentSession.username
                 _state.update { cur ->
                     reduceWsGroupJoined(
@@ -607,11 +855,33 @@ class SyncPlayManager(
             is SyncPlayWsMessage.GroupLeft,
             is SyncPlayWsMessage.NotInGroup,
             -> {
-                if (_state.value.joined) {
+                val desired = activeDesiredGroupId
+                if (shouldAutoRejoinOnDisconnect(
+                        intentionalLeave = intentionalLeave,
+                        desiredGroupId = desired,
+                        isSignedIn = jellyfinApi.currentSession.isSignedIn,
+                    ) && desired != null
+                ) {
+                    // Unexpected eviction / WS timeout — silently re-join with backoff without disrupting playback.
+                    bufferingDebounceJob?.cancel()
+                    _state.update {
+                        it.copy(
+                            connectionStatus = SyncPlayConnectionStatus.RECONNECTING,
+                            isLocalBuffering = false,
+                        )
+                    }
+                    startSilentRejoin(targetGroupId = desired, forceJoin = true)
+                } else if (_state.value.joined) {
                     resetLocalGroupState()
                 }
             }
             is SyncPlayWsMessage.GroupDoesNotExist -> {
+                activeDesiredGroupId = null
+                pendingForceRejoin = false
+                silentRejoinGraceUntilMonoMs = 0L
+                rejoinInProgress = false
+                rejoinJob?.cancel()
+                rejoinJob = null
                 resetLocalGroupState()
                 _state.update { it.copy(error = "That SyncPlay group no longer exists.") }
             }
@@ -934,6 +1204,35 @@ class SyncPlayManager(
         val normQueueItem = SyncPlayHelpers.normalizeItemId(item.itemId)
         val normCurrentItem = SyncPlayHelpers.normalizeItemId(currentLoadedItemId)
 
+        // During silent rejoin of the same actively-playing item, avoid pausing or buffering the
+        // other watcher — update playlistItemId and send Ready immediately if ExoPlayer is ready.
+        if (shouldSuppressPlayQueuePauseOnSilentRejoin(
+                isSilentRejoinGraceActive = isSilentRejoinActive(),
+                playerActive = playerActive,
+                isSameItem = normQueueItem == normCurrentItem,
+                queueIsPlaying = queue.isPlaying,
+            )
+        ) {
+            val plId = item.playlistItemId.takeIf { id -> id.isNotBlank() }
+            _state.update {
+                it.copy(
+                    currentPlaylistItemId = plId ?: it.currentPlaylistItemId,
+                    currentQueueItemId = item.itemId,
+                )
+            }
+            if (lastExoReady && !plId.isNullOrBlank()) {
+                scope.launch {
+                    client.reportReady(
+                        whenUtc = timeSync.nowServerIso(),
+                        positionTicks = Formatters.msToTicks(lastExoPositionMs),
+                        isPlaying = lastExoPlaying,
+                        playlistItemId = plId,
+                    )
+                }
+            }
+            return
+        }
+
         beginSyncEpoch(afterQueue = true)
         activeAnchor = null
         driftController.reset()
@@ -1200,7 +1499,45 @@ class SyncPlayManager(
         private const val PERIODIC_TIME_SYNC_MS = 30_000L
         private const val GROUP_POLL_INTERVAL_MS = 12_000L
         private const val SCHEDULE_THRESHOLD_MS = 20L
-        private const val BUFFERING_REPORT_DEBOUNCE_MS = 250L
+        private const val BUFFERING_REPORT_DEBOUNCE_MS = 1_500L
+        private const val SILENT_REJOIN_GRACE_MS = 6_000L
+        private val REJOIN_BACKOFF_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
+
+        internal fun shouldAutoRejoinOnDisconnect(
+            intentionalLeave: Boolean,
+            desiredGroupId: String?,
+            isSignedIn: Boolean,
+        ): Boolean = !intentionalLeave && !desiredGroupId.isNullOrBlank() && isSignedIn
+
+        internal fun rejoinBackoffDelayMs(attempt: Int): Long {
+            val idx = attempt.coerceAtLeast(0).coerceAtMost(REJOIN_BACKOFF_DELAYS_MS.lastIndex)
+            return REJOIN_BACKOFF_DELAYS_MS[idx]
+        }
+
+        internal fun shouldReportLocalBuffering(
+            joined: Boolean,
+            groupState: SyncPlayGroupState,
+            connectionStatus: SyncPlayConnectionStatus,
+            awaitingReadyAfterQueue: Boolean,
+            awaitingReadyAfterSeek: Boolean,
+            reportedBuffering: Boolean,
+            hasPlaylistItemId: Boolean,
+            isSilentRejoining: Boolean,
+        ): Boolean = joined &&
+            groupState == SyncPlayGroupState.PLAYING &&
+            connectionStatus == SyncPlayConnectionStatus.CONNECTED &&
+            !awaitingReadyAfterQueue &&
+            !awaitingReadyAfterSeek &&
+            !reportedBuffering &&
+            hasPlaylistItemId &&
+            !isSilentRejoining
+
+        internal fun shouldSuppressPlayQueuePauseOnSilentRejoin(
+            isSilentRejoinGraceActive: Boolean,
+            playerActive: Boolean,
+            isSameItem: Boolean,
+            queueIsPlaying: Boolean,
+        ): Boolean = isSilentRejoinGraceActive && playerActive && isSameItem && queueIsPlaying
 
         internal fun parseRemoteSubtitleStreamCommand(
             cmd: JfRemoteGeneralCommand,

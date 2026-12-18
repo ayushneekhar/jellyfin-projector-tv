@@ -114,6 +114,12 @@ fun DetailScreen(
     var heroHasFocus by remember { mutableStateOf(false) }
     var heroFocusTick by remember { mutableIntStateOf(0) }
 
+    // Whenever DetailScreen enters composition (including returning from Player or reopening
+    // a cached DetailViewModel from Activity's ViewModelStore), refresh resume/watched state quietly.
+    LaunchedEffect(viewModel) {
+        viewModel.refreshOnReenter()
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -491,7 +497,7 @@ fun DetailScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (playable != null) {
-                                    val resumeMs = Formatters.ticksToMs(playable.playbackPositionTicks)
+                                    val resumeMs = if (playable.played) 0L else Formatters.ticksToMs(playable.playbackPositionTicks)
                                     val playLabel = when {
                                         playable.isEpisode && item.isSeries -> {
                                             val code = Formatters.formatEpisodeCode(

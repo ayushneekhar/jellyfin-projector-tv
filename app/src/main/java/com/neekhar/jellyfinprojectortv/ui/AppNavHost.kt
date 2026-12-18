@@ -458,8 +458,8 @@ private fun SignedInShell(
             showSyncPlayPanel -> showSyncPlayPanel = false
             backStack.size > 1 -> {
                 val popped = backStack.removeAt(backStack.lastIndex)
-                if (popped is AppRoute.Player) {
-                    homeVm.refresh()
+                if (popped is AppRoute.Player && !container.jellyfinApi.hasPendingPlaybackSync()) {
+                    homeVm.refreshQuietly()
                 }
             }
             activeTab != MainTab.HOME -> activeTab = MainTab.HOME
@@ -698,7 +698,7 @@ private fun SignedInShell(
                         DetailViewModel(
                             jellyfinApi = container.jellyfinApi,
                             itemId = currentRoute.itemId,
-                            onWatchedChanged = { homeVm.refresh() },
+                            onWatchedChanged = { homeVm.refreshQuietly() },
                         )
                     },
                 )
@@ -749,7 +749,25 @@ private fun SignedInShell(
                     onExit = {
                         if (backStack.size > 1) {
                             backStack.removeAt(backStack.lastIndex)
-                            homeVm.refresh()
+                            if (!container.jellyfinApi.hasPendingPlaybackSync()) {
+                                homeVm.refreshQuietly()
+                            }
+                        }
+                    },
+                    onAutoExitToDetails = { completedItemId, completedSeriesId ->
+                        if (backStack.lastOrNull() is AppRoute.Player) {
+                            backStack.removeAt(backStack.lastIndex)
+                        }
+                        val beneath = backStack.lastOrNull()
+                        val alreadyOnTargetDetail = beneath is AppRoute.Detail && (
+                            beneath.itemId.equals(completedItemId, ignoreCase = true) ||
+                                (!completedSeriesId.isNullOrBlank() && beneath.itemId.equals(completedSeriesId, ignoreCase = true))
+                            )
+                        if (!alreadyOnTargetDetail) {
+                            backStack.add(AppRoute.Detail(completedItemId))
+                        }
+                        if (!container.jellyfinApi.hasPendingPlaybackSync()) {
+                            homeVm.refreshQuietly()
                         }
                     },
                 )

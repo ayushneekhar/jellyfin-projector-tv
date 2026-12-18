@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncEvent
+import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncPhase
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +54,38 @@ data class DetailUiState(
     }
 }
 
+internal fun applyPlaybackSyncEvent(
+    state: DetailUiState,
+    event: PlaybackStateSyncEvent,
+): DetailUiState {
+    fun patch(media: MediaItem): MediaItem =
+        if (media.id.equals(event.itemId, ignoreCase = true)) {
+            media.copy(
+                played = event.played,
+                playbackPositionTicks = event.playbackPositionTicks,
+            )
+        } else {
+            media
+        }
+
+    val updatedItem = state.item?.let(::patch)
+    val updatedAllEps = if (state.allSeriesEpisodes.isEmpty()) {
+        state.allSeriesEpisodes
+    } else {
+        state.allSeriesEpisodes.map(::patch)
+    }
+    val updatedEps = if (state.episodes.isEmpty()) {
+        state.episodes
+    } else {
+        state.episodes.map(::patch)
+    }
+    return state.copy(
+        item = updatedItem,
+        allSeriesEpisodes = updatedAllEps,
+        episodes = updatedEps,
+    )
+}
+
 class DetailViewModel(
     private val jellyfinApi: JellyfinApiClient,
     private val itemId: String,
@@ -61,22 +95,39 @@ class DetailViewModel(
     private val _uiState = MutableStateFlow(DetailUiState())
     val uiState: StateFlow<DetailUiState> = _uiState.asStateFlow()
 
+    private var refreshJob: Job? = null
     private var episodeJob: Job? = null
     private var toastJob: Job? = null
 
     init {
         load()
+        viewModelScope.launch {
+            jellyfinApi.playbackStateEvents.collect { event ->
+                val curItem = _uiState.value.item
+                val matchesItem = event.itemId.equals(itemId, ignoreCase = true)
+                val matchesSeries = !event.seriesId.isNullOrBlank() && (
+                    event.seriesId.equals(itemId, ignoreCase = true) ||
+                        event.seriesId.equals(curItem?.seriesId, ignoreCase = true)
+                    )
+                if (!matchesItem && !matchesSeries) return@collect
+                _uiState.update { applyPlaybackSyncEvent(it, event) }
+                if (event.phase == PlaybackStateSyncPhase.COMMITTED) {
+                    refreshQuietly()
+                }
+            }
+        }
     }
 
     fun load() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(loading = true, error = null) }
             when (val res = jellyfinApi.getItem(itemId)) {
                 is JfResult.Err -> {
                     _uiState.update { it.copy(loading = false, error = res.message) }
                 }
                 is JfResult.Ok -> {
-                    val item = res.data
+                    val item = jellyfinApi.applyPendingPlaybackState(res.data)
                     _uiState.update { it.copy(loading = false, item = item, error = null) }
                     loadSimilarItems(if (item.isEpisode && !item.seriesId.isNullOrBlank()) item.seriesId else item.id)
                     if (item.isPlayable) {
@@ -88,6 +139,43 @@ class DetailViewModel(
                         loadSeriesStructure(item.seriesId, preferredSeasonId = item.seasonId)
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Re-syncs item & episode resume/watched state when returning to an already-loaded Detail screen
+     * (without flashing a full-screen loading spinner).
+     */
+    fun refreshOnReenter() {
+        val st = _uiState.value
+        if (st.item != null && !st.loading) {
+            refreshQuietly()
+        }
+    }
+
+    fun refreshQuietly() {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            when (val res = jellyfinApi.getItem(itemId, useCache = false)) {
+                is JfResult.Ok -> {
+                    val item = jellyfinApi.applyPendingPlaybackState(res.data)
+                    _uiState.update { it.copy(loading = false, item = item, error = null) }
+                    if (item.isSeries) {
+                        loadSeriesStructure(
+                            seriesId = item.id,
+                            preferredSeasonId = _uiState.value.selectedSeasonId,
+                            quiet = true,
+                        )
+                    } else if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
+                        loadSeriesStructure(
+                            seriesId = item.seriesId,
+                            preferredSeasonId = _uiState.value.selectedSeasonId ?: item.seasonId,
+                            quiet = true,
+                        )
+                    }
+                }
+                is JfResult.Err -> Unit
             }
         }
     }
@@ -104,13 +192,20 @@ class DetailViewModel(
         }
     }
 
-    private fun loadSeriesStructure(seriesId: String, preferredSeasonId: String? = null) {
+    private fun loadSeriesStructure(
+        seriesId: String,
+        preferredSeasonId: String? = null,
+        quiet: Boolean = false,
+    ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(loadingEpisodes = true) }
+            if (!quiet) {
+                _uiState.update { it.copy(loadingEpisodes = true) }
+            }
             val seasonsRes = jellyfinApi.getSeasons(seriesId)
             val allEpsRes = jellyfinApi.getEpisodes(seriesId)
             val seasons = (seasonsRes as? JfResult.Ok)?.data.orEmpty()
             val allEps = (allEpsRes as? JfResult.Ok)?.data.orEmpty()
+                .map { jellyfinApi.applyPendingPlaybackState(it) }
 
             val defaultSeason = preferredSeasonId?.takeIf { id -> seasons.any { it.id == id } }
                 ?: allEps.firstOrNull { it.playbackPositionTicks > 0L && !it.played }?.seasonId

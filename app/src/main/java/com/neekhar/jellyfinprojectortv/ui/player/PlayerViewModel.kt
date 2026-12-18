@@ -20,6 +20,8 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaChapter
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegment
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
+import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncEvent
+import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncPhase
 import com.neekhar.jellyfinprojectortv.data.jellyfin.QualityPreset
 import com.neekhar.jellyfinprojectortv.data.jellyfin.RemoteSubtitleResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.SubtitleReleaseMatcher
@@ -423,6 +425,61 @@ internal fun shouldShowNextEpisodeOverlay(
     }
     if (inOutro) return true
     return durationMs > 60_000L && currentPositionMs > 0L && (durationMs - currentPositionMs) <= 20_000L
+}
+
+data class PlayerAutoExitEvent(
+    val itemId: String,
+    val seriesId: String? = null,
+    val completed: Boolean = true,
+)
+
+/**
+ * Returns true when reaching STATE_ENDED should automatically close the player back to Details
+ * (movies, last episode of a series, dismissed Up Next, or End-of-Video sleep timer).
+ */
+internal fun shouldAutoCloseOnPlaybackEnded(
+    hasNextEpisode: Boolean,
+    nextEpisodeDismissed: Boolean,
+    sleepTimerPreset: SleepTimerPreset,
+): Boolean = !hasNextEpisode || nextEpisodeDismissed || sleepTimerPreset == SleepTimerPreset.END_OF_EPISODE
+
+internal data class StopReportResolution(
+    val stopPositionTicks: Long,
+    val isComplete: Boolean,
+    val userDataPositionTicks: Long,
+)
+
+/**
+ * Computes exact Jellyfin `/Sessions/Playing/Stopped` ticks and `UserData` watched/resume state.
+ * - On natural completion (`completed == true`): reports full `itemRuntimeTicks` (falling back to
+ *   player duration/position) and marks played with 0 resume ticks.
+ * - On manual exit (`completed == false`): reports exact current position ticks and marks played
+ *   only when playback reached the 90% completion threshold.
+ */
+internal fun resolveStopReportTicks(
+    positionMs: Long,
+    itemRuntimeTicks: Long?,
+    durationMs: Long,
+    completed: Boolean,
+): StopReportResolution {
+    val safePosMs = positionMs.coerceAtLeast(0L)
+    if (completed) {
+        val fullTicks = itemRuntimeTicks?.takeIf { it > 0L }
+            ?: Formatters.msToTicks(durationMs.takeIf { it > 0L } ?: safePosMs)
+        return StopReportResolution(
+            stopPositionTicks = fullTicks,
+            isComplete = true,
+            userDataPositionTicks = 0L,
+        )
+    }
+    val effectiveDurMs = durationMs.takeIf { it > 0L } ?: Formatters.ticksToMs(itemRuntimeTicks)
+    val stopTicks = Formatters.msToTicks(safePosMs)
+    val complete = isPlaybackConsideredComplete(safePosMs, effectiveDurMs)
+    return StopReportResolution(
+        stopPositionTicks = stopTicks,
+        isComplete = complete,
+        userDataPositionTicks = if (complete) 0L else stopTicks,
+    )
 }
 
 internal fun formatSleepTimerRemainingShort(remainingMs: Long): String {
@@ -1068,6 +1125,9 @@ class PlayerViewModel(
     private val _sleepTimerPauseEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val sleepTimerPauseEvents: SharedFlow<Unit> = _sleepTimerPauseEvents.asSharedFlow()
 
+    private val _autoExitEvents = MutableSharedFlow<PlayerAutoExitEvent>(extraBufferCapacity = 2)
+    val autoExitEvents: SharedFlow<PlayerAutoExitEvent> = _autoExitEvents.asSharedFlow()
+
     private var loadJob: Job? = null
     private var progressJob: Job? = null
     private var nextEpCountdownJob: Job? = null
@@ -1101,6 +1161,7 @@ class PlayerViewModel(
     private var pendingInitialSeekMs = 0L
     private var hasStartedOrSeeked = false
     private var stopReportedForSessionId: String = ""
+    private var autoExitEmittedForSessionId: String = ""
 
     @Volatile
     private var lastProgressReportMonoMs: Long = 0L
@@ -1289,6 +1350,7 @@ class PlayerViewModel(
         pendingInitialSeekMs = 0L
         hasStartedOrSeeked = false
         stopReportedForSessionId = ""
+        autoExitEmittedForSessionId = ""
         lastProgressReportMonoMs = 0L
         lastUserDataWriteMonoMs = 0L
         lastUserDataWritePosMs = -1L
@@ -3124,7 +3186,11 @@ class PlayerViewModel(
 
     fun dismissNextEpisode() {
         nextEpCountdownJob?.cancel()
+        val cur = _uiState.value
         _uiState.update { it.copy(nextEpisodeDismissed = true, nextEpisodeCountdownSec = null) }
+        if (cur.isEnded) {
+            emitAutoExitOnce(cur)
+        }
     }
 
     fun playNextEpisodeNow() {
@@ -3153,6 +3219,9 @@ class PlayerViewModel(
         val safe = positionMs.coerceAtLeast(0L)
         hasStartedOrSeeked = true
         pendingInitialSeekMs = 0L
+        if (_uiState.value.playSessionId.isNotBlank() && stopReportedForSessionId == _uiState.value.playSessionId) {
+            stopReportedForSessionId = ""
+        }
         _uiState.update { it.copy(currentPositionMs = safe) }
         sendProgressNow(eventName = "timeupdate", isPaused = !_uiState.value.isPlaying, forceUserData = true)
     }
@@ -3294,8 +3363,12 @@ class PlayerViewModel(
 
         if (isEnded && !prev.isEnded) {
             hasStartedOrSeeked = true
-            reportStopSync(explicitPositionMs = safeDur.takeIf { it > 0L } ?: effectivePos)
-            if (updated.sleepTimerPreset == SleepTimerPreset.END_OF_EPISODE) {
+            val endPosMs = safeDur.takeIf { it > 0L }
+                ?: Formatters.ticksToMs(updated.item?.runtimeTicks).takeIf { it > 0L }
+                ?: effectivePos
+            reportStopSync(explicitPositionMs = endPosMs, completed = true)
+            val sleepPresetAtEnd = updated.sleepTimerPreset
+            if (sleepPresetAtEnd == SleepTimerPreset.END_OF_EPISODE) {
                 sleepTimerJob?.cancel()
                 sleepTimerJob = null
                 _uiState.update {
@@ -3305,10 +3378,32 @@ class PlayerViewModel(
                     )
                 }
                 showToast("Sleep timer paused at end of video")
-            } else if (updated.nextEpisode != null && !updated.nextEpisodeDismissed) {
+            }
+            if (shouldAutoCloseOnPlaybackEnded(
+                    hasNextEpisode = updated.nextEpisode != null,
+                    nextEpisodeDismissed = updated.nextEpisodeDismissed,
+                    sleepTimerPreset = sleepPresetAtEnd,
+                )
+            ) {
+                emitAutoExitOnce(updated)
+            } else {
                 startNextEpisodeCountdown()
             }
         }
+    }
+
+    private fun emitAutoExitOnce(st: PlayerUiState) {
+        val item = st.item ?: return
+        val sid = st.playSessionId
+        if (sid.isBlank() || autoExitEmittedForSessionId == sid) return
+        autoExitEmittedForSessionId = sid
+        _autoExitEvents.tryEmit(
+            PlayerAutoExitEvent(
+                itemId = item.id,
+                seriesId = item.seriesId,
+                completed = true,
+            ),
+        )
     }
 
     private fun startNextEpisodeCountdown() {
@@ -3541,30 +3636,55 @@ class PlayerViewModel(
         }
     }
 
-    fun reportStopSync(explicitPositionMs: Long? = null) {
+    fun reportStopSync(
+        explicitPositionMs: Long? = null,
+        completed: Boolean = false,
+    ) {
         val st = _uiState.value
         val item = st.item ?: return
         if (st.playSessionId.isBlank() || stopReportedForSessionId == st.playSessionId) return
-        if (!startedReported && !hasStartedOrSeeked && explicitPositionMs == null) return
+        val waitingForInitialSeek = pendingInitialSeekMs > 0L && !hasStartedOrSeeked
+        if (!completed && waitingForInitialSeek && (explicitPositionMs ?: 0L) < 1_000L) return
+        if (!startedReported && !hasStartedOrSeeked && !completed && explicitPositionMs == null) return
         stopReportedForSessionId = st.playSessionId
         volumeDebouncer.cancelPending()
+
         val posMs = (explicitPositionMs ?: st.currentPositionMs).coerceAtLeast(0L)
+        val resolution = resolveStopReportTicks(
+            positionMs = posMs,
+            itemRuntimeTicks = item.runtimeTicks,
+            durationMs = st.durationMs,
+            completed = completed || st.isEnded,
+        )
         val stopReq = JfPlaybackStopRequest(
             itemId = item.id,
             mediaSourceId = item.mediaSourceId,
             playSessionId = st.playSessionId,
-            positionTicks = Formatters.msToTicks(posMs),
+            positionTicks = resolution.stopPositionTicks,
         )
         val wasHls = st.isHls
         val sessionId = st.playSessionId
-        val effectiveDur = st.durationMs.takeIf { it > 0L } ?: Formatters.ticksToMs(item.runtimeTicks)
-        val isComplete = isPlaybackConsideredComplete(posMs, effectiveDur)
-        lastUserDataWriteMonoMs = nowMonoMs()
-        lastUserDataWritePosMs = if (isComplete) 0L else posMs
+        val reportTimestamp = nowMonoMs()
+        lastUserDataWriteMonoMs = reportTimestamp
+        lastUserDataWritePosMs = if (resolution.isComplete) 0L else posMs
+
+        // Immediately notify Details & Home optimistically before Player closes so stale resume state never shows.
+        jellyfinApi.publishPlaybackState(
+            PlaybackStateSyncEvent(
+                itemId = item.id,
+                seriesId = item.seriesId,
+                played = resolution.isComplete,
+                playbackPositionTicks = resolution.userDataPositionTicks,
+                phase = PlaybackStateSyncPhase.OPTIMISTIC,
+                updatedAtMonoMs = reportTimestamp,
+            ),
+        )
+
+        // App-scoped NonCancellable flush so closing PlayerScreen / clearing ViewModel NEVER cancels HTTP reporting.
         reportingScope.launch {
             withContext(NonCancellable) {
                 runCatching { jellyfinApi.reportPlaybackStopped(stopReq) }
-                if (isComplete) {
+                if (resolution.isComplete) {
                     runCatching { jellyfinApi.updateUserData(item.id, played = true, positionTicks = 0L) }
                     runCatching { jellyfinApi.setPlayed(item.id, played = true) }
                 } else {
@@ -3572,13 +3692,23 @@ class PlayerViewModel(
                         jellyfinApi.updateUserData(
                             itemId = item.id,
                             played = false,
-                            positionTicks = Formatters.msToTicks(posMs),
+                            positionTicks = resolution.userDataPositionTicks,
                         )
                     }
                 }
                 if (wasHls) {
                     runCatching { jellyfinApi.stopActiveEncodings(sessionId) }
                 }
+                jellyfinApi.publishPlaybackState(
+                    PlaybackStateSyncEvent(
+                        itemId = item.id,
+                        seriesId = item.seriesId,
+                        played = resolution.isComplete,
+                        playbackPositionTicks = resolution.userDataPositionTicks,
+                        phase = PlaybackStateSyncPhase.COMMITTED,
+                        updatedAtMonoMs = reportTimestamp,
+                    ),
+                )
             }
         }
     }

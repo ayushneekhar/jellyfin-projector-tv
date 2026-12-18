@@ -269,7 +269,7 @@ class PcApiSubsyncClient(
         val req = buildRequest(
             baseUrl = base,
             method = "GET",
-            path = "/pc/api/status",
+            path = "/pc/api/health",
             bodyJson = null,
             config = config,
         )

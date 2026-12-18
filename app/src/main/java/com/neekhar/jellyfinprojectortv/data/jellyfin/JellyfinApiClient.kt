@@ -11,6 +11,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -58,6 +61,10 @@ class JellyfinApiClient(
     private val segmentsCache = LinkedHashMap<String, CacheEntry<List<MediaSegment>>>()
     private val inFlightItems = HashMap<String, CompletableDeferred<JfResult<MediaItem>>>()
     private val inFlightSegments = HashMap<String, CompletableDeferred<List<MediaSegment>>>()
+    private val pendingPlaybackStates = HashMap<String, PlaybackStateSyncEvent>()
+
+    private val _playbackStateEvents = MutableSharedFlow<PlaybackStateSyncEvent>(extraBufferCapacity = 32)
+    val playbackStateEvents: SharedFlow<PlaybackStateSyncEvent> = _playbackStateEvents.asSharedFlow()
 
     @Volatile
     var currentSession: StoredSession = StoredSession()
@@ -90,7 +97,42 @@ class JellyfinApiClient(
         synchronized(cacheLock) {
             itemCache.clear()
             segmentsCache.clear()
+            pendingPlaybackStates.clear()
         }
+    }
+
+    fun publishPlaybackState(event: PlaybackStateSyncEvent) {
+        val cleanId = event.itemId.trim()
+        if (cleanId.isEmpty()) return
+        invalidateItemCache(cleanId)
+        event.seriesId?.trim()?.takeIf { it.isNotEmpty() }?.let { invalidateItemCache(it) }
+        synchronized(cacheLock) {
+            when (event.phase) {
+                PlaybackStateSyncPhase.OPTIMISTIC -> {
+                    pendingPlaybackStates[cleanId.lowercase()] = event
+                }
+                PlaybackStateSyncPhase.COMMITTED -> {
+                    val existing = pendingPlaybackStates[cleanId.lowercase()]
+                    if (existing == null || existing.updatedAtMonoMs <= event.updatedAtMonoMs) {
+                        pendingPlaybackStates.remove(cleanId.lowercase())
+                    }
+                }
+            }
+        }
+        _playbackStateEvents.tryEmit(event)
+    }
+
+    fun applyPendingPlaybackState(item: MediaItem): MediaItem {
+        val cleanId = item.id.trim().lowercase()
+        val pending = synchronized(cacheLock) { pendingPlaybackStates[cleanId] } ?: return item
+        return item.copy(
+            played = pending.played,
+            playbackPositionTicks = pending.playbackPositionTicks,
+        )
+    }
+
+    fun hasPendingPlaybackSync(): Boolean = synchronized(cacheLock) {
+        pendingPlaybackStates.isNotEmpty()
     }
 
     private fun <T> getFreshCached(map: LinkedHashMap<String, CacheEntry<T>>, key: String): T? {
@@ -344,6 +386,7 @@ class JellyfinApiClient(
                     name = dto.name.ifBlank { "Library" },
                     collectionType = dto.collectionType.orEmpty(),
                     thumbUrl = dto.imageTags["Primary"]?.let { imageUrl(dto.id, "Primary", it, 480) },
+                    itemCount = dto.childCount ?: dto.recursiveItemCount,
                 )
             }
 

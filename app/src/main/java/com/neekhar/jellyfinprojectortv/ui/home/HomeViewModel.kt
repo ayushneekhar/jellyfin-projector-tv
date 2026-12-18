@@ -7,6 +7,9 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.HomeFeed
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncEvent
+import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncPhase
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -157,6 +160,58 @@ internal fun curateHeroSlides(
     return result
 }
 
+internal fun applyPlaybackSyncEventToHomeFeed(
+    feed: HomeFeed,
+    event: PlaybackStateSyncEvent,
+): HomeFeed {
+    fun patch(item: MediaItem): MediaItem =
+        if (item.id.equals(event.itemId, ignoreCase = true)) {
+            item.copy(
+                played = event.played,
+                playbackPositionTicks = event.playbackPositionTicks,
+            )
+        } else {
+            item
+        }
+
+    val updatedContinueWatching = if (event.played || event.playbackPositionTicks <= 0L) {
+        feed.continueWatching.filterNot { it.id.equals(event.itemId, ignoreCase = true) }
+    } else {
+        val existingIdx = feed.continueWatching.indexOfFirst { it.id.equals(event.itemId, ignoreCase = true) }
+        if (existingIdx >= 0) {
+            val updated = patch(feed.continueWatching[existingIdx])
+            buildList(feed.continueWatching.size) {
+                add(updated)
+                feed.continueWatching.forEachIndexed { idx, it ->
+                    if (idx != existingIdx) add(it)
+                }
+            }
+        } else {
+            val fromOtherRail = feed.nextUp.firstOrNull { it.id.equals(event.itemId, ignoreCase = true) }
+                ?: feed.recentlyAdded.firstOrNull { it.id.equals(event.itemId, ignoreCase = true) }
+            if (fromOtherRail != null) {
+                listOf(patch(fromOtherRail)) + feed.continueWatching
+            } else {
+                feed.continueWatching
+            }
+        }
+    }
+
+    val updatedNextUp = if (event.played) {
+        feed.nextUp.filterNot { it.id.equals(event.itemId, ignoreCase = true) }
+    } else {
+        feed.nextUp.map(::patch)
+    }
+
+    val updatedRecentlyAdded = feed.recentlyAdded.map(::patch)
+
+    return feed.copy(
+        continueWatching = updatedContinueWatching,
+        nextUp = updatedNextUp,
+        recentlyAdded = updatedRecentlyAdded,
+    )
+}
+
 data class HomeUiState(
     val loading: Boolean = true,
     val error: String? = null,
@@ -171,31 +226,76 @@ class HomeViewModel(
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
+    private var refreshJob: Job? = null
+
     init {
         refresh()
+        viewModelScope.launch {
+            jellyfinApi.playbackStateEvents.collect { event ->
+                _uiState.update { cur ->
+                    val patched = applyPlaybackSyncEventToHomeFeed(cur.feed, event)
+                    cur.copy(
+                        feed = patched,
+                        heroSlides = curateHeroSlides(patched),
+                    )
+                }
+                if (event.phase == PlaybackStateSyncPhase.COMMITTED) {
+                    refreshQuietly()
+                }
+            }
+        }
     }
 
     fun refresh() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, error = null) }
+        loadFeed(quiet = false)
+    }
+
+    fun refreshQuietly() {
+        val hasExisting = _uiState.value.feed.let {
+            it.continueWatching.isNotEmpty() ||
+                it.nextUp.isNotEmpty() ||
+                it.recentlyAdded.isNotEmpty() ||
+                it.libraries.isNotEmpty()
+        }
+        loadFeed(quiet = hasExisting)
+    }
+
+    private fun loadFeed(quiet: Boolean) {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            if (!quiet) {
+                _uiState.update { it.copy(loading = true, error = null) }
+            }
             when (val res = jellyfinApi.getHomeFeed()) {
                 is JfResult.Ok -> {
-                    val slides = curateHeroSlides(res.data)
+                    val patchedFeed = res.data.copy(
+                        continueWatching = res.data.continueWatching
+                            .map { jellyfinApi.applyPendingPlaybackState(it) }
+                            .filterNot { it.played },
+                        nextUp = res.data.nextUp
+                            .map { jellyfinApi.applyPendingPlaybackState(it) }
+                            .filterNot { it.played },
+                        recentlyAdded = res.data.recentlyAdded
+                            .map { jellyfinApi.applyPendingPlaybackState(it) },
+                    )
+                    val slides = curateHeroSlides(patchedFeed)
                     _uiState.update {
                         it.copy(
                             loading = false,
                             error = null,
-                            feed = res.data,
+                            feed = patchedFeed,
                             heroSlides = slides,
                         )
                     }
                 }
                 is JfResult.Err -> {
-                    _uiState.update {
-                        it.copy(
-                            loading = false,
-                            error = res.message,
-                        )
+                    if (!quiet) {
+                        _uiState.update {
+                            it.copy(
+                                loading = false,
+                                error = res.message,
+                            )
+                        }
                     }
                 }
             }
