@@ -82,7 +82,10 @@ import java.net.URI
 import java.util.concurrent.atomic.AtomicReference
 
 internal const val TRAILER_HOVER_DELAY_MS = 3_500L
-private const val TRAILER_AUDIBLE_VOLUME = 0.42f
+/** Comfortable preview level for projector speakers (full-screen playback is unaffected). */
+internal const val TRAILER_AUDIBLE_VOLUME = 0.35f
+/** Hover previews start with sound; Menu / M / Info / Mute toggles it. */
+internal const val TRAILER_DEFAULT_MUTED = false
 private const val TRAILER_MAX_BUFFER_BYTES = 8 * 1024 * 1024 // 8 MB RAM cap for 1.78 GB projector
 /** If no video frame appears within this window the stream is treated as failed and the next fallback starts. */
 internal const val TRAILER_FIRST_FRAME_TIMEOUT_MS = 12_000L
@@ -167,7 +170,7 @@ class TrailerPreviewController internal constructor(
         internal set
     var videoHeight by mutableIntStateOf(0)
         internal set
-    var isMuted by mutableStateOf(true)
+    var isMuted by mutableStateOf(TRAILER_DEFAULT_MUTED)
         internal set
     var playbackSessionId by mutableIntStateOf(0)
         internal set
@@ -439,7 +442,7 @@ class TrailerPreviewController internal constructor(
 
 /**
  * Single shared lightweight lazy ExoPlayer for the Home Hero Stage hover trailer/preview.
- * Debounces 3.5s, defaults muted with toggleable audio, auto-stops preview clips after 25s,
+ * Debounces 3.5s, plays with sound at a low volume (toggleable), auto-stops preview clips after 25s,
  * and releases decoders cleanly on pause/stop/disposal so 1.78 GB devices never leak RAM.
  */
 @OptIn(UnstableApi::class)
@@ -663,7 +666,7 @@ fun TrailerAudioStatusBadge(
     ) {
         val pillShape = RoundedCornerShape(999.dp)
         val kindLabel = if (isClipFallback) "PREVIEW" else "TRAILER"
-        val hintLabel = if (isMuted) "$kindLabel  ·  Muted (Menu)" else "$kindLabel  ·  Audio On"
+        val hintLabel = if (isMuted) "$kindLabel  ·  Muted (Menu)" else "$kindLabel  ·  Sound On (Menu to mute)"
         Row(
             modifier = Modifier
                 .clip(pillShape)

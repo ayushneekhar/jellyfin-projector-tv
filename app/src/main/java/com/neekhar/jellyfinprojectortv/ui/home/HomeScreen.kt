@@ -417,10 +417,11 @@ fun HomeScreen(
                     .fillMaxSize()
                     .background(TvColors.bg)
                     .onPreviewKeyEvent { keyEvent ->
-                        // Allow Menu / M / Info key to toggle Hero trailer audio mute while playing
+                        // Allow Menu / M / Info / Mute key to toggle trailer audio while a preview plays
                         val isMuteToggleKey = keyEvent.key == Key.Menu ||
                             keyEvent.key == Key.M ||
-                            keyEvent.key == Key.Info
+                            keyEvent.key == Key.Info ||
+                            keyEvent.key == Key.VolumeMute
                         if (isMuteToggleKey &&
                             activeHero != null &&
                             trailerController.isPlayingFor(activeHero.slotKey)

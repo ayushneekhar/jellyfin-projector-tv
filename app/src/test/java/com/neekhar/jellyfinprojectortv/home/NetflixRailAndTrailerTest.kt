@@ -37,6 +37,8 @@ import com.neekhar.jellyfinprojectortv.data.trailer.computePreviewClipStartMs
 import com.neekhar.jellyfinprojectortv.data.trailer.extractYouTubeVideoId
 import com.neekhar.jellyfinprojectortv.data.trailer.selectBestInnerTubeStream
 import com.neekhar.jellyfinprojectortv.ui.home.HomeSectionKey
+import com.neekhar.jellyfinprojectortv.ui.home.TRAILER_AUDIBLE_VOLUME
+import com.neekhar.jellyfinprojectortv.ui.home.TRAILER_DEFAULT_MUTED
 import com.neekhar.jellyfinprojectortv.ui.home.TRAILER_HOVER_DELAY_MS
 import com.neekhar.jellyfinprojectortv.ui.home.buildHeroTechBadgePills
 import com.neekhar.jellyfinprojectortv.ui.home.canRequestFocusSafely
@@ -412,6 +414,12 @@ class NetflixRailAndTrailerTest {
         assertEquals(YOUTUBE_PREVIEW_MAX_DURATION_MS - 18_000L, resume.remainingMs)
         assertNull(planYouTubeResume(refreshAttempt = YOUTUBE_MAX_REFRESH_ATTEMPTS, resumeAtMs = 5_000L))
         assertNull(planYouTubeResume(refreshAttempt = 0, resumeAtMs = YOUTUBE_PREVIEW_MAX_DURATION_MS - 1_000L))
+    }
+
+    @Test
+    fun `hover previews play with sound at a low volume by default`() {
+        assertFalse(TRAILER_DEFAULT_MUTED)
+        assertEquals(0.35f, TRAILER_AUDIBLE_VOLUME, 0.0001f)
     }
 
     @Test
