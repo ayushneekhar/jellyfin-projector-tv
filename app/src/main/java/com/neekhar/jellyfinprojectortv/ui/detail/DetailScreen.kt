@@ -99,6 +99,7 @@ fun DetailScreen(
     onStartSyncPlayWithItem: (item: MediaItem, startPositionMs: Long, mediaSourceId: String?) -> Unit,
     onJoinSyncPlayGroup: (groupId: String) -> Unit,
     onOpenSyncPlayPanel: () -> Unit,
+    onOpenPerson: (PersonCredit) -> Unit,
     onOpenItem: (MediaItem) -> Unit = {},
     focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
@@ -651,8 +652,11 @@ fun DetailScreen(
                                             CastPortraitCard(
                                                 person = person,
                                                 onClick = {
-                                                    val rolePart = person.displaySubtitle?.let { " — $it" }.orEmpty()
-                                                    viewModel.showToast("${person.name}$rolePart")
+                                                    if (person.id.isBlank()) {
+                                                        viewModel.showToast("No Jellyfin profile for ${person.name}")
+                                                    } else {
+                                                        onOpenPerson(person)
+                                                    }
                                                 },
                                             )
                                         }

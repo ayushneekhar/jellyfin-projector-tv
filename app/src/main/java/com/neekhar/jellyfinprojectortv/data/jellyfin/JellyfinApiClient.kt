@@ -461,6 +461,36 @@ class JellyfinApiClient(
         }
     }
 
+    suspend fun getPersonDetails(personId: String): JfResult<PersonDetails> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val path = "/Users/${enc(uid)}/Items/${enc(personId)}?Fields=Overview,ProductionLocations"
+        return when (val res = executeJson("GET", path, serializer = PersonDto.serializer())) {
+            is JfResult.Ok -> JfResult.Ok(
+                res.data.toDetails(personImageUrl(personId, res.data.imageTags?.get("Primary"))),
+                res.statusCode,
+            )
+            is JfResult.Err -> res
+        }
+    }
+
+    suspend fun getPersonFilmography(personId: String): JfResult<List<FilmographyRail>> {
+        val uid = currentSession.userId
+        if (uid.isBlank()) return JfResult.Err(401, "Not signed in")
+        val path = "/Users/${enc(uid)}/Items?PersonIds=${enc(personId)}&Recursive=true" +
+            "&IncludeItemTypes=Movie,Series&Fields=$DETAIL_ITEM_FIELDS" +
+            "&SortBy=ProductionYear,SortName&SortOrder=Descending&Limit=60"
+        return when (val res = executeJson("GET", path, serializer = JfItemsResponse.serializer())) {
+            is JfResult.Ok -> JfResult.Ok(
+                groupFilmography(res.data.items).map { (title, items) ->
+                    FilmographyRail(title, items.map { mapItem(it) })
+                },
+                res.statusCode,
+            )
+            is JfResult.Err -> res
+        }
+    }
+
     suspend fun getItem(itemId: String, useCache: Boolean = false): JfResult<MediaItem> {
         val uid = currentSession.userId
         if (uid.isBlank()) return JfResult.Err(401, "Not signed in")

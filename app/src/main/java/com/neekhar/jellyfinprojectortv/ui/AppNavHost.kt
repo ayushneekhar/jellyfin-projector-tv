@@ -112,6 +112,8 @@ import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeAction
 import com.neekhar.jellyfinprojectortv.data.syncplay.RemoteVolumeCommand
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayNavigationEvent
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
+import com.neekhar.jellyfinprojectortv.ui.person.PersonScreen
+import com.neekhar.jellyfinprojectortv.ui.person.PersonViewModel
 import com.neekhar.jellyfinprojectortv.ui.detail.DetailScreen
 import com.neekhar.jellyfinprojectortv.ui.detail.DetailViewModel
 import com.neekhar.jellyfinprojectortv.ui.home.HomeScreen
@@ -139,6 +141,7 @@ private enum class MainTab {
 
 private sealed interface AppRoute {
     data object Main : AppRoute
+    data class Person(val personId: String, val personName: String, val personImageUrl: String?) : AppRoute
     data class Detail(val itemId: String) : AppRoute
     data class Player(
         val itemId: String,
@@ -709,6 +712,20 @@ private fun SignedInShell(
                 }
             }
 
+            is AppRoute.Person -> {
+                val personVm: PersonViewModel = viewModel(
+                    key = "person_${currentRoute.personId}",
+                    factory = simpleVmFactory { PersonViewModel(container.jellyfinApi, currentRoute.personId) },
+                )
+                PersonScreen(
+                    viewModel = personVm,
+                    personName = currentRoute.personName,
+                    personImageUrl = currentRoute.personImageUrl,
+                    onBack = handleShellBack,
+                    onOpenItem = { backStack.add(AppRoute.Detail(it.id)) },
+                )
+            }
+
             is AppRoute.Detail -> {
                 val detailVm: DetailViewModel = viewModel(
                     key = "detail_${currentRoute.itemId}",
@@ -732,6 +749,9 @@ private fun SignedInShell(
                     },
                     onJoinSyncPlayGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
                     onOpenSyncPlayPanel = { showSyncPlayPanel = true },
+                    onOpenPerson = { person ->
+                        backStack.add(AppRoute.Person(person.id, person.name, person.imageUrl))
+                    },
                     onOpenItem = { similar -> backStack.add(AppRoute.Detail(similar.id)) },
                     focusRestoreKey = focusRestoreNonce,
                 )
