@@ -4,8 +4,13 @@ import android.app.Application
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.allowRgb565
+import coil3.request.crossfade
 import com.neekhar.jellyfinprojectortv.core.storage.SessionStore
+import okio.Path.Companion.toOkioPath
 import com.neekhar.jellyfinprojectortv.core.ui.IdleTracker
 import com.neekhar.jellyfinprojectortv.core.update.ApkUpdater
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
@@ -103,6 +108,23 @@ class JellyfinTvApp : Application(), SingletonImageLoader.Factory {
             .components {
                 add(OkHttpNetworkFetcherFactory(callFactory = { container.okHttpClient }))
             }
+            // Lean memory cache for 1.78 GB RAM devices (Lumio Arc 7) — avoids GC pauses and OOM
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.14)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "coil_image_cache").toOkioPath())
+                    .maxSizeBytes(48L * 1024L * 1024L)
+                    .build()
+            }
+            // Decode opaque posters/backdrops as RGB_565 (50% less RAM & Mali-G52 texture upload)
+            // while automatically preserving ARGB_8888 alpha for transparent ClearLogo PNGs.
+            .allowRgb565(true)
+            // Avoid redundant GPU alpha-blending passes during rapid D-pad scrolling.
+            .crossfade(false)
             .build()
     }
 }

@@ -1,5 +1,6 @@
 package com.neekhar.jellyfinprojectortv.ui.home
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 data class HeroSlide(
     val id: String,
     val item: MediaItem,
@@ -212,6 +214,7 @@ internal fun applyPlaybackSyncEventToHomeFeed(
     )
 }
 
+@Immutable
 data class HomeUiState(
     val loading: Boolean = true,
     val error: String? = null,

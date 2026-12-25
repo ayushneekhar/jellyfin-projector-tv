@@ -60,9 +60,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
@@ -96,6 +98,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.core.ui.computeTopBarVisualMetrics
+import com.neekhar.jellyfinprojectortv.core.ui.topBarGradientScrim
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -241,6 +244,8 @@ private fun SignedInShell(
     var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
     val topBarHomeFocusRequester = remember { FocusRequester() }
     val homePrimaryFocusRequester = remember { FocusRequester() }
+    val homeTopEntryFocusRequester = remember { FocusRequester() }
+    var isHomeTopEntryAttached by remember { mutableStateOf(false) }
 
     LaunchedEffect(activeTab) {
         if (activeTab != MainTab.HOME) {
@@ -552,7 +557,9 @@ private fun SignedInShell(
                             onJoinGroup = { gid -> container.syncPlayManager.joinGroup(gid) },
                             trailersEnabled = !showSyncPlayPanel && idleStage == IdleStage.ACTIVE,
                             primaryFocusRequester = homePrimaryFocusRequester,
+                            topEntryFocusRequester = homeTopEntryFocusRequester,
                             topBarFocusRequester = topBarHomeFocusRequester,
+                            onTopEntryAttachedChanged = { isHomeTopEntryAttached = it },
                             onScrollStateChanged = { isHomeScrolled = it },
                             focusRestoreKey = focusRestoreNonce,
                         )
@@ -567,11 +574,22 @@ private fun SignedInShell(
                                 syncPlayState = syncPlayState,
                                 username = session.username,
                                 hasUpdateBadge = hasPendingUpdate,
-                                overlayOverHero = homeState.heroSlides.isNotEmpty(),
+                                overlayOverHero = homeState.heroSlides.isNotEmpty() || hasHomeContent,
                                 isScrolled = isHomeScrolled,
                                 homeTabFocusRequester = topBarHomeFocusRequester,
-                                downFocusRequester = if (!showUpdateBanner && hasHomeContent) {
-                                    homePrimaryFocusRequester
+                                onMoveDownFromTopBar = if (!showUpdateBanner && hasHomeContent) {
+                                    {
+                                        if (isHomeTopEntryAttached) {
+                                            runCatching {
+                                                homeTopEntryFocusRequester.requestFocus()
+                                                true
+                                            }.getOrDefault(false)
+                                        } else {
+                                            // Top item scrolled out of LazyColumn — let Compose's 2D focus search
+                                            // land safely on the top visible shelf card with zero crash!
+                                            false
+                                        }
+                                    }
                                 } else {
                                     null
                                 },
@@ -949,39 +967,31 @@ private fun TopNavigationBar(
     overlayOverHero: Boolean,
     isScrolled: Boolean,
     homeTabFocusRequester: FocusRequester? = null,
-    downFocusRequester: FocusRequester? = null,
+    onMoveDownFromTopBar: (() -> Boolean)? = null,
     onSelectTab: (MainTab) -> Unit,
     onOpenSyncPlay: () -> Unit,
 ) {
     var topBarHasFocus by remember { mutableStateOf(false) }
 
-    // Smoothly expand from minimal unfocused strip (~28dp pills, subtle alpha) to crisp focused bar (~38dp pills)
-    val expandProgress by animateFloatAsState(
-        targetValue = if (topBarHasFocus) 1f else 0f,
-        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-        label = "topBarFocusExpand",
+    // Pure GPU alpha + scale emphasis (constant pill layout dimensions -> zero relayout thrash)
+    val metrics = remember(topBarHasFocus) { computeTopBarVisualMetrics(hasFocus = topBarHasFocus) }
+    val barAlpha by animateFloatAsState(
+        targetValue = metrics.barAlpha,
+        animationSpec = tween(durationMillis = 130, easing = FastOutSlowInEasing),
+        label = "topBarAlpha",
     )
-    val scrollFraction by animateFloatAsState(
-        targetValue = if (overlayOverHero && (isScrolled || topBarHasFocus)) 1f else 0f,
-        animationSpec = tween(durationMillis = 200),
-        label = "topBarScrimFraction",
+    val barScale by animateFloatAsState(
+        targetValue = metrics.barScale,
+        animationSpec = tween(durationMillis = 130, easing = FastOutSlowInEasing),
+        label = "topBarScale",
     )
 
-    val collapsed = remember { computeTopBarVisualMetrics(hasFocus = false) }
-    val expanded = remember { computeTopBarVisualMetrics(hasFocus = true) }
-
-    fun lerpFloat(start: Float, end: Float, t: Float): Float = start + (end - start) * t
-
-    val pillHeight = lerpFloat(collapsed.pillHeightDp, expanded.pillHeightDp, expandProgress).dp
-    val iconSize = lerpFloat(collapsed.iconSizeDp, expanded.iconSizeDp, expandProgress).dp
-    val fontSize = lerpFloat(collapsed.fontSizeSp, expanded.fontSizeSp, expandProgress).sp
-    val pillHorizPadding = lerpFloat(collapsed.horizontalPaddingDp, expanded.horizontalPaddingDp, expandProgress).dp
-    val iconSpacing = lerpFloat(4.5f, 7f, expandProgress).dp
-    val pillGap = lerpFloat(3f, 6f, expandProgress).dp
-    val stripPadH = lerpFloat(5f, 8f, expandProgress).dp
-    val stripPadV = lerpFloat(3f, 5f, expandProgress).dp
-    val barPadV = lerpFloat(8f, 12f, expandProgress).dp
-    val barAlpha = lerpFloat(collapsed.barAlpha, expanded.barAlpha, expandProgress)
+    val pillHeight = metrics.pillHeightDp.dp
+    val iconSize = metrics.iconSizeDp.dp
+    val fontSize = metrics.fontSizeSp.sp
+    val pillHorizPadding = metrics.horizontalPaddingDp.dp
+    val iconSpacing = 6.dp
+    val pillGap = 4.dp
 
     // Subtle live clock displayed top-right (non-focusable)
     var clockText by remember { mutableStateOf("") }
@@ -994,21 +1004,24 @@ private fun TopNavigationBar(
     }
 
     val barBackgroundModifier = if (overlayOverHero) {
-        val topAlpha = 0.72f + (0.90f - 0.72f) * scrollFraction
-        val midAlpha = 0.24f + (0.86f - 0.24f) * scrollFraction
-        val bottomAlpha = 0.0f + (0.82f - 0.0f) * scrollFraction
-        Modifier.background(
-            Brush.verticalGradient(
-                0.0f to Color.Black.copy(alpha = topAlpha),
-                0.72f to Color.Black.copy(alpha = midAlpha),
-                1.0f to Color.Black.copy(alpha = bottomAlpha),
-            ),
-        )
+        Modifier.topBarGradientScrim(elevated = isScrolled || topBarHasFocus)
     } else {
         Modifier.background(TvColors.bg)
     }
-    val pillDownModifier = if (downFocusRequester != null) {
-        Modifier.focusProperties { down = downFocusRequester }
+
+    // Safely redirect Down from Top Bar without ever binding an unattached LazyColumn FocusRequester
+    val safeDownKeyModifier = if (onMoveDownFromTopBar != null) {
+        Modifier.onPreviewKeyEvent { keyEvent ->
+            if (keyEvent.key == Key.DirectionDown) {
+                if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
+                    onMoveDownFromTopBar()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
     } else {
         Modifier
     }
@@ -1017,16 +1030,20 @@ private fun TopNavigationBar(
         modifier = Modifier
             .fillMaxWidth()
             .then(barBackgroundModifier)
-            .padding(horizontal = 36.dp, vertical = barPadV),
+            .padding(horizontal = 36.dp, vertical = 8.dp),
     ) {
-        // Horizontally centered Netflix-style focus-expanding pill strip
+        // Horizontally centered Netflix-style pill strip (GPU-only scale/alpha)
         val stripShape = RoundedCornerShape(999.dp)
         Row(
             modifier = Modifier
                 .align(Alignment.Center)
-                .alpha(barAlpha)
+                .graphicsLayer {
+                    alpha = barAlpha
+                    scaleX = barScale
+                    scaleY = barScale
+                }
                 .clip(stripShape)
-                .background(Color(0xFF0A0A0A).copy(alpha = lerpFloat(0.62f, 0.92f, expandProgress)))
+                .background(Color(0xFF0A0A0A).copy(alpha = if (topBarHasFocus) 0.92f else 0.68f))
                 .border(
                     width = 1.dp,
                     color = if (topBarHasFocus) {
@@ -1038,7 +1055,8 @@ private fun TopNavigationBar(
                 )
                 .focusGroup()
                 .onFocusChanged { topBarHasFocus = it.hasFocus }
-                .padding(horizontal = stripPadH, vertical = stripPadV),
+                .then(safeDownKeyModifier)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(pillGap),
         ) {
@@ -1060,7 +1078,7 @@ private fun TopNavigationBar(
                             Modifier
                         },
                     )
-                    .then(pillDownModifier),
+                    .focusProperties { left = FocusRequester.Cancel },
             )
             TvNavPill(
                 label = "Library",
@@ -1072,7 +1090,6 @@ private fun TopNavigationBar(
                 fontSize = fontSize,
                 iconSpacing = iconSpacing,
                 onClick = { onSelectTab(MainTab.LIBRARY) },
-                modifier = pillDownModifier,
             )
             TvNavPill(
                 label = "Search",
@@ -1084,7 +1101,6 @@ private fun TopNavigationBar(
                 fontSize = fontSize,
                 iconSpacing = iconSpacing,
                 onClick = { onSelectTab(MainTab.SEARCH) },
-                modifier = pillDownModifier,
             )
             TvNavPill(
                 label = if (syncPlayState.joined) "SyncPlay" else "Watch Together",
@@ -1098,7 +1114,6 @@ private fun TopNavigationBar(
                 fontSize = fontSize,
                 iconSpacing = iconSpacing,
                 onClick = onOpenSyncPlay,
-                modifier = pillDownModifier,
             )
             TvNavPill(
                 label = username.ifBlank { "Account" },
@@ -1113,7 +1128,7 @@ private fun TopNavigationBar(
                 iconSpacing = iconSpacing,
                 maxLabelWidth = 96.dp,
                 onClick = { onSelectTab(MainTab.ACCOUNT) },
-                modifier = pillDownModifier,
+                modifier = Modifier.focusProperties { right = FocusRequester.Cancel },
             )
         }
 
@@ -1121,7 +1136,7 @@ private fun TopNavigationBar(
         Row(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .alpha(lerpFloat(0.60f, 0.90f, expandProgress)),
+                .graphicsLayer { alpha = if (topBarHasFocus) 0.90f else 0.65f },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {

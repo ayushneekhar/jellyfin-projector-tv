@@ -834,7 +834,7 @@ class JellyfinApiClient(
     fun imageUrl(itemId: String, type: String, tag: String?, maxWidth: Int): String {
         val base = currentSession.serverUrl.trimEnd('/')
         val tagPart = tag?.takeIf { it.isNotBlank() }?.let { "&tag=${enc(it)}" }.orEmpty()
-        return "$base/Items/${enc(itemId)}/Images/$type?maxWidth=$maxWidth&quality=88$tagPart"
+        return "$base/Items/${enc(itemId)}/Images/$type?maxWidth=$maxWidth&quality=85$tagPart"
     }
 
     fun personImageUrl(personId: String, tag: String? = null): String =
@@ -980,24 +980,24 @@ class JellyfinApiClient(
         val trickplay = mapTrickplay(raw, chosenMsId)
 
         val posterUrl = when {
-            raw.imageTags["Primary"] != null -> imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 420)
+            raw.imageTags["Primary"] != null -> imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 360)
             !raw.seriesId.isNullOrBlank() && !raw.seriesPrimaryImageTag.isNullOrBlank() ->
-                imageUrl(raw.seriesId, "Primary", raw.seriesPrimaryImageTag, 420)
+                imageUrl(raw.seriesId, "Primary", raw.seriesPrimaryImageTag, 360)
             else -> null
         }
 
         val backdropUrl = when {
-            raw.backdropImageTags.isNotEmpty() -> imageUrl(raw.id, "Backdrop", raw.backdropImageTags.first(), 1280)
+            raw.backdropImageTags.isNotEmpty() -> imageUrl(raw.id, "Backdrop", raw.backdropImageTags.first(), 960)
             !raw.parentBackdropItemId.isNullOrBlank() && raw.parentBackdropImageTags.isNotEmpty() ->
-                imageUrl(raw.parentBackdropItemId, "Backdrop", raw.parentBackdropImageTags.first(), 1280)
+                imageUrl(raw.parentBackdropItemId, "Backdrop", raw.parentBackdropImageTags.first(), 960)
             raw.imageTags["Primary"] != null -> imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 960)
             else -> null
         }
 
         val thumbUrl = when {
-            raw.imageTags["Thumb"] != null -> imageUrl(raw.id, "Thumb", raw.imageTags["Thumb"], 640)
+            raw.imageTags["Thumb"] != null -> imageUrl(raw.id, "Thumb", raw.imageTags["Thumb"], 480)
             raw.type.equals("Episode", ignoreCase = true) && raw.imageTags["Primary"] != null ->
-                imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 640)
+                imageUrl(raw.id, "Primary", raw.imageTags["Primary"], 480)
             else -> backdropUrl ?: posterUrl
         }
 
@@ -1200,7 +1200,7 @@ class JellyfinApiClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         internal const val HOME_ITEM_FIELDS =
-            "Overview,MediaSources,Genres,OfficialRating,CommunityRating,CriticRating,Taglines,RemoteTrailers"
+            "Overview,MediaSources,MediaStreams,Genres,OfficialRating,CommunityRating,CriticRating,Taglines,RemoteTrailers"
 
         internal const val DETAIL_ITEM_FIELDS =
             "Overview,People,Genres,Studios,Taglines,MediaSources,MediaStreams," +

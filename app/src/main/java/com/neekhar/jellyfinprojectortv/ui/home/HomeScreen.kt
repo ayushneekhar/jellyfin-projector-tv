@@ -1,14 +1,8 @@
 package com.neekhar.jellyfinprojectortv.ui.home
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -19,7 +13,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,7 +31,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Group
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -49,10 +41,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,8 +56,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -75,6 +68,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
@@ -89,12 +83,16 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButton
 import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNetflixRailCard
 import com.neekhar.jellyfinprojectortv.core.ui.TvSectionHeader
+import com.neekhar.jellyfinprojectortv.core.ui.heroStageScrim
+import com.neekhar.jellyfinprojectortv.core.ui.railFocusBoundary
 import com.neekhar.jellyfinprojectortv.core.ui.rememberNetflixPivotBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
+import com.neekhar.jellyfinprojectortv.data.jellyfin.HomeFeed
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibraryView
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.extractMediaTechBadges
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayHelpers
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayUiState
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
@@ -102,11 +100,82 @@ import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 import java.util.Locale
 
-private const val HERO_AUTO_ADVANCE_MS = 7_000
-private const val HERO_INTERACTION_COOLDOWN_MS = 1_500L
-private val HERO_INACTIVE_PILL_COLOR = Color(0xFF404040)
+private const val HERO_FOCUS_DEBOUNCE_MS = 120L
 private val RAIL_START_PADDING = 40.dp
 private val RAIL_TRAILING_PIVOT_PADDING = 640.dp
+private val HERO_STAGE_HEIGHT = 264.dp
+private val BANNER_SHAPE = RoundedCornerShape(12.dp)
+private val LIBRARY_TILE_SHAPE = RoundedCornerShape(10.dp)
+private val META_PILL_SHAPE = RoundedCornerShape(5.dp)
+
+@Immutable
+internal data class FocusedHeroPresentation(
+    val slotKey: String,
+    val item: MediaItem,
+    val badgeLabel: String,
+)
+
+internal enum class HomeSectionKey {
+    SYNCPLAY,
+    CONTINUE_WATCHING,
+    NEXT_UP,
+    RECENTLY_ADDED,
+    LIBRARIES,
+}
+
+/**
+ * Computes the ordered list of populated Home shelf sections so initial focus,
+ * top-edge Up-to-NavBar wiring, and bottom-edge Down clamping stay 100% deterministic.
+ */
+internal fun computeHomeSectionOrder(
+    feed: HomeFeed,
+    hasSyncPlayBanner: Boolean,
+): List<HomeSectionKey> = buildList {
+    if (hasSyncPlayBanner) add(HomeSectionKey.SYNCPLAY)
+    if (feed.continueWatching.isNotEmpty()) add(HomeSectionKey.CONTINUE_WATCHING)
+    if (feed.nextUp.isNotEmpty()) add(HomeSectionKey.NEXT_UP)
+    if (feed.recentlyAdded.isNotEmpty()) add(HomeSectionKey.RECENTLY_ADDED)
+    if (feed.libraries.isNotEmpty()) add(HomeSectionKey.LIBRARIES)
+}
+
+/**
+ * Picks which section receives initial Home focus on launch:
+ * prefers the first media rail (Netflix TV-style instant browse) while keeping the SyncPlay
+ * banner directly one D-pad Up away (full width, 100% reachable), falling back to SyncPlay
+ * or Libraries if no media rails exist.
+ */
+internal fun resolveHomeInitialFocusSection(sections: List<HomeSectionKey>): HomeSectionKey? =
+    sections.firstOrNull {
+        it == HomeSectionKey.CONTINUE_WATCHING ||
+            it == HomeSectionKey.NEXT_UP ||
+            it == HomeSectionKey.RECENTLY_ADDED
+    } ?: sections.firstOrNull()
+
+/**
+ * Picks the top-most target when moving Down from the Top Navigation Bar:
+ * always lands on the top-most populated section (SyncPlay banner first if active, else first rail).
+ */
+internal fun resolveHomeTopEntrySection(sections: List<HomeSectionKey>): HomeSectionKey? =
+    sections.firstOrNull()
+
+/**
+ * Guards against Compose's `IllegalStateException: FocusRequester is not initialized`
+ * when a LazyColumn item holding a FocusRequester has been scrolled off-screen and disposed.
+ */
+internal fun canRequestFocusSafely(isTargetAttached: Boolean, hasContent: Boolean): Boolean =
+    isTargetAttached && hasContent
+
+/**
+ * Builds concise Netflix-style tech/codec pills for the Hero Stage (up to 3 pills: resolution, HDR, audio).
+ */
+internal fun buildHeroTechBadgePills(item: MediaItem): List<String> {
+    val tech = extractMediaTechBadges(item)
+    return listOfNotNull(
+        tech.resolution,
+        tech.hdr,
+        tech.audioChannels ?: tech.audioCodec,
+    ).distinct().take(3)
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -123,7 +192,9 @@ fun HomeScreen(
     onJoinGroup: (String) -> Unit,
     trailersEnabled: Boolean = true,
     primaryFocusRequester: FocusRequester = remember { FocusRequester() },
+    topEntryFocusRequester: FocusRequester = remember { FocusRequester() },
     topBarFocusRequester: FocusRequester? = null,
+    onTopEntryAttachedChanged: (Boolean) -> Unit = {},
     onScrollStateChanged: (Boolean) -> Unit = {},
     focusRestoreKey: Int = 0,
     modifier: Modifier = Modifier,
@@ -135,34 +206,69 @@ fun HomeScreen(
 
     var hasClaimedInitialFocus by remember { mutableStateOf(false) }
     var homeContentHasFocus by remember { mutableStateOf(false) }
-    var heroHasFocus by remember { mutableStateOf(false) }
-    var playButtonHasFocus by remember { mutableStateOf(false) }
-    var heroFocusTick by remember { mutableIntStateOf(0) }
-    var activeHeroSlideItem by remember { mutableStateOf<MediaItem?>(null) }
-    var focusedRailTarget by remember { mutableStateOf<TrailerFocusTarget?>(null) }
+    var rawFocusedHero by remember { mutableStateOf<FocusedHeroPresentation?>(null) }
+    var displayedHero by remember { mutableStateOf<FocusedHeroPresentation?>(null) }
 
-    val heroSlides = state.heroSlides
-    val hasAnyRail = heroSlides.isNotEmpty() ||
-        state.feed.continueWatching.isNotEmpty() ||
-        state.feed.nextUp.isNotEmpty() ||
-        state.feed.recentlyAdded.isNotEmpty() ||
-        state.feed.libraries.isNotEmpty()
+    val hasSyncPlayBanner = syncPlayState.joined || syncPlayState.openGroups.isNotEmpty()
+    val sectionOrder = remember(state.feed, hasSyncPlayBanner) {
+        computeHomeSectionOrder(state.feed, hasSyncPlayBanner)
+    }
+    val hasAnySection = sectionOrder.isNotEmpty()
+    val initialFocusSection = remember(sectionOrder) {
+        resolveHomeInitialFocusSection(sectionOrder)
+    }
+    val topEntrySection = remember(sectionOrder) {
+        resolveHomeTopEntrySection(sectionOrder)
+    }
+    val bottomSection = sectionOrder.lastOrNull()
+
+    val defaultHeroPresentation = remember(state.heroSlides, state.feed) {
+        state.heroSlides.firstOrNull()?.let { slide ->
+            FocusedHeroPresentation(
+                slotKey = "hero_${slide.item.id}",
+                item = slide.item,
+                badgeLabel = slide.badgeLabel,
+            )
+        } ?: state.feed.continueWatching.firstOrNull()?.let {
+            FocusedHeroPresentation("cw_${it.id}", it, "Continue Watching")
+        } ?: state.feed.nextUp.firstOrNull()?.let {
+            FocusedHeroPresentation("nu_${it.id}", it, "Next Up")
+        } ?: state.feed.recentlyAdded.firstOrNull()?.let {
+            FocusedHeroPresentation("ra_${it.id}", it, "Recently Added")
+        }
+    }
+
+    // Debounce Hero backdrop/metadata switches while rapidly holding D-pad Left/Right/Up/Down
+    LaunchedEffect(rawFocusedHero?.slotKey, defaultHeroPresentation?.slotKey) {
+        val target = rawFocusedHero ?: defaultHeroPresentation
+        if (target == null) {
+            displayedHero = null
+            return@LaunchedEffect
+        }
+        if (displayedHero == null) {
+            displayedHero = target
+            return@LaunchedEffect
+        }
+        if (displayedHero?.slotKey != target.slotKey || displayedHero?.item != target.item) {
+            delay(HERO_FOCUS_DEBOUNCE_MS)
+            displayedHero = target
+        }
+    }
 
     val knownItems = remember(state.feed) {
-        state.feed.recentlyAdded + state.feed.continueWatching + state.feed.nextUp
+        state.feed.continueWatching + state.feed.nextUp + state.feed.recentlyAdded
     }
 
     val effectiveTrailerTarget: TrailerFocusTarget? = remember(
         trailersEnabled,
         homeContentHasFocus,
-        heroHasFocus,
-        activeHeroSlideItem?.id,
-        focusedRailTarget?.slotKey,
+        displayedHero?.slotKey,
+        displayedHero?.item?.id,
     ) {
-        when {
-            !trailersEnabled || !homeContentHasFocus -> null
-            heroHasFocus -> activeHeroSlideItem?.let { TrailerFocusTarget("hero_${it.id}", it) }
-            else -> focusedRailTarget
+        if (!trailersEnabled || !homeContentHasFocus) {
+            null
+        } else {
+            displayedHero?.let { TrailerFocusTarget(it.slotKey, it.item) }
         }
     }
 
@@ -175,28 +281,15 @@ fun HomeScreen(
         enabled = trailersEnabled && homeContentHasFocus,
     )
 
-    val initialTargetKey = remember(
-        heroSlides.firstOrNull()?.id,
-        state.feed.continueWatching.firstOrNull()?.id,
-        state.feed.nextUp.firstOrNull()?.id,
-        state.feed.recentlyAdded.firstOrNull()?.id,
-        state.feed.libraries.firstOrNull()?.id,
-        syncPlayState.joined,
-        syncPlayState.openGroups.firstOrNull()?.groupId,
-    ) {
-        when {
-            heroSlides.isNotEmpty() -> "hero"
-            state.feed.continueWatching.isNotEmpty() -> "cw"
-            state.feed.nextUp.isNotEmpty() -> "nu"
-            state.feed.recentlyAdded.isNotEmpty() -> "ra"
-            state.feed.libraries.isNotEmpty() -> "lib"
-            syncPlayState.joined || syncPlayState.openGroups.isNotEmpty() -> "syncplay"
-            else -> null
+    // Ensure attachment callback resets cleanly if HomeScreen leaves composition
+    DisposableEffect(Unit) {
+        onDispose {
+            onTopEntryAttachedChanged(false)
         }
     }
 
     when {
-        state.loading && !hasAnyRail -> {
+        state.loading && !hasAnySection -> {
             Box(
                 modifier = modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -208,7 +301,7 @@ fun HomeScreen(
                 )
             }
         }
-        !state.error.isNullOrBlank() && !hasAnyRail -> {
+        !state.error.isNullOrBlank() && !hasAnySection -> {
             RequestInitialFocus(
                 focusRequester = retryFocus,
                 enabled = true,
@@ -238,7 +331,7 @@ fun HomeScreen(
                 }
             }
         }
-        initialTargetKey == null -> {
+        initialFocusSection == null -> {
             RequestInitialFocus(
                 focusRequester = emptyRefreshFocus,
                 enabled = true,
@@ -269,17 +362,11 @@ fun HomeScreen(
             }
         }
         else -> {
-            val isHeroVisibleAtTop by remember(listState) {
-                derivedStateOf {
-                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 100
-                }
-            }
             val isScrolledPastTop by remember(listState) {
                 derivedStateOf {
-                    listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 36
+                    listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 20
                 }
             }
-            val isNavigatingRails = homeContentHasFocus && !heroHasFocus
 
             LaunchedEffect(isScrolledPastTop) {
                 onScrollStateChanged(isScrolledPastTop)
@@ -288,9 +375,9 @@ fun HomeScreen(
             RequestInitialFocus(
                 focusRequester = primaryFocusRequester,
                 enabled = !hasClaimedInitialFocus,
-                key1 = initialTargetKey,
+                key1 = initialFocusSection,
                 isTargetFocused = {
-                    val focused = if (initialTargetKey == "hero") playButtonHasFocus else homeContentHasFocus
+                    val focused = homeContentHasFocus
                     if (focused) hasClaimedInitialFocus = true
                     focused
                 },
@@ -298,221 +385,239 @@ fun HomeScreen(
             LaunchedEffect(focusRestoreKey) {
                 if (focusRestoreKey > 0) {
                     primaryFocusRequester.requestFocusWithRetry(
-                        isTargetFocused = {
-                            if (initialTargetKey == "hero") playButtonHasFocus else homeContentHasFocus
-                        },
+                        isTargetFocused = { homeContentHasFocus },
                     )
-                }
-            }
-            // Keep Hero 100% framed at (0, 0) whenever any control inside the Hero receives focus
-            LaunchedEffect(
-                heroHasFocus,
-                heroFocusTick,
-                listState.firstVisibleItemIndex,
-                listState.firstVisibleItemScrollOffset,
-            ) {
-                if (heroHasFocus && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
-                    listState.animateScrollToItem(0, 0)
                 }
             }
 
             val verticalBringIntoViewSpec = rememberTvVerticalPaddedBringIntoViewSpec(
-                topClearance = 62.dp,
-                bottomClearance = 36.dp,
-                suppressScroll = { heroHasFocus },
+                topClearance = 8.dp,
+                bottomClearance = 22.dp,
             )
             val railPivotSpec = rememberNetflixPivotBringIntoViewSpec(pivotOffset = RAIL_START_PADDING)
 
-            CompositionLocalProvider(LocalBringIntoViewSpec provides verticalBringIntoViewSpec) {
-                LazyColumn(
-                    state = listState,
-                    modifier = modifier
-                        .fillMaxSize()
-                        .onFocusChanged { fs ->
-                            homeContentHasFocus = fs.hasFocus
-                            if (!fs.hasFocus) {
-                                focusedRailTarget = null
+            val activeHero = displayedHero ?: defaultHeroPresentation
+
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(TvColors.bg)
+                    .onPreviewKeyEvent { keyEvent ->
+                        // Allow Menu / M / Info key to toggle Hero trailer audio mute while playing
+                        val isMuteToggleKey = keyEvent.key == Key.Menu ||
+                            keyEvent.key == Key.M ||
+                            keyEvent.key == Key.Info
+                        if (isMuteToggleKey &&
+                            activeHero != null &&
+                            trailerController.isPlayingFor(activeHero.slotKey)
+                        ) {
+                            if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
+                                trailerController.toggleMute()
                             }
-                        },
-                    contentPadding = PaddingValues(
-                        top = if (heroSlides.isNotEmpty()) 0.dp else 64.dp,
-                        bottom = 44.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    // Cinematic Full-Bleed Hero Carousel
-                    if (heroSlides.isNotEmpty()) {
-                        item(key = "hero_carousel") {
-                            HomeHeroCarousel(
-                                slides = heroSlides,
-                                trailerController = trailerController,
-                                paused = !isHeroVisibleAtTop || isNavigatingRails,
-                                playButtonFocusRequester = if (initialTargetKey == "hero") primaryFocusRequester else null,
-                                topBarFocusRequester = topBarFocusRequester,
-                                onActiveSlideChanged = { slide -> activeHeroSlideItem = slide.item },
-                                onHeroFocusChanged = { focused ->
-                                    heroHasFocus = focused
-                                    if (focused) focusedRailTarget = null
-                                },
-                                onPlayButtonFocusChanged = { playButtonHasFocus = it },
-                                onHeroControlFocused = { heroFocusTick++ },
-                                onPlaySlide = { slide ->
-                                    trailerController.stop()
-                                    onPlayItemDirect(slide.item)
-                                },
-                                onOpenSlideDetails = { slide ->
-                                    trailerController.stop()
-                                    onOpenItem(slide.item)
-                                },
-                            )
+                            true
+                        } else {
+                            false
                         }
-                    }
+                    },
+            ) {
+                // ---------------------------------------------------------------- Pinned Netflix TV Hero Stage
+                if (activeHero != null) {
+                    NetflixHeroStage(
+                        presentation = activeHero,
+                        trailerController = trailerController,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(HERO_STAGE_HEIGHT),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(62.dp),
+                    )
+                }
 
-                    // Active SyncPlay status or Open Groups quick-join banner
-                    if (syncPlayState.joined || syncPlayState.openGroups.isNotEmpty()) {
-                        item(key = "syncplay_banner") {
-                            HomeSyncPlayBanner(
-                                syncPlayState = syncPlayState,
-                                onOpenSyncPlayPanel = {
-                                    trailerController.stop()
-                                    onOpenSyncPlayPanel()
-                                },
-                                onJoinGroup = { gid ->
-                                    trailerController.stop()
-                                    onJoinGroup(gid)
-                                },
-                                primaryFocusRequester = if (initialTargetKey == "syncplay") primaryFocusRequester else null,
-                                modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
-                            )
-                        }
-                    }
+                // ---------------------------------------------------------------- Smooth Lower Shelf Viewport
+                CompositionLocalProvider(LocalBringIntoViewSpec provides verticalBringIntoViewSpec) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .onFocusChanged { fs ->
+                                homeContentHasFocus = fs.hasFocus
+                            },
+                        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        // Active SyncPlay status or Open Groups quick-join banner (full-width & 100% D-pad reachable)
+                        if (hasSyncPlayBanner) {
+                            item(key = "syncplay_banner", contentType = "syncplay_banner") {
+                                val isTopEntry = topEntrySection == HomeSectionKey.SYNCPLAY
+                                val isInitial = initialFocusSection == HomeSectionKey.SYNCPLAY
+                                val isBottom = bottomSection == HomeSectionKey.SYNCPLAY
 
-                    // Continue Watching — Netflix leading-edge pivot + widening focus preview + 5s trailer
-                    if (state.feed.continueWatching.isNotEmpty()) {
-                        item(key = "continue_watching") {
-                            NetflixMediaRail(
-                                title = "Continue Watching",
-                                trailing = "Select to resume",
-                                rowKeyPrefix = "cw",
-                                items = state.feed.continueWatching,
-                                preferPosterWhenCompact = false,
-                                pivotSpec = railPivotSpec,
-                                trailerController = trailerController,
-                                firstItemFocusRequester = if (initialTargetKey == "cw") primaryFocusRequester else null,
-                                onItemFocused = { slotKey, item ->
-                                    focusedRailTarget = TrailerFocusTarget(slotKey, item)
-                                },
-                                onItemUnfocused = { slotKey ->
-                                    if (focusedRailTarget?.slotKey == slotKey) {
-                                        focusedRailTarget = null
-                                    }
-                                },
-                                onItemClick = { item ->
-                                    trailerController.stop()
-                                    onPlayItemDirect(item)
-                                },
-                            )
-                        }
-                    }
-
-                    // Next Up — Netflix leading-edge pivot + widening focus preview + 5s trailer
-                    if (state.feed.nextUp.isNotEmpty()) {
-                        item(key = "next_up") {
-                            NetflixMediaRail(
-                                title = "Next Up",
-                                rowKeyPrefix = "nu",
-                                items = state.feed.nextUp,
-                                preferPosterWhenCompact = false,
-                                pivotSpec = railPivotSpec,
-                                trailerController = trailerController,
-                                firstItemFocusRequester = if (initialTargetKey == "nu") primaryFocusRequester else null,
-                                onItemFocused = { slotKey, item ->
-                                    focusedRailTarget = TrailerFocusTarget(slotKey, item)
-                                },
-                                onItemUnfocused = { slotKey ->
-                                    if (focusedRailTarget?.slotKey == slotKey) {
-                                        focusedRailTarget = null
-                                    }
-                                },
-                                onItemClick = { item ->
-                                    trailerController.stop()
-                                    onPlayItemDirect(item)
-                                },
-                            )
-                        }
-                    }
-
-                    // Recently Added — Netflix leading-edge pivot + widening focus preview + 5s trailer
-                    if (state.feed.recentlyAdded.isNotEmpty()) {
-                        item(key = "recently_added") {
-                            NetflixMediaRail(
-                                title = "Recently Added",
-                                rowKeyPrefix = "ra",
-                                items = state.feed.recentlyAdded,
-                                preferPosterWhenCompact = true,
-                                pivotSpec = railPivotSpec,
-                                trailerController = trailerController,
-                                firstItemFocusRequester = if (initialTargetKey == "ra") primaryFocusRequester else null,
-                                onItemFocused = { slotKey, item ->
-                                    focusedRailTarget = TrailerFocusTarget(slotKey, item)
-                                },
-                                onItemUnfocused = { slotKey ->
-                                    if (focusedRailTarget?.slotKey == slotKey) {
-                                        focusedRailTarget = null
-                                    }
-                                },
-                                onItemClick = { item ->
-                                    trailerController.stop()
-                                    onOpenItem(item)
-                                },
-                            )
-                        }
-                    }
-
-                    // Libraries quick row (with leading-edge pivot)
-                    if (state.feed.libraries.isNotEmpty()) {
-                        item(key = "libraries") {
-                            val libRowState = rememberLazyListState()
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .wrapContentHeight(),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                TvSectionHeader(
-                                    title = "Libraries",
-                                    modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
-                                )
-                                CompositionLocalProvider(LocalBringIntoViewSpec provides railPivotSpec) {
-                                    LazyRow(
-                                        state = libRowState,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .wrapContentHeight(),
-                                        contentPadding = PaddingValues(
-                                            start = RAIL_START_PADDING,
-                                            end = RAIL_TRAILING_PIVOT_PADDING,
-                                            top = 6.dp,
-                                            bottom = 10.dp,
-                                        ),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    ) {
-                                        itemsIndexed(state.feed.libraries, key = { _, it -> "lib_${it.id}" }) { idx, lib ->
-                                            LibraryTile(
-                                                library = lib,
-                                                onClick = {
-                                                    trailerController.stop()
-                                                    onOpenLibrary(lib)
-                                                },
-                                                focusRequester = if (initialTargetKey == "lib" && idx == 0) {
-                                                    primaryFocusRequester
-                                                } else {
-                                                    null
-                                                },
-                                            )
-                                        }
+                                if (isTopEntry) {
+                                    DisposableEffect("top_entry_syncplay") {
+                                        onTopEntryAttachedChanged(true)
+                                        onDispose { onTopEntryAttachedChanged(false) }
                                     }
                                 }
+
+                                HomeSyncPlayBanner(
+                                    syncPlayState = syncPlayState,
+                                    onOpenSyncPlayPanel = {
+                                        trailerController.release()
+                                        onOpenSyncPlayPanel()
+                                    },
+                                    onJoinGroup = { gid ->
+                                        trailerController.release()
+                                        onJoinGroup(gid)
+                                    },
+                                    primaryFocusRequester = if (isInitial) primaryFocusRequester else null,
+                                    topEntryFocusRequester = if (isTopEntry) topEntryFocusRequester else null,
+                                    upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
+                                    isBottomSection = isBottom,
+                                    modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
+                                )
+                            }
+                        }
+
+                        // Continue Watching — 16:9 cinema cards with progress bar, S1 E4 · Title, 1-click resume
+                        if (state.feed.continueWatching.isNotEmpty()) {
+                            item(key = "continue_watching", contentType = "media_rail") {
+                                val isTopEntry = topEntrySection == HomeSectionKey.CONTINUE_WATCHING
+                                val isInitial = initialFocusSection == HomeSectionKey.CONTINUE_WATCHING
+                                val isBottom = bottomSection == HomeSectionKey.CONTINUE_WATCHING
+
+                                if (isTopEntry) {
+                                    DisposableEffect("top_entry_cw") {
+                                        onTopEntryAttachedChanged(true)
+                                        onDispose { onTopEntryAttachedChanged(false) }
+                                    }
+                                }
+
+                                NetflixMediaRail(
+                                    title = "Continue Watching",
+                                    trailing = "Select to resume",
+                                    rowKeyPrefix = "cw",
+                                    heroBadgeLabel = "Continue Watching",
+                                    items = state.feed.continueWatching,
+                                    preferPosterWhenCompact = false,
+                                    pivotSpec = railPivotSpec,
+                                    firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
+                                    firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
+                                    upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
+                                    isBottomSection = isBottom,
+                                    onItemFocused = { presentation ->
+                                        rawFocusedHero = presentation
+                                    },
+                                    onItemClick = { item ->
+                                        trailerController.release()
+                                        onPlayItemDirect(item)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Next Up — 16:9 cinema cards with S1 E4 · Title and 1-click resume
+                        if (state.feed.nextUp.isNotEmpty()) {
+                            item(key = "next_up", contentType = "media_rail") {
+                                val isTopEntry = topEntrySection == HomeSectionKey.NEXT_UP
+                                val isInitial = initialFocusSection == HomeSectionKey.NEXT_UP
+                                val isBottom = bottomSection == HomeSectionKey.NEXT_UP
+
+                                if (isTopEntry) {
+                                    DisposableEffect("top_entry_nu") {
+                                        onTopEntryAttachedChanged(true)
+                                        onDispose { onTopEntryAttachedChanged(false) }
+                                    }
+                                }
+
+                                NetflixMediaRail(
+                                    title = "Next Up",
+                                    rowKeyPrefix = "nu",
+                                    heroBadgeLabel = "Next Up",
+                                    items = state.feed.nextUp,
+                                    preferPosterWhenCompact = false,
+                                    pivotSpec = railPivotSpec,
+                                    firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
+                                    firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
+                                    upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
+                                    isBottomSection = isBottom,
+                                    onItemFocused = { presentation ->
+                                        rawFocusedHero = presentation
+                                    },
+                                    onItemClick = { item ->
+                                        trailerController.release()
+                                        onPlayItemDirect(item)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Recently Added — crisp 2:3 movie/series posters, GPU-only scale focus
+                        if (state.feed.recentlyAdded.isNotEmpty()) {
+                            item(key = "recently_added", contentType = "media_rail") {
+                                val isTopEntry = topEntrySection == HomeSectionKey.RECENTLY_ADDED
+                                val isInitial = initialFocusSection == HomeSectionKey.RECENTLY_ADDED
+                                val isBottom = bottomSection == HomeSectionKey.RECENTLY_ADDED
+
+                                if (isTopEntry) {
+                                    DisposableEffect("top_entry_ra") {
+                                        onTopEntryAttachedChanged(true)
+                                        onDispose { onTopEntryAttachedChanged(false) }
+                                    }
+                                }
+
+                                NetflixMediaRail(
+                                    title = "Recently Added",
+                                    rowKeyPrefix = "ra",
+                                    heroBadgeLabel = "Recently Added",
+                                    items = state.feed.recentlyAdded,
+                                    preferPosterWhenCompact = true,
+                                    pivotSpec = railPivotSpec,
+                                    firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
+                                    firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
+                                    upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
+                                    isBottomSection = isBottom,
+                                    onItemFocused = { presentation ->
+                                        rawFocusedHero = presentation
+                                    },
+                                    onItemClick = { item ->
+                                        trailerController.release()
+                                        onOpenItem(item)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Libraries quick row — clamped edges so scrolling past the last option never jumps to Home
+                        if (state.feed.libraries.isNotEmpty()) {
+                            item(key = "libraries", contentType = "libraries_rail") {
+                                val isTopEntry = topEntrySection == HomeSectionKey.LIBRARIES
+                                val isInitial = initialFocusSection == HomeSectionKey.LIBRARIES
+                                val isBottom = bottomSection == HomeSectionKey.LIBRARIES
+
+                                if (isTopEntry) {
+                                    DisposableEffect("top_entry_lib") {
+                                        onTopEntryAttachedChanged(true)
+                                        onDispose { onTopEntryAttachedChanged(false) }
+                                    }
+                                }
+
+                                LibrariesQuickRail(
+                                    libraries = state.feed.libraries,
+                                    pivotSpec = railPivotSpec,
+                                    firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
+                                    firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
+                                    upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
+                                    isBottomSection = isBottom,
+                                    onOpenLibrary = { lib ->
+                                        trailerController.release()
+                                        onOpenLibrary(lib)
+                                    },
+                                )
                             }
                         }
                     }
@@ -522,37 +627,290 @@ fun HomeScreen(
     }
 }
 
+@Composable
+private fun NetflixHeroStage(
+    presentation: FocusedHeroPresentation,
+    trailerController: TrailerPreviewController,
+    modifier: Modifier = Modifier,
+) {
+    val item = presentation.item
+    val backdropUrl = remember(item.id, item.backdropUrl, item.thumbUrl, item.posterUrl) {
+        item.backdropUrl ?: item.thumbUrl ?: item.posterUrl
+    }
+    val primaryTitle = remember(item.id, item.name, item.seriesName, item.isEpisode) {
+        if (item.isEpisode && !item.seriesName.isNullOrBlank()) {
+            item.seriesName
+        } else {
+            item.name
+        }
+    }
+    val subtitle = remember(
+        item.id,
+        item.isEpisode,
+        item.parentIndexNumber,
+        item.indexNumber,
+        item.name,
+        item.tagline,
+    ) {
+        if (item.isEpisode) {
+            Formatters.formatCompactEpisodeLabel(
+                season = item.parentIndexNumber,
+                episode = item.indexNumber,
+                episodeTitle = item.name,
+            ).takeIf { it.isNotEmpty() }
+        } else {
+            item.tagline
+        }
+    }
+    val techBadges = remember(item.id, item.streams, item.width, item.height, item.videoCodec, item.audioCodec) {
+        buildHeroTechBadgePills(item)
+    }
+    val basicMetaLine = remember(item.id, item.productionYear, item.runtimeTicks) {
+        listOfNotNull(
+            item.productionYear?.toString(),
+            Formatters.formatRuntimeShort(item.runtimeTicks).takeIf { it.isNotEmpty() },
+        ).joinToString(" · ")
+    }
+    val genresLine = remember(item.id, item.genres) {
+        item.genres.take(3).joinToString(" · ")
+    }
+
+    val posMs = if (item.played) 0L else Formatters.ticksToMs(item.playbackPositionTicks)
+    val durMs = Formatters.ticksToMs(item.runtimeTicks)
+    val resumeFraction = if (item.played) 0f else Formatters.playedFraction(item.playbackPositionTicks, item.runtimeTicks)
+    val remainingMinutes = if (posMs > 0L && durMs > posMs) {
+        ((durMs - posMs) / 60_000L).coerceAtLeast(1L)
+    } else {
+        null
+    }
+
+    val isTrailerPlaying = trailerController.isPlayingFor(presentation.slotKey)
+    val isClipFallback = trailerController.activeStream?.isClipFallback == true
+
+    Box(
+        modifier = modifier.background(TvColors.bg),
+    ) {
+        // Single lean AsyncImage (no stacked Compose Crossfade + Coil crossfade; RGB_565 decoded)
+        if (!backdropUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = backdropUrl,
+                contentDescription = primaryTitle,
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // 3.5-second hover auto-playing trailer / preview clip behind the Hero scrim
+        TrailerPreviewSurface(
+            controller = trailerController,
+            slotKey = presentation.slotKey,
+            showBadge = false,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // Single-pass cached readability scrim fading seamlessly into true black
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .heroStageScrim(includeTopVignette = false),
+        )
+
+        // Left-aligned Netflix TV Hero metadata (clears floating Top Navigation Bar)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(start = RAIL_START_PADDING, end = 40.dp, top = 54.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            var logoFailed by remember(item.id, item.logoUrl) { mutableStateOf(false) }
+
+            // Eyebrow section badge + episode label or tagline
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = presentation.badgeLabel.uppercase(Locale.US),
+                    color = TvColors.accent,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.1.sp,
+                    maxLines = 1,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = "·",
+                        color = TvColors.textFaint,
+                        fontSize = 11.sp,
+                    )
+                    Text(
+                        text = subtitle,
+                        color = TvColors.textDim,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 420.dp),
+                    )
+                }
+            }
+
+            // Official Jellyfin ClearLogo or crisp bold typography
+            if (!item.logoUrl.isNullOrBlank() && !logoFailed) {
+                AsyncImage(
+                    model = item.logoUrl,
+                    contentDescription = primaryTitle,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.CenterStart,
+                    onError = { logoFailed = true },
+                    modifier = Modifier
+                        .heightIn(max = 46.dp)
+                        .widthIn(max = 320.dp),
+                )
+            } else {
+                Text(
+                    text = primaryTitle,
+                    color = TvColors.text,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 30.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 560.dp),
+                )
+            }
+
+            // Year · Runtime · Rating · 4K/HDR/5.1 Tech Badges · Genres
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.widthIn(max = 620.dp),
+            ) {
+                if (basicMetaLine.isNotEmpty()) {
+                    Text(
+                        text = basicMetaLine,
+                        color = TvColors.textDim,
+                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                        maxLines = 1,
+                    )
+                }
+                item.officialRating?.let { rating ->
+                    HeroMetaPill(text = rating)
+                }
+                item.communityRating?.takeIf { it > 0.0 }?.let { rating ->
+                    HeroMetaPill(
+                        text = String.format(Locale.US, "★ %.1f", rating),
+                        textColor = TvColors.warn,
+                        borderColor = TvColors.warn.copy(alpha = 0.45f),
+                        bgColor = TvColors.warnSoft,
+                    )
+                }
+                techBadges.forEach { badge ->
+                    HeroMetaPill(
+                        text = badge,
+                        textColor = TvColors.text,
+                        borderColor = TvColors.text.copy(alpha = 0.25f),
+                        bgColor = Color(0x991C1C1C),
+                    )
+                }
+                if (genresLine.isNotEmpty()) {
+                    Text(
+                        text = genresLine,
+                        color = TvColors.textDim,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // Concise 2–3 line synopsis
+            if (!item.overview.isNullOrBlank()) {
+                Text(
+                    text = item.overview,
+                    color = TvColors.text.copy(alpha = 0.84f),
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    maxLines = if (resumeFraction > 0.01f) 2 else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 540.dp),
+                )
+            }
+
+            // Clear resume progress bar for in-progress titles
+            if (resumeFraction > 0.01f) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .widthIn(max = 300.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(TvColors.meterTrack),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(resumeFraction)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(TvColors.accent),
+                        )
+                    }
+                    remainingMinutes?.let { rem ->
+                        Text(
+                            text = "${rem}m left",
+                            color = TvColors.textDim,
+                            style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Netflix-style subtle mute/unmute indicator badge over the Hero stage
+        TrailerAudioStatusBadge(
+            visible = isTrailerPlaying,
+            isMuted = trailerController.isMuted,
+            isClipFallback = isClipFallback,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 40.dp, bottom = 14.dp),
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NetflixMediaRail(
     title: String,
     rowKeyPrefix: String,
+    heroBadgeLabel: String,
     items: List<MediaItem>,
     preferPosterWhenCompact: Boolean,
     pivotSpec: androidx.compose.foundation.gestures.BringIntoViewSpec,
-    trailerController: TrailerPreviewController,
-    firstItemFocusRequester: FocusRequester?,
-    onItemFocused: (slotKey: String, item: MediaItem) -> Unit,
-    onItemUnfocused: (slotKey: String) -> Unit,
+    firstItemPrimaryRequester: FocusRequester?,
+    firstItemTopEntryRequester: FocusRequester?,
+    upFocusRequester: FocusRequester?,
+    isBottomSection: Boolean,
+    onItemFocused: (FocusedHeroPresentation) -> Unit,
     onItemClick: (MediaItem) -> Unit,
     trailing: String? = null,
 ) {
     val rowState = rememberLazyListState()
-    var focusedIndex by remember(items.size) { mutableIntStateOf(-1) }
-
-    // Keep the focused card anchored squarely at the leading 40dp pivot even while the
-    // previous card to its left shrinks smoothly back to compact width.
-    LaunchedEffect(focusedIndex) {
-        if (focusedIndex in items.indices) {
-            rowState.animateScrollToItem(index = focusedIndex, scrollOffset = 0)
-        }
-    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .wrapContentHeight(),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         TvSectionHeader(
             title = title,
@@ -568,36 +926,60 @@ private fun NetflixMediaRail(
                 contentPadding = PaddingValues(
                     start = RAIL_START_PADDING,
                     end = RAIL_TRAILING_PIVOT_PADDING,
-                    top = 8.dp,
-                    bottom = 12.dp,
+                    top = 6.dp,
+                    bottom = 10.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                itemsIndexed(items, key = { _, it -> "${rowKeyPrefix}_${it.id}" }) { idx, item ->
+                itemsIndexed(
+                    items = items,
+                    key = { _, it -> "${rowKeyPrefix}_${it.id}" },
+                    contentType = { _, _ -> if (preferPosterWhenCompact) "poster_card" else "landscape_card" },
+                ) { idx, item ->
                     val slotKey = "${rowKeyPrefix}_${item.id}"
-                    val isTrailerPlaying = trailerController.isPlayingFor(slotKey)
+                    val extraTopEntryMod = if (idx == 0 &&
+                        firstItemTopEntryRequester != null &&
+                        firstItemTopEntryRequester !== firstItemPrimaryRequester
+                    ) {
+                        Modifier.focusRequester(firstItemTopEntryRequester)
+                    } else {
+                        Modifier
+                    }
+                    val upMod = if (upFocusRequester != null) {
+                        Modifier.focusProperties { up = upFocusRequester }
+                    } else {
+                        Modifier
+                    }
+
                     TvNetflixRailCard(
                         item = item,
                         onClick = { onItemClick(item) },
-                        focusRequester = if (idx == 0) firstItemFocusRequester else null,
+                        focusRequester = if (idx == 0) {
+                            firstItemPrimaryRequester ?: firstItemTopEntryRequester
+                        } else {
+                            null
+                        },
                         preferPosterWhenCompact = preferPosterWhenCompact,
-                        isTrailerPlaying = isTrailerPlaying,
                         onFocusedChanged = { focused ->
                             if (focused) {
-                                focusedIndex = idx
-                                onItemFocused(slotKey, item)
-                            } else {
-                                onItemUnfocused(slotKey)
+                                onItemFocused(
+                                    FocusedHeroPresentation(
+                                        slotKey = slotKey,
+                                        item = item,
+                                        badgeLabel = heroBadgeLabel,
+                                    ),
+                                )
                             }
                         },
-                        trailerOverlay = {
-                            TrailerPreviewSurface(
-                                controller = trailerController,
-                                slotKey = slotKey,
-                                showBadge = true,
-                            )
-                        },
+                        modifier = Modifier
+                            .then(extraTopEntryMod)
+                            .then(upMod)
+                            .railFocusBoundary(
+                                index = idx,
+                                itemCount = items.size,
+                                isBottomSection = isBottomSection,
+                            ),
                     )
                 }
             }
@@ -605,430 +987,78 @@ private fun NetflixMediaRail(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeHeroCarousel(
-    slides: List<HeroSlide>,
-    trailerController: TrailerPreviewController,
-    paused: Boolean,
-    playButtonFocusRequester: FocusRequester?,
-    topBarFocusRequester: FocusRequester?,
-    onActiveSlideChanged: (HeroSlide) -> Unit,
-    onHeroFocusChanged: (Boolean) -> Unit,
-    onPlayButtonFocusChanged: (Boolean) -> Unit,
-    onHeroControlFocused: () -> Unit,
-    onPlaySlide: (HeroSlide) -> Unit,
-    onOpenSlideDetails: (HeroSlide) -> Unit,
-    modifier: Modifier = Modifier,
+private fun LibrariesQuickRail(
+    libraries: List<LibraryView>,
+    pivotSpec: androidx.compose.foundation.gestures.BringIntoViewSpec,
+    firstItemPrimaryRequester: FocusRequester?,
+    firstItemTopEntryRequester: FocusRequester?,
+    upFocusRequester: FocusRequester?,
+    isBottomSection: Boolean,
+    onOpenLibrary: (LibraryView) -> Unit,
 ) {
-    var activeIndex by remember(slides) { mutableIntStateOf(0) }
-    var interactionTick by remember { mutableIntStateOf(0) }
-    var hasSeenInitialFocus by remember { mutableStateOf(false) }
-    var needsCooldown by remember { mutableStateOf(false) }
-    val safeIndex = activeIndex.coerceIn(0, (slides.size - 1).coerceAtLeast(0))
-    val activeSlide = slides[safeIndex]
-    val heroSlotKey = "hero_${activeSlide.item.id}"
-    val isHeroTrailerActive = trailerController.isPreparingOrPlayingFor(heroSlotKey)
-    val progress = remember { Animatable(0f) }
-
-    LaunchedEffect(activeSlide.id) {
-        onActiveSlideChanged(activeSlide)
-    }
-
-    LaunchedEffect(safeIndex, slides.size, paused, isHeroTrailerActive, interactionTick) {
-        if (slides.size <= 1) {
-            progress.snapTo(1f)
-            return@LaunchedEffect
-        }
-        if (paused || isHeroTrailerActive) {
-            return@LaunchedEffect
-        }
-        progress.snapTo(0f)
-        if (needsCooldown) {
-            needsCooldown = false
-            delay(HERO_INTERACTION_COOLDOWN_MS)
-        }
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(
-                durationMillis = HERO_AUTO_ADVANCE_MS,
-                easing = LinearEasing,
-            ),
-        )
-        activeIndex = (safeIndex + 1) % slides.size
-    }
-
-    val recordUserInteraction: () -> Unit = {
-        needsCooldown = true
-        interactionTick++
-    }
-
-    val onButtonFocused: () -> Unit = {
-        if (hasSeenInitialFocus) {
-            recordUserInteraction()
-        } else {
-            hasSeenInitialFocus = true
-        }
-    }
-
-    val goPrevSlide: () -> Unit = {
-        if (slides.size > 1) {
-            activeIndex = if (safeIndex == 0) slides.lastIndex else safeIndex - 1
-            recordUserInteraction()
-        }
-    }
-    val goNextSlide: () -> Unit = {
-        if (slides.size > 1) {
-            activeIndex = (safeIndex + 1) % slides.size
-            recordUserInteraction()
-        }
-    }
-
-    Box(
-        modifier = modifier
+    val libRowState = rememberLazyListState()
+    Column(
+        modifier = Modifier
             .fillMaxWidth()
-            .height(306.dp)
-            .background(TvColors.bg)
-            .onFocusChanged { onHeroFocusChanged(it.hasFocus) },
+            .wrapContentHeight(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Crossfading full-bleed backdrop art
-        Crossfade(
-            targetState = activeSlide,
-            animationSpec = tween(durationMillis = 600),
-            label = "heroBackdrop",
-            modifier = Modifier.fillMaxSize(),
-        ) { slide ->
-            AsyncImage(
-                model = slide.backdropUrl,
-                contentDescription = slide.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // 5-second hover inline trailer preview right in the Hero backdrop
-        TrailerPreviewSurface(
-            controller = trailerController,
-            slotKey = heroSlotKey,
-            showBadge = false,
-            modifier = Modifier.fillMaxSize(),
+        TvSectionHeader(
+            title = "Libraries",
+            modifier = Modifier.padding(horizontal = RAIL_START_PADDING),
         )
-
-        // Left-side dark readability scrim
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.horizontalGradient(
-                        0.0f to TvColors.bg.copy(alpha = 0.94f),
-                        0.42f to TvColors.bg.copy(alpha = 0.72f),
-                        0.72f to TvColors.bg.copy(alpha = 0.28f),
-                        1.0f to TvColors.bg.copy(alpha = 0.35f),
-                    ),
+        CompositionLocalProvider(LocalBringIntoViewSpec provides pivotSpec) {
+            LazyRow(
+                state = libRowState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight(),
+                contentPadding = PaddingValues(
+                    start = RAIL_START_PADDING,
+                    end = RAIL_TRAILING_PIVOT_PADDING,
+                    top = 6.dp,
+                    bottom = 10.dp,
                 ),
-        )
-
-        // Bottom dark readability scrim melting cleanly into #000000 canvas
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color.Transparent,
-                        0.62f to TvColors.bg.copy(alpha = 0.74f),
-                        1.0f to TvColors.bg,
-                    ),
-                ),
-        )
-
-        // Foreground content column (top padding clears the centered floating Top Bar)
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 40.dp, end = 40.dp, top = 56.dp, bottom = 14.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            // Animated slide metadata & typography (kept separate from action row so focus never drops)
-            AnimatedContent(
-                targetState = activeSlide,
-                transitionSpec = {
-                    fadeIn(animationSpec = tween(360)) togetherWith fadeOut(animationSpec = tween(220))
-                },
-                label = "heroContent",
-                modifier = Modifier.weight(1f),
-            ) { slide ->
-                var logoFailed by remember(slide.id, slide.logoUrl) { mutableStateOf(false) }
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 580.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    // Compact restrained uppercase eyebrow label + optional episode/tagline subtitle
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = if (trailerController.isPlayingFor(heroSlotKey)) {
-                                "${slide.badgeLabel.uppercase(Locale.US)}  ·  TRAILER"
-                            } else {
-                                slide.badgeLabel.uppercase(Locale.US)
-                            },
-                            color = TvColors.accent,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.1.sp,
-                            maxLines = 1,
-                        )
-                        slide.subtitle?.let { sub ->
-                            Text(
-                                text = "·",
-                                color = TvColors.textFaint,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = sub,
-                                color = TvColors.textDim,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    // Official ClearLogo title art (fallback to bold crisp headline)
-                    if (!slide.logoUrl.isNullOrBlank() && !logoFailed) {
-                        AsyncImage(
-                            model = slide.logoUrl,
-                            contentDescription = slide.title,
-                            contentScale = ContentScale.Fit,
-                            alignment = Alignment.CenterStart,
-                            onError = { logoFailed = true },
-                            modifier = Modifier
-                                .heightIn(max = 48.dp)
-                                .widthIn(max = 320.dp),
-                        )
-                    } else {
-                        Text(
-                            text = slide.title,
-                            color = TvColors.text,
-                            fontSize = 27.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 32.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 560.dp),
-                        )
-                    }
-
-                    // Concise metadata pills row
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val basicMeta = buildList {
-                            slide.productionYear?.let { add(it.toString()) }
-                            Formatters.formatRuntimeShort(slide.runtimeTicks)
-                                .takeIf { it.isNotEmpty() }?.let { add(it) }
-                        }
-                        if (basicMeta.isNotEmpty()) {
-                            Text(
-                                text = basicMeta.joinToString(" · "),
-                                color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                            )
-                        }
-                        slide.officialRating?.let { rating ->
-                            HeroMetaPill(text = rating)
-                        }
-                        slide.communityRating?.takeIf { it > 0.0 }?.let { rating ->
-                            HeroMetaPill(
-                                text = String.format(Locale.US, "★ %.1f", rating),
-                                textColor = TvColors.warn,
-                                borderColor = TvColors.warn.copy(alpha = 0.45f),
-                                bgColor = TvColors.warnSoft,
-                            )
-                        }
-                        if (slide.genres.isNotEmpty()) {
-                            Text(
-                                text = slide.genres.joinToString(" · "),
-                                color = TvColors.textDim,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    // 2-line overview
-                    if (!slide.overview.isNullOrBlank()) {
-                        Text(
-                            text = slide.overview,
-                            color = TvColors.text.copy(alpha = 0.82f),
-                            fontSize = 12.5.sp,
-                            lineHeight = 17.5.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 540.dp),
-                        )
-                    }
-
-                    // Subtle resume progress indicator if partially watched
-                    if (slide.resumeFraction > 0.01f) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.widthIn(max = 280.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(TvColors.meterTrack),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(slide.resumeFraction)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(TvColors.accent),
-                                )
-                            }
-                            slide.remainingMinutes?.let { rem ->
-                                Text(
-                                    text = "${rem}m left",
-                                    color = TvColors.textDim,
-                                    style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Stable Action Row (Netflix-style D-pad Left on Play -> prev slide, Right on Details -> next slide)
-            val playLabel = when {
-                activeSlide.resumePositionMs > 0L && activeSlide.item.isPlayable ->
-                    "Resume (${Formatters.formatDurationMs(activeSlide.resumePositionMs)})"
-                else -> "Play"
-            }
-            val upFocusModifier = if (topBarFocusRequester != null) {
-                Modifier.focusProperties { up = topBarFocusRequester }
-            } else {
-                Modifier
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    TvButton(
-                        label = playLabel,
-                        onClick = { onPlaySlide(activeSlide) },
-                        variant = TvButtonVariant.Primary,
-                        icon = Icons.Rounded.PlayArrow,
-                        compact = true,
-                        modifier = Modifier
-                            .then(
-                                if (playButtonFocusRequester != null) {
-                                    Modifier.focusRequester(playButtonFocusRequester)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .then(upFocusModifier)
-                            .onPreviewKeyEvent { keyEvent ->
-                                if (slides.size > 1 && keyEvent.key == Key.DirectionLeft) {
-                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
-                                        goPrevSlide()
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            .onFocusChanged {
-                                onPlayButtonFocusChanged(it.isFocused)
-                                if (it.isFocused) {
-                                    onButtonFocused()
-                                    onHeroControlFocused()
-                                }
-                            },
-                    )
-                    TvButton(
-                        label = "Details",
-                        onClick = { onOpenSlideDetails(activeSlide) },
-                        variant = TvButtonVariant.Secondary,
-                        icon = Icons.Rounded.Info,
-                        compact = true,
-                        modifier = Modifier
-                            .then(upFocusModifier)
-                            .onPreviewKeyEvent { keyEvent ->
-                                if (slides.size > 1 && keyEvent.key == Key.DirectionRight) {
-                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.nativeKeyEvent.repeatCount == 0) {
-                                        goNextSlide()
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            .onFocusChanged {
-                                if (it.isFocused) {
-                                    onButtonFocused()
-                                    onHeroControlFocused()
-                                }
-                            },
-                    )
-                }
-
-                // Animated Progress Indicator Pills
-                if (slides.size > 1) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                itemsIndexed(
+                    items = libraries,
+                    key = { _, it -> "lib_${it.id}" },
+                    contentType = { _, _ -> "library_tile" },
+                ) { idx, lib ->
+                    val extraTopEntryMod = if (idx == 0 &&
+                        firstItemTopEntryRequester != null &&
+                        firstItemTopEntryRequester !== firstItemPrimaryRequester
                     ) {
-                        slides.forEachIndexed { idx, _ ->
-                            val isActive = idx == safeIndex
-                            val pillWidth by animateDpAsState(
-                                targetValue = if (isActive) 38.dp else 16.dp,
-                                animationSpec = tween(durationMillis = 280),
-                                label = "heroPillWidth",
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .width(pillWidth)
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(HERO_INACTIVE_PILL_COLOR),
-                            ) {
-                                if (isActive) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                                            .fillMaxHeight()
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(TvColors.accent),
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "${safeIndex + 1}/${slides.size}",
-                            color = TvColors.textFaint,
-                            style = TabularNumStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
-                        )
+                        Modifier.focusRequester(firstItemTopEntryRequester)
+                    } else {
+                        Modifier
                     }
+                    val upMod = if (upFocusRequester != null) {
+                        Modifier.focusProperties { up = upFocusRequester }
+                    } else {
+                        Modifier
+                    }
+
+                    LibraryTile(
+                        library = lib,
+                        onClick = { onOpenLibrary(lib) },
+                        focusRequester = if (idx == 0) {
+                            firstItemPrimaryRequester ?: firstItemTopEntryRequester
+                        } else {
+                            null
+                        },
+                        modifier = Modifier
+                            .then(extraTopEntryMod)
+                            .then(upMod)
+                            .railFocusBoundary(
+                                index = idx,
+                                itemCount = libraries.size,
+                                isBottomSection = isBottomSection,
+                            ),
+                    )
                 }
             }
         }
@@ -1042,12 +1072,11 @@ private fun HeroMetaPill(
     borderColor: Color = TvColors.hairline,
     bgColor: Color = TvColors.surfaceRaised,
 ) {
-    val shape = RoundedCornerShape(5.dp)
     Box(
         modifier = Modifier
-            .clip(shape)
+            .clip(META_PILL_SHAPE)
             .background(bgColor)
-            .border(1.dp, borderColor, shape)
+            .border(1.dp, borderColor, META_PILL_SHAPE)
             .padding(horizontal = 6.dp, vertical = 1.5.dp),
     ) {
         Text(
@@ -1059,131 +1088,257 @@ private fun HeroMetaPill(
     }
 }
 
+/**
+ * Full-width focusable SyncPlay banner so navigating Up from ANY rail card or Down from the
+ * Top Navigation Bar hits "Manage SyncPlay" / "Join Now" 100% deterministically.
+ */
 @Composable
 private fun HomeSyncPlayBanner(
     syncPlayState: SyncPlayUiState,
     onOpenSyncPlayPanel: () -> Unit,
     onJoinGroup: (String) -> Unit,
     primaryFocusRequester: FocusRequester? = null,
+    topEntryFocusRequester: FocusRequester? = null,
+    upFocusRequester: FocusRequester? = null,
+    isBottomSection: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val requesterMod = Modifier
+        .then(if (primaryFocusRequester != null) Modifier.focusRequester(primaryFocusRequester) else Modifier)
+        .then(
+            if (topEntryFocusRequester != null && topEntryFocusRequester !== primaryFocusRequester) {
+                Modifier.focusRequester(topEntryFocusRequester)
+            } else {
+                Modifier
+            },
+        )
+    val upMod = if (upFocusRequester != null) {
+        Modifier.focusProperties { up = upFocusRequester }
+    } else {
+        Modifier
+    }
+
     if (syncPlayState.joined) {
-        Row(
+        var isFocused by remember { mutableStateOf(false) }
+        val scale by animateFloatAsState(
+            targetValue = if (isFocused) 1.012f else 1.0f,
+            animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
+            label = "syncPlayBannerScale",
+        )
+        Surface(
+            onClick = onOpenSyncPlayPanel,
             modifier = modifier
                 .fillMaxWidth()
-                .clip(shape)
-                .background(TvColors.surface)
-                .border(1.dp, TvColors.accent.copy(alpha = 0.45f), shape)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .zIndex(if (isFocused) 1f else 0f)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .then(requesterMod)
+                .then(upMod)
+                .railFocusBoundary(index = 0, itemCount = 1, isBottomSection = isBottomSection)
+                .onFocusChanged { isFocused = it.isFocused },
+            shape = ClickableSurfaceDefaults.shape(shape = BANNER_SHAPE),
+            colors = ClickableSurfaceDefaults.colors(
+                containerColor = TvColors.surface,
+                focusedContainerColor = TvColors.surfaceRaised,
+            ),
+            border = ClickableSurfaceDefaults.border(
+                border = Border(BorderStroke(1.dp, TvColors.accent.copy(alpha = 0.45f)), shape = BANNER_SHAPE),
+                focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = BANNER_SHAPE),
+            ),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         ) {
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(TvColors.accent),
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(TvColors.accent),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = syncPlayState.groupName.orEmpty().ifBlank { "SyncPlay Active" },
-                        color = TvColors.text,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = syncPlayState.groupName.orEmpty().ifBlank { "SyncPlay Active" },
+                            color = TvColors.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        syncPlayState.statusChip?.let { SyncPlayStatusBadge(chip = it) }
+                    }
+                    val members = syncPlayState.participants.joinToString(", ") {
+                        SyncPlayHelpers.formatDisplayName(it)
+                    }
+                    if (members.isNotEmpty()) {
+                        Text(
+                            text = "Watching with: $members",
+                            color = TvColors.textDim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isFocused) TvColors.accent else TvColors.surfaceRaised)
+                        .border(
+                            width = 1.dp,
+                            color = if (isFocused) TvColors.accent else TvColors.hairline,
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Group,
+                        contentDescription = null,
+                        tint = if (isFocused) TvColors.onAccent else TvColors.text,
+                        modifier = Modifier.size(15.dp),
                     )
-                    syncPlayState.statusChip?.let { SyncPlayStatusBadge(chip = it) }
-                }
-                val members = syncPlayState.participants.joinToString(", ") {
-                    SyncPlayHelpers.formatDisplayName(it)
-                }
-                if (members.isNotEmpty()) {
                     Text(
-                        text = "Watching with: $members",
-                        color = TvColors.textDim,
-                        fontSize = 12.sp,
+                        text = "Manage SyncPlay",
+                        color = if (isFocused) TvColors.onAccent else TvColors.text,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            TvButton(
-                label = "Manage SyncPlay",
-                onClick = onOpenSyncPlayPanel,
-                variant = TvButtonVariant.Secondary,
-                icon = Icons.Rounded.Group,
-                compact = true,
-                modifier = if (primaryFocusRequester != null) {
-                    Modifier.focusRequester(primaryFocusRequester)
-                } else {
-                    Modifier
-                },
-            )
         }
     } else {
         val firstGroup = syncPlayState.openGroups.firstOrNull() ?: return
+        val hasMultiple = syncPlayState.openGroups.size > 1
+        var isMainFocused by remember { mutableStateOf(false) }
+        val mainScale by animateFloatAsState(
+            targetValue = if (isMainFocused) 1.012f else 1.0f,
+            animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
+            label = "syncPlayJoinScale",
+        )
+
         Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(TvColors.surface)
-                .border(1.dp, TvColors.hairline, shape)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Group,
-                contentDescription = null,
-                tint = TvColors.accent,
-                modifier = Modifier.size(20.dp),
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Surface(
+                onClick = { if (!syncPlayState.busy) onJoinGroup(firstGroup.groupId) },
+                enabled = !syncPlayState.busy,
+                modifier = Modifier
+                    .weight(1f)
+                    .zIndex(if (isMainFocused) 1f else 0f)
+                    .graphicsLayer {
+                        scaleX = mainScale
+                        scaleY = mainScale
+                    }
+                    .then(requesterMod)
+                    .then(upMod)
+                    .railFocusBoundary(
+                        index = 0,
+                        itemCount = if (hasMultiple) 2 else 1,
+                        isBottomSection = isBottomSection,
+                    )
+                    .onFocusChanged { isMainFocused = it.isFocused },
+                shape = ClickableSurfaceDefaults.shape(shape = BANNER_SHAPE),
+                colors = ClickableSurfaceDefaults.colors(
+                    containerColor = TvColors.surface,
+                    focusedContainerColor = TvColors.surfaceRaised,
+                ),
+                border = ClickableSurfaceDefaults.border(
+                    border = Border(BorderStroke(1.dp, TvColors.hairline), shape = BANNER_SHAPE),
+                    focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = BANNER_SHAPE),
+                ),
+                scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
             ) {
-                Text(
-                    text = "Live SyncPlay: ${firstGroup.groupName}",
-                    color = TvColors.text,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = SyncPlayHelpers.formatGroupSubtitle(firstGroup, syncPlayState.selfUserName),
-                    color = TvColors.textDim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Group,
+                        contentDescription = null,
+                        tint = TvColors.accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Live SyncPlay: ${firstGroup.groupName}",
+                            color = TvColors.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = SyncPlayHelpers.formatGroupSubtitle(firstGroup, syncPlayState.selfUserName),
+                            color = TvColors.textDim,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(TvColors.accent)
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (syncPlayState.busy) {
+                            CircularProgressIndicator(
+                                color = TvColors.onAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = TvColors.onAccent,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                        Text(
+                            text = "Join Now",
+                            color = TvColors.onAccent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
-            TvButton(
-                label = "Join Now",
-                onClick = { onJoinGroup(firstGroup.groupId) },
-                variant = TvButtonVariant.Primary,
-                icon = Icons.Rounded.PlayArrow,
-                busy = syncPlayState.busy,
-                compact = true,
-                modifier = if (primaryFocusRequester != null) {
-                    Modifier.focusRequester(primaryFocusRequester)
-                } else {
-                    Modifier
-                },
-            )
-            if (syncPlayState.openGroups.size > 1) {
+
+            if (hasMultiple) {
                 TvButton(
                     label = "All (${syncPlayState.openGroups.size})",
                     onClick = onOpenSyncPlayPanel,
                     variant = TvButtonVariant.Secondary,
                     compact = true,
+                    modifier = Modifier
+                        .then(upMod)
+                        .railFocusBoundary(index = 1, itemCount = 2, isBottomSection = isBottomSection),
                 )
             }
         }
@@ -1195,20 +1350,32 @@ private fun LibraryTile(
     library: LibraryView,
     onClick: () -> Unit,
     focusRequester: FocusRequester? = null,
+    modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    val icon = when (library.collectionType.lowercase()) {
+    var isFocused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) 1.045f else 1.0f,
+        animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
+        label = "libraryTileScale",
+    )
+    val icon = when (library.collectionType.lowercase(Locale.US)) {
         "movies" -> Icons.Rounded.Movie
         "tvshows" -> Icons.Rounded.Tv
         else -> Icons.Rounded.VideoLibrary
     }
     Surface(
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
+            .zIndex(if (isFocused) 1f else 0f)
             .width(178.dp)
-            .height(64.dp)
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-        shape = ClickableSurfaceDefaults.shape(shape = shape),
+            .height(60.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { isFocused = it.isFocused },
+        shape = ClickableSurfaceDefaults.shape(shape = LIBRARY_TILE_SHAPE),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = TvColors.surface,
             focusedContainerColor = TvColors.surfaceFocused,
@@ -1216,10 +1383,10 @@ private fun LibraryTile(
             focusedContentColor = TvColors.text,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-            focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
+            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = LIBRARY_TILE_SHAPE),
+            focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = LIBRARY_TILE_SHAPE),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
     ) {
         Row(
             modifier = Modifier
@@ -1232,13 +1399,13 @@ private fun LibraryTile(
                 imageVector = icon,
                 contentDescription = null,
                 tint = TvColors.accent,
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(20.dp),
             )
             Text(
                 text = library.name,
                 color = TvColors.text,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

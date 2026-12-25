@@ -1,5 +1,6 @@
 package com.neekhar.jellyfinprojectortv.data.jellyfin
 
+import androidx.compose.runtime.Immutable
 import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -295,6 +296,7 @@ data class JfSessionInfoDto(
 
 // ------------------------------------------------------------------ Domain Models
 
+@Immutable
 data class MediaStreamInfo(
     val index: Int,
     val type: String,
@@ -326,6 +328,7 @@ data class MediaStreamInfo(
         }
 }
 
+@Immutable
 data class PersonCredit(
     val id: String,
     val name: String,
@@ -351,6 +354,7 @@ data class PersonCredit(
             .ifEmpty { "?" }
 }
 
+@Immutable
 data class MediaTechBadges(
     val resolution: String? = null,
     val hdr: String? = null,
@@ -498,6 +502,7 @@ private fun channelsIntToLabel(channels: Int): String? = when (channels) {
     else -> if (channels > 0) "${channels}ch" else null
 }
 
+@Immutable
 data class MediaSourceInfo(
     val id: String,
     val name: String,
@@ -542,12 +547,14 @@ enum class MediaSegmentType(val skipLabel: String, val shortName: String) {
     }
 }
 
+@Immutable
 data class MediaSegment(
     val type: MediaSegmentType,
     val startMs: Long,
     val endMs: Long,
 )
 
+@Immutable
 data class MediaChapter(
     val index: Int,
     val name: String,
@@ -562,6 +569,7 @@ data class TrickplayFrame(
     val tileUrl: String,
 )
 
+@Immutable
 data class TrickplayInfo(
     val itemId: String,
     val mediaSourceId: String,
@@ -810,6 +818,7 @@ object SubtitleReleaseMatcher {
     }
 }
 
+@Immutable
 data class MediaItem(
     val id: String,
     val name: String,
@@ -946,6 +955,7 @@ data class MediaItem(
     }
 }
 
+@Immutable
 data class LibraryView(
     val id: String,
     val name: String,
@@ -959,6 +969,7 @@ enum class PlaybackStateSyncPhase {
     COMMITTED,
 }
 
+@Immutable
 data class PlaybackStateSyncEvent(
     val itemId: String,
     val seriesId: String? = null,
@@ -968,6 +979,7 @@ data class PlaybackStateSyncEvent(
     val updatedAtMonoMs: Long = System.nanoTime() / 1_000_000L,
 )
 
+@Immutable
 data class HomeFeed(
     val continueWatching: List<MediaItem> = emptyList(),
     val nextUp: List<MediaItem> = emptyList(),

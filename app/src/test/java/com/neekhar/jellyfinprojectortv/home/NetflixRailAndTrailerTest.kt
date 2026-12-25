@@ -1,14 +1,38 @@
 package com.neekhar.jellyfinprojectortv.home
 
+import com.neekhar.jellyfinprojectortv.core.storage.StoredSession
+import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.core.ui.calculateNetflixPivotScrollDistance
 import com.neekhar.jellyfinprojectortv.core.ui.calculatePaddedBringIntoViewScrollDistance
 import com.neekhar.jellyfinprojectortv.core.ui.computeNetflixRailCardState
+import com.neekhar.jellyfinprojectortv.core.ui.computeRailFocusBoundary
 import com.neekhar.jellyfinprojectortv.core.ui.computeTopBarVisualMetrics
+import com.neekhar.jellyfinprojectortv.data.jellyfin.HomeFeed
+import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
+import com.neekhar.jellyfinprojectortv.data.jellyfin.LibraryView
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaStreamInfo
+import com.neekhar.jellyfinprojectortv.data.trailer.MEDIA_PREVIEW_CLIP_DURATION_MS
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerCandidate
+import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerSource
 import com.neekhar.jellyfinprojectortv.data.trailer.chooseTrailerCandidate
+import com.neekhar.jellyfinprojectortv.data.trailer.computePreviewClipStartMs
 import com.neekhar.jellyfinprojectortv.data.trailer.extractYouTubeVideoId
 import com.neekhar.jellyfinprojectortv.data.trailer.selectBestInnerTubeStream
+import com.neekhar.jellyfinprojectortv.ui.home.HomeSectionKey
+import com.neekhar.jellyfinprojectortv.ui.home.TRAILER_HOVER_DELAY_MS
+import com.neekhar.jellyfinprojectortv.ui.home.buildHeroTechBadgePills
+import com.neekhar.jellyfinprojectortv.ui.home.canRequestFocusSafely
+import com.neekhar.jellyfinprojectortv.ui.home.computeHomeSectionOrder
+import com.neekhar.jellyfinprojectortv.ui.home.resolveHomeInitialFocusSection
+import com.neekhar.jellyfinprojectortv.ui.home.resolveHomeTopEntrySection
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -22,7 +46,6 @@ class NetflixRailAndTrailerTest {
 
     @Test
     fun `calculateNetflixPivotScrollDistance anchors focused card to leading pivot`() {
-        // Already at 80px leading pivot
         assertEquals(
             0f,
             calculateNetflixPivotScrollDistance(
@@ -34,7 +57,6 @@ class NetflixRailAndTrailerTest {
             0.01f,
         )
 
-        // Sub-pixel jitter within tolerance settles cleanly at 0
         assertEquals(
             0f,
             calculateNetflixPivotScrollDistance(
@@ -46,7 +68,6 @@ class NetflixRailAndTrailerTest {
             0.01f,
         )
 
-        // Next card to the right scrolls forward so its left edge lands at 80px
         assertEquals(
             336f,
             calculateNetflixPivotScrollDistance(
@@ -58,7 +79,6 @@ class NetflixRailAndTrailerTest {
             0.01f,
         )
 
-        // Previous card off to the left scrolls backward so its left edge lands at 80px
         assertEquals(
             -336f,
             calculateNetflixPivotScrollDistance(
@@ -70,7 +90,6 @@ class NetflixRailAndTrailerTest {
             0.01f,
         )
 
-        // Degenerate zero container safely returns 0
         assertEquals(
             0f,
             calculateNetflixPivotScrollDistance(
@@ -85,7 +104,6 @@ class NetflixRailAndTrailerTest {
 
     @Test
     fun `calculatePaddedBringIntoViewScrollDistance preserves top and bottom clearance`() {
-        // Comfortably inside safe band [48, 860] -> no scroll
         assertEquals(
             0f,
             calculatePaddedBringIntoViewScrollDistance(
@@ -98,7 +116,6 @@ class NetflixRailAndTrailerTest {
             0.01f,
         )
 
-        // Card too close to top bar (offset 10 < safeTop 48) -> scrolls up by -38
         assertEquals(
             -38f,
             calculatePaddedBringIntoViewScrollDistance(
@@ -111,7 +128,6 @@ class NetflixRailAndTrailerTest {
             0.01f,
         )
 
-        // Card clipped near bottom bezel (trailing 900 > safeBottom 860) -> scrolls down by +40
         assertEquals(
             40f,
             calculatePaddedBringIntoViewScrollDistance(
@@ -125,7 +141,7 @@ class NetflixRailAndTrailerTest {
         )
     }
 
-    // ------------------------------------------------------------------ YouTube ID & Candidate Selection
+    // ------------------------------------------------------------------ YouTube ID, InnerTube & Preview Clip Fallback
 
     @Test
     fun `extractYouTubeVideoId handles all standard YouTube URL formats and rejects invalid input`() {
@@ -176,7 +192,10 @@ class NetflixRailAndTrailerTest {
     }
 
     @Test
-    fun `selectBestInnerTubeStream prefers HLS and falls back cleanly to 720p MP4`() {
+    fun `selectBestInnerTubeStream handles HLS, progressive MP4, and IOS adaptive H264 plus M4A audio`() {
+        assertTrue(TrailerResolver.INNERTUBE_PLAYER_URL.startsWith("https://youtubei.googleapis.com/"))
+        assertEquals(3_500L, TRAILER_HOVER_DELAY_MS)
+
         val hlsJson = """
             {
               "playabilityStatus": { "status": "OK" },
@@ -211,6 +230,26 @@ class NetflixRailAndTrailerTest {
         assertFalse(mp4Stream!!.isHls)
         assertEquals("https://r1.googlevideo.com/mp4_720", mp4Stream.url)
 
+        // IOS InnerTube adaptiveFormats (no muxed formats -> selects 720p avc1 + m4a audio)
+        val adaptiveJson = """
+            {
+              "playabilityStatus": { "status": "OK" },
+              "streamingData": {
+                "adaptiveFormats": [
+                  { "itag": 398, "url": "https://r1.googlevideo.com/av1_720", "mimeType": "video/mp4; codecs=\"av01.0.05M.08\"", "height": 720, "bitrate": 900000 },
+                  { "itag": 136, "url": "https://r1.googlevideo.com/avc_720", "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "height": 720, "bitrate": 1400000 },
+                  { "itag": 137, "url": "https://r1.googlevideo.com/avc_1080", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "bitrate": 3200000 },
+                  { "itag": 140, "url": "https://r1.googlevideo.com/m4a_128", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 128000 }
+                ]
+              }
+            }
+        """.trimIndent()
+        val adaptiveStream = selectBestInnerTubeStream(adaptiveJson, userAgent = "IosUA", videoId = "Way9Dexny3w")
+        assertNotNull(adaptiveStream)
+        assertEquals("https://r1.googlevideo.com/avc_720", adaptiveStream!!.url)
+        assertEquals("https://r1.googlevideo.com/m4a_128", adaptiveStream.audioUrl)
+        assertEquals(TrailerSource.YOUTUBE_INNERTUBE, adaptiveStream.source)
+
         val blockedJson = """
             {
               "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm" },
@@ -221,36 +260,238 @@ class NetflixRailAndTrailerTest {
         assertNull(selectBestInnerTubeStream("not json", userAgent = null))
     }
 
-    // ------------------------------------------------------------------ Card & Top Bar State Logic
-
     @Test
-    fun `computeNetflixRailCardState widens focused card without changing row height`() {
-        val unfocused = computeNetflixRailCardState(isFocused = false, isTrailerPlaying = true)
-        val focused = computeNetflixRailCardState(isFocused = true, isTrailerPlaying = false)
-        val focusedWithTrailer = computeNetflixRailCardState(isFocused = true, isTrailerPlaying = true)
-
-        assertTrue(focused.targetWidthDp > unfocused.targetWidthDp)
-        assertEquals(unfocused.targetHeightDp, focused.targetHeightDp, 0.001f)
-        assertFalse(unfocused.useWideBackdropArt)
-        assertFalse(unfocused.showExpandedMetadata)
-        assertFalse(unfocused.showTrailerLayer)
-
-        assertTrue(focused.useWideBackdropArt)
-        assertTrue(focused.showExpandedMetadata)
-        assertFalse(focused.showTrailerLayer)
-        assertTrue(focusedWithTrailer.showTrailerLayer)
+    fun `computePreviewClipStartMs skips opening credits and clamps safely`() {
+        // Short 2-min video -> start at 0
+        assertEquals(0L, computePreviewClipStartMs(Formatters.msToTicks(120_000L)))
+        // 45-min episode -> 12% = 5.4 min = 324_000ms
+        assertEquals(324_000L, computePreviewClipStartMs(Formatters.msToTicks(45L * 60_000L)))
+        // 3-hour movie -> clamped to 10 min cap (600_000ms)
+        assertEquals(600_000L, computePreviewClipStartMs(Formatters.msToTicks(180L * 60_000L)))
+        // 10-min short -> 12% is 72s, raised to 90s minimum
+        assertEquals(90_000L, computePreviewClipStartMs(Formatters.msToTicks(10L * 60_000L)))
     }
 
     @Test
-    fun `computeTopBarVisualMetrics shrinks unfocused bar and expands cleanly on focus`() {
+    fun `TrailerResolver falls back to 25s Jellyfin media preview clip when no local or remote trailer exists`() = runBlocking {
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("[]".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val api = JellyfinApiClient(okHttp)
+        api.updateSession(
+            StoredSession(
+                serverUrl = "http://192.168.0.7:8096",
+                accessToken = "tok",
+                userId = "u1",
+                deviceId = "jptv-1",
+            ),
+        )
+        val resolver = TrailerResolver(api, okHttp)
+        val movie = sampleMediaItem(id = "mov99", name = "Dune: Part Two", runtimeMinutes = 166L)
+
+        val resolved = resolver.resolveTrailer(movie)
+        assertNotNull(resolved)
+        assertEquals(TrailerSource.MEDIA_PREVIEW_CLIP, resolved!!.source)
+        assertTrue(resolved.isClipFallback)
+        assertTrue(resolved.url.contains("/Videos/mov99/stream?Static=true"))
+        assertEquals(600_000L, resolved.startPositionMs)
+        assertEquals(MEDIA_PREVIEW_CLIP_DURATION_MS, resolved.maxDurationMs)
+    }
+
+    // ------------------------------------------------------------------ Zero-Layout-Thrash Card & Top Bar Logic
+
+    @Test
+    fun `computeNetflixRailCardState keeps width and height strictly constant on focus`() {
+        val landscapeUnfocused = computeNetflixRailCardState(isFocused = false, preferPoster = false)
+        val landscapeFocused = computeNetflixRailCardState(isFocused = true, preferPoster = false)
+        val posterUnfocused = computeNetflixRailCardState(isFocused = false, preferPoster = true)
+        val posterFocused = computeNetflixRailCardState(isFocused = true, preferPoster = true)
+
+        // ZERO width/height layout animation on focus (pure GPU graphicsLayer scale instead)
+        assertEquals(landscapeUnfocused.targetWidthDp, landscapeFocused.targetWidthDp, 0.001f)
+        assertEquals(landscapeUnfocused.targetHeightDp, landscapeFocused.targetHeightDp, 0.001f)
+        assertEquals(posterUnfocused.targetWidthDp, posterFocused.targetWidthDp, 0.001f)
+        assertEquals(posterUnfocused.targetHeightDp, posterFocused.targetHeightDp, 0.001f)
+
+        assertTrue(landscapeFocused.scale > landscapeUnfocused.scale)
+        assertTrue(landscapeFocused.borderWidthDp > landscapeUnfocused.borderWidthDp)
+        assertTrue(posterFocused.scale > posterUnfocused.scale)
+        assertTrue(landscapeUnfocused.useWideBackdropArt)
+        assertFalse(posterUnfocused.useWideBackdropArt)
+    }
+
+    @Test
+    fun `computeTopBarVisualMetrics keeps layout geometry constant and emphasizes via GPU alpha and scale`() {
         val unfocused = computeTopBarVisualMetrics(hasFocus = false)
         val focused = computeTopBarVisualMetrics(hasFocus = true)
 
-        assertTrue(focused.pillHeightDp > unfocused.pillHeightDp)
-        assertTrue(focused.iconSizeDp > unfocused.iconSizeDp)
-        assertTrue(focused.fontSizeSp > unfocused.fontSizeSp)
-        assertTrue(focused.horizontalPaddingDp > unfocused.horizontalPaddingDp)
+        // Constant pill layout dimensions prevent full-screen relayout when moving to/from Top Bar
+        assertEquals(unfocused.pillHeightDp, focused.pillHeightDp, 0.001f)
+        assertEquals(unfocused.iconSizeDp, focused.iconSizeDp, 0.001f)
+        assertEquals(unfocused.fontSizeSp, focused.fontSizeSp, 0.001f)
+        assertEquals(unfocused.horizontalPaddingDp, focused.horizontalPaddingDp, 0.001f)
+
         assertTrue(focused.barAlpha > unfocused.barAlpha)
         assertEquals(1.0f, focused.barAlpha, 0.001f)
+        assertTrue(focused.barScale > unfocused.barScale)
+        assertEquals(1.0f, focused.barScale, 0.001f)
     }
+
+    // ------------------------------------------------------------------ Netflix Hero Badges & Episode Labels
+
+    @Test
+    fun `formatCompactEpisodeLabel and buildHeroTechBadgePills format crisp Netflix metadata`() {
+        assertEquals("S1 E4 · The Signal", Formatters.formatCompactEpisodeLabel(1, 4, "The Signal"))
+        assertEquals("S2 E1", Formatters.formatCompactEpisodeLabel(2, 1, ""))
+        assertEquals("E7 · Finale", Formatters.formatCompactEpisodeLabel(null, 7, "Finale"))
+
+        val item = sampleMediaItem(
+            id = "mov1",
+            name = "Blade Runner 2049",
+            streams = listOf(
+                MediaStreamInfo(
+                    index = 0,
+                    type = "Video",
+                    codec = "hevc",
+                    language = "",
+                    displayTitle = "4K HEVC Dolby Vision",
+                    isDefault = true,
+                    isForced = false,
+                    isExternal = false,
+                    isTextSubtitle = false,
+                    deliveryUrl = null,
+                    width = 3840,
+                    height = 2160,
+                    videoRange = "HDR",
+                    videoRangeType = "DOVIWithHDR10",
+                ),
+                MediaStreamInfo(
+                    index = 1,
+                    type = "Audio",
+                    codec = "eac3",
+                    language = "eng",
+                    displayTitle = "English 5.1",
+                    isDefault = true,
+                    isForced = false,
+                    isExternal = false,
+                    isTextSubtitle = false,
+                    deliveryUrl = null,
+                    channels = 6,
+                    channelLayout = "5.1",
+                ),
+            ),
+        )
+        assertEquals(listOf("4K", "DV", "5.1"), buildHeroTechBadgePills(item))
+    }
+
+    // ------------------------------------------------------------------ Live Bugs #1 & #2: SyncPlay Reachability, Bottom Edge Clamping & Detached Focus Safety
+
+    @Test
+    fun `SyncPlay banner is top-entry section and directly reachable above first media rail`() {
+        val feed = HomeFeed(
+            continueWatching = listOf(sampleMediaItem(id = "cw1", name = "Severance")),
+            recentlyAdded = listOf(sampleMediaItem(id = "ra1", name = "Dune")),
+            libraries = listOf(
+                LibraryView("lib1", "Movies", "movies", null),
+                LibraryView("lib2", "Collections", "boxsets", null),
+                LibraryView("lib3", "TV Shows", "tvshows", null),
+            ),
+        )
+
+        // When joined or open SyncPlay groups exist, SYNCPLAY is section 0 (top entry from Top Bar)
+        // while initial launch focus starts on CONTINUE_WATCHING (section 1) — 1 D-pad Up reaches Manage SyncPlay!
+        val withSyncPlay = computeHomeSectionOrder(feed, hasSyncPlayBanner = true)
+        assertEquals(
+            listOf(
+                HomeSectionKey.SYNCPLAY,
+                HomeSectionKey.CONTINUE_WATCHING,
+                HomeSectionKey.RECENTLY_ADDED,
+                HomeSectionKey.LIBRARIES,
+            ),
+            withSyncPlay,
+        )
+        assertEquals(HomeSectionKey.SYNCPLAY, resolveHomeTopEntrySection(withSyncPlay))
+        assertEquals(HomeSectionKey.CONTINUE_WATCHING, resolveHomeInitialFocusSection(withSyncPlay))
+        assertEquals(HomeSectionKey.LIBRARIES, withSyncPlay.last())
+
+        // Without SyncPlay banner, top entry & initial focus both target CONTINUE_WATCHING
+        val withoutSyncPlay = computeHomeSectionOrder(feed, hasSyncPlayBanner = false)
+        assertEquals(HomeSectionKey.CONTINUE_WATCHING, resolveHomeTopEntrySection(withoutSyncPlay))
+        assertEquals(HomeSectionKey.CONTINUE_WATCHING, resolveHomeInitialFocusSection(withoutSyncPlay))
+    }
+
+    @Test
+    fun `bottom library row clamps trailing right and down edges and guards detached FocusRequester`() {
+        // 3 bottom library options: Movies (0), Collections (1), TV Shows (2)
+        val firstLib = computeRailFocusBoundary(index = 0, itemCount = 3, isBottomSection = true)
+        assertTrue(firstLib.blockLeft)
+        assertFalse(firstLib.blockRight)
+        assertTrue(firstLib.blockDown)
+
+        val middleLib = computeRailFocusBoundary(index = 1, itemCount = 3, isBottomSection = true)
+        assertFalse(middleLib.blockLeft)
+        assertFalse(middleLib.blockRight)
+        assertTrue(middleLib.blockDown)
+
+        // Last option ("TV Shows") blocks both Right and Down so focus NEVER jumps back to Home!
+        val lastLib = computeRailFocusBoundary(index = 2, itemCount = 3, isBottomSection = true)
+        assertFalse(lastLib.blockLeft)
+        assertTrue(lastLib.blockRight)
+        assertTrue(lastLib.blockDown)
+
+        // Non-bottom rail still blocks left/right ends but allows Down to move to next shelf
+        val middleRailLast = computeRailFocusBoundary(index = 4, itemCount = 5, isBottomSection = false)
+        assertFalse(middleRailLast.blockLeft)
+        assertTrue(middleRailLast.blockRight)
+        assertFalse(middleRailLast.blockDown)
+
+        // Pressing Down from Top Navigation Bar NEVER calls requestFocus() on a detached LazyColumn FocusRequester
+        assertFalse(canRequestFocusSafely(isTargetAttached = false, hasContent = true))
+        assertFalse(canRequestFocusSafely(isTargetAttached = true, hasContent = false))
+        assertTrue(canRequestFocusSafely(isTargetAttached = true, hasContent = true))
+    }
+
+    private fun sampleMediaItem(
+        id: String,
+        name: String,
+        runtimeMinutes: Long = 120L,
+        streams: List<MediaStreamInfo> = emptyList(),
+    ): MediaItem = MediaItem(
+        id = id,
+        name = name,
+        type = "Movie",
+        overview = "Sample overview",
+        productionYear = 2024,
+        communityRating = 8.4,
+        officialRating = "PG-13",
+        runtimeTicks = Formatters.msToTicks(runtimeMinutes * 60_000L),
+        playbackPositionTicks = 0L,
+        played = false,
+        seriesId = null,
+        seriesName = null,
+        seasonId = null,
+        seasonName = null,
+        parentIndexNumber = null,
+        indexNumber = null,
+        posterUrl = "http://192.168.0.7:8096/Items/$id/Images/Primary?maxWidth=360",
+        backdropUrl = "http://192.168.0.7:8096/Items/$id/Images/Backdrop?maxWidth=960",
+        thumbUrl = null,
+        logoUrl = null,
+        mediaSourceId = id,
+        container = "mkv",
+        videoCodec = "hevc",
+        audioCodec = "eac3",
+        width = 3840,
+        height = 2160,
+        genres = listOf("Sci-Fi", "Drama"),
+        streams = streams,
+    )
 }

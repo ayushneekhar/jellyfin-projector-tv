@@ -1,5 +1,6 @@
 package com.neekhar.jellyfinprojectortv.data.trailer
 
+import com.neekhar.jellyfinprojectortv.core.ui.Formatters
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
@@ -35,6 +36,7 @@ enum class TrailerSource {
     LOCAL_JELLYFIN,
     REMOTE_DIRECT,
     YOUTUBE_INNERTUBE,
+    MEDIA_PREVIEW_CLIP,
 }
 
 data class ResolvedTrailerStream(
@@ -43,15 +45,39 @@ data class ResolvedTrailerStream(
     val isHls: Boolean = false,
     val userAgent: String? = null,
     val videoId: String? = null,
-)
+    val audioUrl: String? = null,
+    val startPositionMs: Long = 0L,
+    val maxDurationMs: Long? = null,
+) {
+    val isClipFallback: Boolean get() = source == TrailerSource.MEDIA_PREVIEW_CLIP
+}
 
 sealed interface TrailerCandidate {
     data class Direct(val url: String, val isLocal: Boolean) : TrailerCandidate
     data class YouTube(val videoId: String, val originalUrl: String) : TrailerCandidate
 }
 
+internal const val MEDIA_PREVIEW_CLIP_DURATION_MS = 25_000L
+private const val MEDIA_PREVIEW_MIN_RUNTIME_MS = 180_000L // 3 min
+private const val MEDIA_PREVIEW_MIN_START_MS = 90_000L // 1m 30s (skips studio logos)
+private const val MEDIA_PREVIEW_MAX_START_MS = 600_000L // 10m cap
+
 private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
 private val DIRECT_MEDIA_EXTENSIONS = setOf(".mp4", ".m3u8", ".mkv", ".webm", ".mov", ".ts")
+
+/**
+ * Computes a clean preview-clip start offset (~12% into a movie or episode, clamped to
+ * 1m30s..10m00s so studio logos & opening credits are skipped cleanly).
+ */
+fun computePreviewClipStartMs(runtimeTicks: Long?): Long {
+    val runtimeMs = Formatters.ticksToMs(runtimeTicks)
+    if (runtimeMs < MEDIA_PREVIEW_MIN_RUNTIME_MS) return 0L
+    val twelvePct = (runtimeMs * 12L) / 100L
+    val maxSafeStart = (runtimeMs - MEDIA_PREVIEW_CLIP_DURATION_MS - 15_000L).coerceAtLeast(0L)
+    return twelvePct
+        .coerceIn(MEDIA_PREVIEW_MIN_START_MS, MEDIA_PREVIEW_MAX_START_MS)
+        .coerceAtMost(maxSafeStart)
+}
 
 /**
  * Extracts a canonical 11-character YouTube video ID from standard watch, short, embed,
@@ -149,7 +175,10 @@ fun chooseTrailerCandidate(
 
 /**
  * Selects the best playable stream URL from a YouTube InnerTube `/youtubei/v1/player` JSON response.
- * Prefers HLS manifest (adaptive + audio/video muxed) and falls back to the best progressive MP4 format.
+ * Priority:
+ * 1. HLS manifest (adaptive + audio/video muxed)
+ * 2. Best progressive MP4 in `formats` (target 720p)
+ * 3. Adaptive H.264 MP4 video (480p-720p, hardware-decoded on Mali-G52/A53) + M4A audio in `adaptiveFormats`
  */
 fun selectBestInnerTubeStream(
     responseJson: String,
@@ -183,33 +212,41 @@ fun selectBestInnerTubeStream(
         )
     }
 
-    val formats = streamingData["formats"] as? JsonArray ?: return null
     data class ScoredFormat(
         val url: String,
         val isMp4: Boolean,
+        val isAvc: Boolean,
+        val isVideo: Boolean,
+        val isAudio: Boolean,
         val height: Int,
         val bitrate: Int,
     )
 
-    val candidates = formats.mapNotNull { el ->
-        val obj = el as? JsonObject ?: return@mapNotNull null
-        val url = (obj["url"] as? JsonPrimitive)?.contentOrNull?.trim()
-            ?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
-            ?: return@mapNotNull null
-        val mime = (obj["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty().lowercase(Locale.US)
-        val height = (obj["height"] as? JsonPrimitive)?.intOrNull ?: 0
-        val bitrate = (obj["bitrate"] as? JsonPrimitive)?.intOrNull ?: 0
-        ScoredFormat(
-            url = url,
-            isMp4 = mime.contains("mp4"),
-            height = height,
-            bitrate = bitrate,
-        )
+    fun parseFormats(array: JsonArray?): List<ScoredFormat> {
+        if (array == null) return emptyList()
+        return array.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val url = (obj["url"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                ?: return@mapNotNull null
+            val mime = (obj["mimeType"] as? JsonPrimitive)?.contentOrNull.orEmpty().lowercase(Locale.US)
+            val height = (obj["height"] as? JsonPrimitive)?.intOrNull ?: 0
+            val bitrate = (obj["bitrate"] as? JsonPrimitive)?.intOrNull ?: 0
+            ScoredFormat(
+                url = url,
+                isMp4 = mime.contains("mp4"),
+                isAvc = mime.contains("avc1"),
+                isVideo = mime.startsWith("video/") || height > 0,
+                isAudio = mime.startsWith("audio/"),
+                height = height,
+                bitrate = bitrate,
+            )
+        }
     }
 
-    // Prefer MP4, target crisp 720p (ideal for inline card & hero preview without excessive bandwidth),
-    // then <= 1080p, then highest available progressive format.
-    val best = candidates.maxWithOrNull(
+    // 1. Progressive muxed formats (when present)
+    val progressive = parseFormats(streamingData["formats"] as? JsonArray)
+    val bestProgressive = progressive.maxWithOrNull(
         compareBy<ScoredFormat>(
             { if (it.isMp4) 1 else 0 },
             {
@@ -223,12 +260,53 @@ fun selectBestInnerTubeStream(
             { it.height },
             { it.bitrate },
         ),
-    ) ?: return null
+    )
+    if (bestProgressive != null) {
+        return ResolvedTrailerStream(
+            url = bestProgressive.url,
+            source = TrailerSource.YOUTUBE_INNERTUBE,
+            isHls = bestProgressive.url.contains(".m3u8", ignoreCase = true),
+            userAgent = userAgent,
+            videoId = videoId,
+        )
+    }
+
+    // 2. Adaptive formats (modern YouTube IOS client returns direct HTTP 206 video/mp4 + audio/mp4)
+    val adaptive = parseFormats(streamingData["adaptiveFormats"] as? JsonArray)
+    val bestVideo = adaptive
+        .filter { it.isVideo && !it.isAudio }
+        .maxWithOrNull(
+            compareBy<ScoredFormat>(
+                // Strongly prefer H.264 MP4 for lightweight hardware decode on Cortex-A53 / Mali-G52
+                { if (it.isMp4 && it.isAvc) 2 else if (it.isMp4) 1 else 0 },
+                {
+                    when {
+                        it.height in 480..720 -> 3
+                        it.height in 721..1080 -> 2
+                        it.height in 240..479 -> 1
+                        else -> 0
+                    }
+                },
+                { it.height },
+                { -it.bitrate }, // prefer lean bitrate within the target height tier
+            ),
+        ) ?: return null
+
+    val bestAudio = adaptive
+        .filter { it.isAudio }
+        .maxWithOrNull(
+            compareBy<ScoredFormat>(
+                { if (it.isMp4) 1 else 0 },
+                { if (it.bitrate in 64_000..192_000) 1 else 0 },
+                { it.bitrate },
+            ),
+        )
 
     return ResolvedTrailerStream(
-        url = best.url,
+        url = bestVideo.url,
+        audioUrl = bestAudio?.url,
         source = TrailerSource.YOUTUBE_INNERTUBE,
-        isHls = best.url.contains(".m3u8", ignoreCase = true),
+        isHls = bestVideo.url.contains(".m3u8", ignoreCase = true),
         userAgent = userAgent,
         videoId = videoId,
     )
@@ -240,9 +318,10 @@ internal val DEFAULT_TRAILER_JSON: Json = Json {
 }
 
 /**
- * Resolves playable trailer streams directly on the projector (zero laptop dependency):
+ * Resolves playable hero preview / trailer streams directly on the projector:
  * 1. Jellyfin `/Users/{uid}/Items/{id}/LocalTrailers` (LAN direct play)
- * 2. Jellyfin `RemoteTrailers` (direct video URL or YouTube InnerTube ANDROID_VR -> IOS fallback)
+ * 2. Jellyfin `RemoteTrailers` (direct video URL or YouTube InnerTube IOS -> ANDROID_VR)
+ * 3. Direct media preview clip fallback (~25s starting 12% into the movie/episode via Jellyfin LAN stream)
  *
  * Results are cached in memory (30 min positive, 5 min negative) and all failures degrade silently.
  */
@@ -284,8 +363,9 @@ class TrailerResolver(
         }
         if (targetId.isEmpty()) return null
 
+        val cacheKey = "${item.id.trim()}|$targetId"
         val now = clockMs()
-        itemCache[targetId]?.let { cached ->
+        itemCache[cacheKey]?.let { cached ->
             if (cached.expiresAtMs > now) return cached.stream
         }
 
@@ -311,7 +391,7 @@ class TrailerResolver(
             } else if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
                 val seriesKnown = knownItems.firstOrNull { it.id == targetId && it.remoteTrailerUrls.isNotEmpty() }
                 seriesKnown?.remoteTrailerUrls ?: runCatching {
-                    (jellyfinApi.getItem(targetId) as? JfResult.Ok)?.data?.remoteTrailerUrls.orEmpty()
+                    (jellyfinApi.getItem(targetId, useCache = true) as? JfResult.Ok)?.data?.remoteTrailerUrls.orEmpty()
                 }.getOrDefault(emptyList())
             } else {
                 emptyList()
@@ -323,7 +403,7 @@ class TrailerResolver(
             remoteTrailerUrls = remoteUrls,
         )
 
-        val resolved: ResolvedTrailerStream? = when (candidate) {
+        val trailerResolved: ResolvedTrailerStream? = when (candidate) {
             null -> null
             is TrailerCandidate.Direct -> ResolvedTrailerStream(
                 url = candidate.url,
@@ -334,9 +414,44 @@ class TrailerResolver(
             is TrailerCandidate.YouTube -> resolveYouTubeVideo(candidate.videoId)
         }
 
+        // 3. Guaranteed fallback: muted 25s preview clip starting ~12% into the real Jellyfin item
+        val resolved = trailerResolved ?: resolveMediaPreviewClip(item, knownItems)
+
         val ttl = if (resolved != null) positiveCacheTtlMs else negativeCacheTtlMs
-        itemCache[targetId] = CacheEntry(stream = resolved, expiresAtMs = clockMs() + ttl)
+        itemCache[cacheKey] = CacheEntry(stream = resolved, expiresAtMs = clockMs() + ttl)
         return resolved
+    }
+
+    private suspend fun resolveMediaPreviewClip(
+        item: MediaItem,
+        knownItems: List<MediaItem>,
+    ): ResolvedTrailerStream? {
+        if (!jellyfinApi.currentSession.isSignedIn) return null
+        val playable: MediaItem = when {
+            item.isPlayable -> item
+            item.isSeries -> {
+                val knownEp = knownItems.firstOrNull {
+                    it.isEpisode && it.seriesId.equals(item.id, ignoreCase = true)
+                }
+                knownEp ?: runCatching {
+                    val eps = (jellyfinApi.getEpisodes(item.id) as? JfResult.Ok)?.data.orEmpty()
+                    eps.firstOrNull { !it.played } ?: eps.firstOrNull()
+                }.getOrNull() ?: return null
+            }
+            else -> return null
+        }
+
+        val msId = playable.mediaSourceId.ifBlank { playable.id }
+        val url = jellyfinApi.directPlayUrl(itemId = playable.id, mediaSourceId = msId)
+        val startMs = computePreviewClipStartMs(playable.runtimeTicks)
+        return ResolvedTrailerStream(
+            url = url,
+            source = TrailerSource.MEDIA_PREVIEW_CLIP,
+            isHls = false,
+            userAgent = null,
+            startPositionMs = startMs,
+            maxDurationMs = MEDIA_PREVIEW_CLIP_DURATION_MS,
+        )
     }
 
     private suspend fun resolveYouTubeVideo(videoId: String): ResolvedTrailerStream? {
@@ -345,8 +460,10 @@ class TrailerResolver(
             if (cached.expiresAtMs > now) return cached.stream
         }
 
-        val resolved = fetchInnerTube(videoId, InnerTubeClient.ANDROID_VR)
-            ?: fetchInnerTube(videoId, InnerTubeClient.IOS)
+        // IOS client currently returns direct HTTP 206 adaptive H.264/M4A without login challenge;
+        // ANDROID_VR remains as secondary fallback.
+        val resolved = fetchInnerTube(videoId, InnerTubeClient.IOS)
+            ?: fetchInnerTube(videoId, InnerTubeClient.ANDROID_VR)
 
         val ttl = if (resolved != null) positiveCacheTtlMs else negativeCacheTtlMs
         youtubeCache[videoId] = CacheEntry(stream = resolved, expiresAtMs = clockMs() + ttl)
@@ -364,17 +481,6 @@ class TrailerResolver(
         val osVersion: String,
         val androidSdkVersion: Int? = null,
     ) {
-        ANDROID_VR(
-            clientName = "ANDROID_VR",
-            clientVersion = "1.60.19",
-            clientHeaderId = "28",
-            userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            deviceMake = "Oculus",
-            deviceModel = "Quest 3",
-            osName = "Android",
-            osVersion = "12L",
-            androidSdkVersion = 32,
-        ),
         IOS(
             clientName = "IOS",
             clientVersion = "20.10.4",
@@ -385,6 +491,17 @@ class TrailerResolver(
             osName = "iPhone",
             osVersion = "18.3.2.22D82",
             androidSdkVersion = null,
+        ),
+        ANDROID_VR(
+            clientName = "ANDROID_VR",
+            clientVersion = "1.60.19",
+            clientHeaderId = "28",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            osName = "Android",
+            osVersion = "12L",
+            androidSdkVersion = 32,
         ),
     }
 
@@ -460,8 +577,8 @@ class TrailerResolver(
     }
 
     companion object {
-        private const val INNERTUBE_PLAYER_URL =
-            "https://www.youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
+        internal const val INNERTUBE_PLAYER_URL =
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

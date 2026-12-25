@@ -1,5 +1,6 @@
 package com.neekhar.jellyfinprojectortv.ui.home
 
+import android.content.Context
 import android.graphics.Matrix
 import android.view.TextureView
 import android.view.ViewGroup
@@ -19,11 +20,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -56,6 +59,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
@@ -66,30 +70,46 @@ import okhttp3.OkHttpClient
 import java.net.URI
 import java.util.concurrent.atomic.AtomicReference
 
-internal const val TRAILER_HOVER_DELAY_MS = 5_000L
-private const val TRAILER_PREVIEW_VOLUME = 0.32f
+internal const val TRAILER_HOVER_DELAY_MS = 3_500L
+private const val TRAILER_AUDIBLE_VOLUME = 0.42f
+private const val TRAILER_MAX_BUFFER_BYTES = 8 * 1024 * 1024 // 8 MB RAM cap for 1.78 GB projector
 
 /**
- * Identifies which focused UI surface (Hero slide or a specific rail card) is eligible for
- * 5-second dwell inline trailer preview.
+ * Identifies which focused UI surface (Hero item / focused rail card) is eligible for
+ * 3.5-second dwell inline Hero preview playback.
  */
+@Immutable
 data class TrailerFocusTarget(
     val slotKey: String,
     val item: MediaItem,
 )
 
+@OptIn(UnstableApi::class)
 @Stable
 class TrailerPreviewController internal constructor(
-    val player: ExoPlayer,
+    private val context: Context,
+    private val jellyfinApi: JellyfinApiClient,
+    private val baseOkHttpClient: OkHttpClient,
     private val activeUserAgentRef: AtomicReference<String?>,
 ) {
+    private var exoPlayer: ExoPlayer? = null
+    private var mediaSourceFactory: DefaultMediaSourceFactory? = null
+    private var boundTextureView: TextureView? = null
+    private var playerListener: Player.Listener? = null
+
     var activeSlotKey by mutableStateOf<String?>(null)
+        internal set
+    var activeStream by mutableStateOf<ResolvedTrailerStream?>(null)
         internal set
     var firstFrameRendered by mutableStateOf(false)
         internal set
     var videoWidth by mutableIntStateOf(0)
         internal set
     var videoHeight by mutableIntStateOf(0)
+        internal set
+    var isMuted by mutableStateOf(true)
+        internal set
+    var playbackSessionId by mutableIntStateOf(0)
         internal set
 
     fun isPlayingFor(slotKey: String): Boolean =
@@ -98,65 +118,16 @@ class TrailerPreviewController internal constructor(
     fun isPreparingOrPlayingFor(slotKey: String): Boolean =
         activeSlotKey == slotKey
 
-    fun startStream(slotKey: String, stream: ResolvedTrailerStream) {
-        activeUserAgentRef.set(stream.userAgent)
-        firstFrameRendered = false
-        videoWidth = 0
-        videoHeight = 0
-        activeSlotKey = slotKey
-
-        val mediaItemBuilder = ExoMediaItem.Builder().setUri(stream.url)
-        if (stream.isHls) {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        }
-        player.stop()
-        player.clearMediaItems()
-        player.volume = TRAILER_PREVIEW_VOLUME
-        player.repeatMode = Player.REPEAT_MODE_OFF
-        player.setMediaItem(mediaItemBuilder.build())
-        player.prepare()
-        player.playWhenReady = true
+    fun toggleMute() {
+        isMuted = !isMuted
+        exoPlayer?.volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
     }
 
-    fun stop() {
-        activeSlotKey = null
-        firstFrameRendered = false
-        videoWidth = 0
-        videoHeight = 0
-        activeUserAgentRef.set(null)
-        runCatching {
-            player.playWhenReady = false
-            player.stop()
-            player.clearMediaItems()
-        }
-    }
+    private fun ensurePlayer(): ExoPlayer {
+        exoPlayer?.let { return it }
 
-    internal fun release() {
-        stop()
-        runCatching { player.release() }
-    }
-}
-
-/**
- * Single shared lightweight ExoPlayer for Home screen inline trailer previews (Hero & Rail cards).
- * Automatically stops & releases on screen disposal, lifecycle pause/stop, or focus movement.
- */
-@OptIn(UnstableApi::class)
-@Composable
-fun rememberTrailerPreviewController(
-    trailerResolver: TrailerResolver,
-    jellyfinApi: JellyfinApiClient,
-    okHttpClient: OkHttpClient,
-    focusedTarget: TrailerFocusTarget?,
-    knownItems: List<MediaItem>,
-    enabled: Boolean,
-): TrailerPreviewController {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val activeUserAgentRef = remember { AtomicReference<String?>(null) }
-
-    val controller = remember(context, okHttpClient, jellyfinApi) {
-        val previewOkHttp = okHttpClient.newBuilder()
+        val previewOkHttp = baseOkHttpClient.newBuilder()
+            .cache(null)
             .addInterceptor { chain ->
                 val orig = chain.request()
                 val ua = activeUserAgentRef.get()
@@ -175,13 +146,15 @@ fun rememberTrailerPreviewController(
 
         val httpFactory = OkHttpDataSource.Factory(previewOkHttp)
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val msFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 2_500,
-                /* maxBufferMs = */ 8_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
+                /* minBufferMs = */ 2_000,
+                /* maxBufferMs = */ 6_000,
+                /* bufferForPlaybackMs = */ 800,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_200,
             )
+            .setTargetBufferBytes(TRAILER_MAX_BUFFER_BYTES)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -190,61 +163,183 @@ fun rememberTrailerPreviewController(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        val exo = ExoPlayer.Builder(context)
-            .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .setAudioAttributes(audioAttrs, false)
-            .build()
-            .apply {
-                volume = TRAILER_PREVIEW_VOLUME
-                repeatMode = Player.REPEAT_MODE_OFF
-            }
-
-        TrailerPreviewController(
-            player = exo,
-            activeUserAgentRef = activeUserAgentRef,
-        )
-    }
-
-    // Player event listener: crossfade only after first real video frame renders; stop cleanly on end/error
-    DisposableEffect(controller) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
-                if (controller.activeSlotKey != null) {
-                    controller.firstFrameRendered = true
+                if (activeSlotKey != null) {
+                    firstFrameRendered = true
                 }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    controller.videoWidth = videoSize.width
-                    controller.videoHeight = videoSize.height
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
-                    controller.stop()
+                    stop()
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 // Silent graceful degradation back to crisp backdrop artwork
-                controller.stop()
+                stop()
             }
         }
-        controller.player.addListener(listener)
+
+        val exo = ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(msFactory)
+            .setAudioAttributes(audioAttrs, false)
+            .build()
+            .apply {
+                volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
+                repeatMode = Player.REPEAT_MODE_OFF
+                addListener(listener)
+            }
+
+        mediaSourceFactory = msFactory
+        playerListener = listener
+        exoPlayer = exo
+        boundTextureView?.let { tv ->
+            runCatching { exo.setVideoTextureView(tv) }
+        }
+        return exo
+    }
+
+    internal fun attachTextureView(textureView: TextureView) {
+        boundTextureView = textureView
+        exoPlayer?.let { exo ->
+            runCatching { exo.setVideoTextureView(textureView) }
+        }
+    }
+
+    internal fun detachTextureView(textureView: TextureView) {
+        if (boundTextureView === textureView) {
+            boundTextureView = null
+        }
+        exoPlayer?.let { exo ->
+            runCatching { exo.clearVideoTextureView(textureView) }
+        }
+    }
+
+    fun startStream(slotKey: String, stream: ResolvedTrailerStream) {
+        val player = ensurePlayer()
+        val msFactory = mediaSourceFactory ?: return
+
+        activeUserAgentRef.set(stream.userAgent)
+        firstFrameRendered = false
+        videoWidth = 0
+        videoHeight = 0
+        activeStream = stream
+        activeSlotKey = slotKey
+        playbackSessionId++
+
+        val videoItemBuilder = ExoMediaItem.Builder().setUri(stream.url)
+        if (stream.isHls) {
+            videoItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        val videoSource = msFactory.createMediaSource(videoItemBuilder.build())
+        val finalSource = if (!stream.audioUrl.isNullOrBlank()) {
+            val audioSource = msFactory.createMediaSource(ExoMediaItem.fromUri(stream.audioUrl))
+            MergingMediaSource(true, videoSource, audioSource)
+        } else {
+            videoSource
+        }
+
+        player.stop()
+        player.clearMediaItems()
+        player.volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        if (stream.startPositionMs > 0L) {
+            player.setMediaSource(finalSource, stream.startPositionMs)
+        } else {
+            player.setMediaSource(finalSource)
+        }
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    fun stop() {
+        activeSlotKey = null
+        activeStream = null
+        firstFrameRendered = false
+        videoWidth = 0
+        videoHeight = 0
+        activeUserAgentRef.set(null)
+        exoPlayer?.let { exo ->
+            runCatching {
+                exo.playWhenReady = false
+                exo.stop()
+                exo.clearMediaItems()
+            }
+        }
+    }
+
+    /**
+     * Stops playback and fully releases ExoPlayer + MediaCodec decoders so RAM stays lean
+     * whenever the user starts full-screen playback, navigates away, or backgrounds the app.
+     */
+    fun release() {
+        stop()
+        val exo = exoPlayer
+        val listener = playerListener
+        exoPlayer = null
+        playerListener = null
+        mediaSourceFactory = null
+        if (exo != null) {
+            runCatching {
+                boundTextureView?.let { exo.clearVideoTextureView(it) }
+                if (listener != null) exo.removeListener(listener)
+                exo.release()
+            }
+        }
+    }
+}
+
+/**
+ * Single shared lightweight lazy ExoPlayer for the Home Hero Stage hover trailer/preview.
+ * Debounces 3.5s, defaults muted with toggleable audio, auto-stops preview clips after 25s,
+ * and releases decoders cleanly on pause/stop/disposal so 1.78 GB devices never leak RAM.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun rememberTrailerPreviewController(
+    trailerResolver: TrailerResolver,
+    jellyfinApi: JellyfinApiClient,
+    okHttpClient: OkHttpClient,
+    focusedTarget: TrailerFocusTarget?,
+    knownItems: List<MediaItem>,
+    enabled: Boolean,
+): TrailerPreviewController {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val activeUserAgentRef = remember { AtomicReference<String?>(null) }
+
+    val controller = remember(context, okHttpClient, jellyfinApi) {
+        TrailerPreviewController(
+            context = context.applicationContext,
+            jellyfinApi = jellyfinApi,
+            baseOkHttpClient = okHttpClient,
+            activeUserAgentRef = activeUserAgentRef,
+        )
+    }
+
+    DisposableEffect(controller) {
         onDispose {
-            controller.player.removeListener(listener)
             controller.release()
         }
     }
 
-    // Lifecycle safety: immediately stop trailer audio/video when activity pauses or stops
+    // Lifecycle safety: stop immediately on ON_PAUSE and release decoders on ON_STOP
     DisposableEffect(lifecycleOwner, controller) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                controller.stop()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> controller.stop()
+                Lifecycle.Event.ON_STOP -> controller.release()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -253,7 +348,16 @@ fun rememberTrailerPreviewController(
         }
     }
 
-    // 5-second continuous hover trigger; instant stop whenever focus moves or trailers are disabled
+    // Auto-stop media preview clips cleanly after maxDurationMs (e.g. 25s) once video starts rendering
+    val maxDurMs = controller.activeStream?.maxDurationMs
+    LaunchedEffect(controller.playbackSessionId, controller.firstFrameRendered, maxDurMs) {
+        if (controller.firstFrameRendered && maxDurMs != null && maxDurMs > 0L) {
+            delay(maxDurMs)
+            controller.stop()
+        }
+    }
+
+    // 3.5-second debounced hover trigger; cancelled immediately on any D-pad move or screen change
     LaunchedEffect(enabled, focusedTarget?.slotKey, focusedTarget?.item?.id) {
         controller.stop()
         if (!enabled || focusedTarget == null) return@LaunchedEffect
@@ -275,8 +379,8 @@ fun rememberTrailerPreviewController(
 }
 
 /**
- * Hardware-accelerated TextureView surface that clips cleanly inside rounded Compose cards,
- * center-crops widescreen video without distortion, and never steals D-pad focus.
+ * Hardware-accelerated TextureView surface sized cleanly behind the Hero scrim.
+ * Fades smoothly from the backdrop image into live video on first decoded frame and never steals D-pad focus.
  */
 @Composable
 fun TrailerPreviewSurface(
@@ -300,10 +404,10 @@ fun TrailerPreviewSurface(
             label = "trailerVideoAlpha",
         )
 
-        DisposableEffect(controller.player, slotKey) {
+        DisposableEffect(controller, slotKey) {
             onDispose {
                 textureViewRef.value?.let { tv ->
-                    runCatching { controller.player.clearVideoTextureView(tv) }
+                    controller.detachTextureView(tv)
                 }
                 textureViewRef.value = null
             }
@@ -330,7 +434,7 @@ fun TrailerPreviewSurface(
                         )
                     }
                     textureViewRef.value = this
-                    controller.player.setVideoTextureView(this)
+                    controller.attachTextureView(this)
                 }
             },
             update = { tv ->
@@ -342,38 +446,64 @@ fun TrailerPreviewSurface(
         )
 
         if (showBadge) {
-            AnimatedVisibility(
+            TrailerAudioStatusBadge(
                 visible = isVisible,
-                enter = fadeIn(animationSpec = tween(260)),
-                exit = fadeOut(animationSpec = tween(180)),
+                isMuted = controller.isMuted,
+                isClipFallback = controller.activeStream?.isClipFallback == true,
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xB8000000))
-                        .border(1.dp, TvColors.accent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = null,
-                        tint = TvColors.accent,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = "TRAILER",
-                        color = TvColors.text,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.8.sp,
-                    )
-                }
-            }
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 40.dp, bottom = 14.dp),
+            )
+        }
+    }
+}
+
+@Composable
+fun TrailerAudioStatusBadge(
+    visible: Boolean,
+    isMuted: Boolean,
+    isClipFallback: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(animationSpec = tween(220)),
+        exit = fadeOut(animationSpec = tween(160)),
+        modifier = modifier,
+    ) {
+        val pillShape = RoundedCornerShape(999.dp)
+        val kindLabel = if (isClipFallback) "PREVIEW" else "TRAILER"
+        val hintLabel = if (isMuted) "$kindLabel  ·  Muted (Menu)" else "$kindLabel  ·  Audio On"
+        Row(
+            modifier = Modifier
+                .clip(pillShape)
+                .background(Color(0xC80A0A0A))
+                .border(
+                    width = 1.dp,
+                    color = if (isMuted) TvColors.hairline else TvColors.accent.copy(alpha = 0.6f),
+                    shape = pillShape,
+                )
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = if (isMuted) {
+                    Icons.AutoMirrored.Rounded.VolumeOff
+                } else {
+                    Icons.AutoMirrored.Rounded.VolumeUp
+                },
+                contentDescription = null,
+                tint = if (isMuted) TvColors.textDim else TvColors.accent,
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = hintLabel,
+                color = TvColors.text,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.5.sp,
+            )
         }
     }
 }

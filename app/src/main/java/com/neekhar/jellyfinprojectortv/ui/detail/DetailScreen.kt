@@ -77,6 +77,7 @@ import com.neekhar.jellyfinprojectortv.core.ui.TvButtonVariant
 import com.neekhar.jellyfinprojectortv.core.ui.TvNavPill
 import com.neekhar.jellyfinprojectortv.core.ui.TvPosterCard
 import com.neekhar.jellyfinprojectortv.core.ui.TvSectionHeader
+import com.neekhar.jellyfinprojectortv.core.ui.heroStageScrim
 import com.neekhar.jellyfinprojectortv.core.ui.rememberNetflixPivotBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.rememberTvVerticalPaddedBringIntoViewSpec
 import com.neekhar.jellyfinprojectortv.core.ui.requestFocusWithRetry
@@ -141,31 +142,11 @@ fun DetailScreen(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
-                // Horizontal left-side scrim for razor-sharp hero typography
+                // Single-pass cached scrim fading seamlessly into #000000
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                0.0f to TvColors.bg.copy(alpha = 0.94f),
-                                0.45f to TvColors.bg.copy(alpha = 0.72f),
-                                0.78f to TvColors.bg.copy(alpha = 0.34f),
-                                1.0f to TvColors.bg.copy(alpha = 0.45f),
-                            ),
-                        ),
-                )
-                // Vertical top & bottom scrims melting into true black canvas
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to TvColors.bg.copy(alpha = 0.65f),
-                                0.22f to Color.Transparent,
-                                0.68f to TvColors.bg.copy(alpha = 0.78f),
-                                1.0f to TvColors.bg,
-                            ),
-                        ),
+                        .heroStageScrim(includeTopVignette = true),
                 )
             }
         }

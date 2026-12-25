@@ -49,6 +49,20 @@ object Formatters {
         }
     }
 
+    /**
+     * Compact Netflix-style episode label for Continue Watching cards & Hero subtitle:
+     * e.g. `S1 E4 · Title`.
+     */
+    fun formatCompactEpisodeLabel(season: Int?, episode: Int?, episodeTitle: String?): String {
+        val code = when {
+            season != null && episode != null -> "S${season} E${episode}"
+            episode != null -> "E${episode}"
+            else -> ""
+        }
+        val cleanTitle = episodeTitle?.trim().orEmpty()
+        return listOf(code, cleanTitle).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
     fun formatResolution(width: Int?, height: Int?): String {
         val w = width ?: 0
         val h = height ?: 0

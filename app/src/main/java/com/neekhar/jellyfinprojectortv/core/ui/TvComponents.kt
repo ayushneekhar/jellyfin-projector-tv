@@ -1,13 +1,8 @@
 package com.neekhar.jellyfinprojectortv.core.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -15,7 +10,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,7 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -64,6 +59,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Icon as TvIcon
@@ -78,6 +74,115 @@ import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayChipTone
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayStatusChip
 import java.util.Locale
 import kotlin.math.abs
+
+// ------------------------------------------------------------------ Cached GPU Scrim Modifiers
+
+/**
+ * Single-pass cached cinema readability scrim for the Hero Stage and Detail header.
+ * Caches both horizontal (left metadata fade) and vertical (bottom melt to #000000) brushes
+ * per canvas size so zero Brush/Shader objects are allocated during animation or recomposition.
+ */
+fun Modifier.heroStageScrim(includeTopVignette: Boolean = false): Modifier = this.drawWithCache {
+    val horizBrush = Brush.horizontalGradient(
+        0.0f to TvColors.bg.copy(alpha = 0.96f),
+        0.38f to TvColors.bg.copy(alpha = 0.80f),
+        0.65f to TvColors.bg.copy(alpha = 0.30f),
+        1.0f to TvColors.bg.copy(alpha = 0.14f),
+    )
+    val vertBrush = if (includeTopVignette) {
+        Brush.verticalGradient(
+            0.0f to TvColors.bg.copy(alpha = 0.62f),
+            0.22f to Color.Transparent,
+            0.66f to TvColors.bg.copy(alpha = 0.78f),
+            1.0f to TvColors.bg,
+        )
+    } else {
+        Brush.verticalGradient(
+            0.0f to TvColors.bg.copy(alpha = 0.42f),
+            0.20f to Color.Transparent,
+            0.64f to TvColors.bg.copy(alpha = 0.72f),
+            1.0f to TvColors.bg,
+        )
+    }
+    onDrawBehind {
+        drawRect(brush = horizBrush)
+        drawRect(brush = vertBrush)
+    }
+}
+
+/**
+ * Cached bottom readability scrim for media cards — zero allocations on recomposition.
+ */
+fun Modifier.cardBottomScrim(): Modifier = this.drawWithCache {
+    val brush = Brush.verticalGradient(
+        0.0f to Color.Transparent,
+        0.42f to Color.Transparent,
+        0.78f to Color(0xB8000000),
+        1.0f to Color(0xEE000000),
+    )
+    onDrawBehind {
+        drawRect(brush = brush)
+    }
+}
+
+/**
+ * Cached top navigation bar gradient scrim when overlaid above the Hero Stage.
+ */
+fun Modifier.topBarGradientScrim(elevated: Boolean): Modifier = this.drawWithCache {
+    val brush = if (elevated) {
+        Brush.verticalGradient(
+            0.0f to Color.Black.copy(alpha = 0.92f),
+            0.72f to Color.Black.copy(alpha = 0.84f),
+            1.0f to Color.Black.copy(alpha = 0.72f),
+        )
+    } else {
+        Brush.verticalGradient(
+            0.0f to Color.Black.copy(alpha = 0.72f),
+            0.68f to Color.Black.copy(alpha = 0.24f),
+            1.0f to Color.Transparent,
+        )
+    }
+    onDrawBehind {
+        drawRect(brush = brush)
+    }
+}
+
+// ------------------------------------------------------------------ TV Focus Edge Clamping
+
+@Immutable
+data class RailFocusBoundary(
+    val blockLeft: Boolean,
+    val blockRight: Boolean,
+    val blockDown: Boolean,
+)
+
+/**
+ * Computes directional D-pad edge locks for a horizontal TV rail item so focus never wraps
+ * past the first/last item or escapes past the bottom-most section back to the top bar.
+ */
+fun computeRailFocusBoundary(
+    index: Int,
+    itemCount: Int,
+    isBottomSection: Boolean,
+): RailFocusBoundary = RailFocusBoundary(
+    blockLeft = index <= 0,
+    blockRight = itemCount <= 0 || index >= itemCount - 1,
+    blockDown = isBottomSection,
+)
+
+fun Modifier.railFocusBoundary(
+    index: Int,
+    itemCount: Int,
+    isBottomSection: Boolean,
+): Modifier {
+    val boundary = computeRailFocusBoundary(index, itemCount, isBottomSection)
+    if (!boundary.blockLeft && !boundary.blockRight && !boundary.blockDown) return this
+    return this.focusProperties {
+        if (boundary.blockLeft) left = FocusRequester.Cancel
+        if (boundary.blockRight) right = FocusRequester.Cancel
+        if (boundary.blockDown) down = FocusRequester.Cancel
+    }
+}
 
 // ------------------------------------------------------------------ Shared TV Motion & Scroll Specs
 
@@ -201,49 +306,54 @@ data class TopBarVisualMetrics(
     val fontSizeSp: Float,
     val horizontalPaddingDp: Float,
     val barAlpha: Float,
+    val barScale: Float = 1.0f,
 )
 
+/**
+ * Keeps Top Navigation Bar layout geometry constant between unfocused & focused states
+ * (zero relayout / measure thrashing on Mali-G52) and transitions purely via GPU alpha + scale.
+ */
 fun computeTopBarVisualMetrics(hasFocus: Boolean): TopBarVisualMetrics =
-    if (hasFocus) {
-        TopBarVisualMetrics(
-            pillHeightDp = 38f,
-            iconSizeDp = 16f,
-            fontSizeSp = 13.5f,
-            horizontalPaddingDp = 14f,
-            barAlpha = 1.0f,
-        )
-    } else {
-        TopBarVisualMetrics(
-            pillHeightDp = 28f,
-            iconSizeDp = 12.5f,
-            fontSizeSp = 11f,
-            horizontalPaddingDp = 9f,
-            barAlpha = 0.65f,
-        )
-    }
+    TopBarVisualMetrics(
+        pillHeightDp = 34f,
+        iconSizeDp = 15f,
+        fontSizeSp = 12.5f,
+        horizontalPaddingDp = 12f,
+        barAlpha = if (hasFocus) 1.0f else 0.72f,
+        barScale = if (hasFocus) 1.0f else 0.96f,
+    )
 
 @Immutable
 data class NetflixRailCardState(
     val targetWidthDp: Float,
     val targetHeightDp: Float,
     val scale: Float,
+    val borderWidthDp: Float,
     val useWideBackdropArt: Boolean,
     val showExpandedMetadata: Boolean,
     val showTrailerLayer: Boolean,
 )
 
-internal const val NETFLIX_CARD_COMPACT_WIDTH_DP = 154f
-internal const val NETFLIX_CARD_EXPANDED_WIDTH_DP = 284f
-internal const val NETFLIX_CARD_FIXED_HEIGHT_DP = 158f
+internal const val NETFLIX_LANDSCAPE_CARD_WIDTH_DP = 240f
+internal const val NETFLIX_LANDSCAPE_CARD_HEIGHT_DP = 136f
+internal const val NETFLIX_POSTER_CARD_WIDTH_DP = 128f
+internal const val NETFLIX_POSTER_CARD_HEIGHT_DP = 184f
 
+/**
+ * Zero-layout-thrashing rail card visual metrics:
+ * width & height stay strictly constant on focus; all focus emphasis happens in GPU
+ * `graphicsLayer { scaleX; scaleY }` + crisp specular focus border (no shadowElevation).
+ */
 fun computeNetflixRailCardState(
     isFocused: Boolean,
     isTrailerPlaying: Boolean = false,
+    preferPoster: Boolean = false,
 ): NetflixRailCardState = NetflixRailCardState(
-    targetWidthDp = if (isFocused) NETFLIX_CARD_EXPANDED_WIDTH_DP else NETFLIX_CARD_COMPACT_WIDTH_DP,
-    targetHeightDp = NETFLIX_CARD_FIXED_HEIGHT_DP,
-    scale = if (isFocused) 1.03f else 1.0f,
-    useWideBackdropArt = isFocused,
+    targetWidthDp = if (preferPoster) NETFLIX_POSTER_CARD_WIDTH_DP else NETFLIX_LANDSCAPE_CARD_WIDTH_DP,
+    targetHeightDp = if (preferPoster) NETFLIX_POSTER_CARD_HEIGHT_DP else NETFLIX_LANDSCAPE_CARD_HEIGHT_DP,
+    scale = if (isFocused) 1.055f else 1.0f,
+    borderWidthDp = if (isFocused) 2.2f else 1.0f,
+    useWideBackdropArt = !preferPoster,
     showExpandedMetadata = isFocused,
     showTrailerLayer = isFocused && isTrailerPlaying,
 )
@@ -523,15 +633,19 @@ fun SyncPlayStatusBadge(
     }
 }
 
-// ------------------------------------------------------------------ Netflix Expanding Rail Card
+// ------------------------------------------------------------------ Netflix Cinema Rail Card
+
+private val CARD_CORNER_SHAPE = RoundedCornerShape(10.dp)
+private val BADGE_PILL_SHAPE = RoundedCornerShape(5.dp)
 
 /**
- * Netflix-style horizontal rail card:
- * - Unfocused: compact clean 154dp tile showing poster/thumb art and subtle title.
- * - Focused: smoothly widens (220ms) to a 284dp 16:9 cinema preview card while keeping
- *   fixed row height (158dp) so vertical layout never jumps or clips metadata, revealing
- *   crisp widescreen backdrop art, ClearLogo / title, year/rating/runtime, resume progress,
- *   and optional 5-second dwell inline trailer video.
+ * Zero-layout-thrashing TV rail card tuned for Mali-G52 / Cortex-A53 (`render_dirty_regions=false`):
+ * - Fixed width & height (never animates size/padding on focus -> zero LazyRow relayout).
+ * - Pure GPU `graphicsLayer { scaleX; scaleY }` focus lift (1.0 -> 1.055) + crisp white focus border.
+ * - Zero `shadowElevation`, zero nested `Crossfade`, single `AsyncImage`, cached scrim via `drawWithCache`.
+ * - Landscape mode (Continue Watching / Next Up): 240x136dp 16:9 tile with unmistakable 4dp progress bar,
+ *   remaining time pill, and `S1 E4 · Title` episode label.
+ * - Poster mode (Recently Added): 128x184dp 2:3 cinema poster tile with clean bottom metadata scrim.
  */
 @Composable
 fun TvNetflixRailCard(
@@ -540,46 +654,31 @@ fun TvNetflixRailCard(
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
     preferPosterWhenCompact: Boolean = true,
-    isTrailerPlaying: Boolean = false,
     onFocusedChanged: (Boolean) -> Unit = {},
-    trailerOverlay: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     var isFocused by remember { mutableStateOf(false) }
-    val cardState = remember(isFocused, isTrailerPlaying) {
+    val usePosterLayout = preferPosterWhenCompact && !item.isEpisode
+    val cardState = remember(isFocused, usePosterLayout) {
         computeNetflixRailCardState(
             isFocused = isFocused,
-            isTrailerPlaying = isTrailerPlaying,
+            isTrailerPlaying = false,
+            preferPoster = usePosterLayout,
         )
     }
 
-    val animatedWidth by animateDpAsState(
-        targetValue = cardState.targetWidthDp.dp,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-        label = "netflixCardWidth",
-    )
     val animatedScale by animateFloatAsState(
         targetValue = cardState.scale,
-        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
         label = "netflixCardScale",
     )
-    val animatedElevation by animateFloatAsState(
-        targetValue = if (isFocused) 18f else 0f,
-        animationSpec = tween(durationMillis = 200),
-        label = "netflixCardElevation",
-    )
 
-    val shape = RoundedCornerShape(10.dp)
-    val compactArtUrl = remember(item.id, item.posterUrl, item.thumbUrl, item.backdropUrl, preferPosterWhenCompact) {
-        if (preferPosterWhenCompact && !item.isEpisode) {
+    val imgUrl = remember(item.id, item.posterUrl, item.thumbUrl, item.backdropUrl, usePosterLayout) {
+        if (usePosterLayout) {
             item.posterUrl ?: item.thumbUrl ?: item.backdropUrl
         } else {
             item.thumbUrl ?: item.backdropUrl ?: item.posterUrl
         }
     }
-    val expandedArtUrl = remember(item.id, item.backdropUrl, item.thumbUrl, item.posterUrl) {
-        item.backdropUrl ?: item.thumbUrl ?: item.posterUrl
-    }
-    val activeArtUrl = if (cardState.useWideBackdropArt) expandedArtUrl else compactArtUrl
 
     val primaryTitle = remember(item.id, item.name, item.seriesName, item.isEpisode) {
         if (item.isEpisode && !item.seriesName.isNullOrBlank()) {
@@ -588,7 +687,8 @@ fun TvNetflixRailCard(
             item.name
         }
     }
-    val expandedMetaLine = remember(
+
+    val secondaryLine = remember(
         item.id,
         item.isEpisode,
         item.parentIndexNumber,
@@ -596,10 +696,14 @@ fun TvNetflixRailCard(
         item.name,
         item.productionYear,
         item.runtimeTicks,
+        item.isSeries,
     ) {
         if (item.isEpisode) {
-            val code = Formatters.formatEpisodeCode(item.parentIndexNumber, item.indexNumber)
-            listOf(code, item.name).filter { it.isNotBlank() }.joinToString(" · ")
+            Formatters.formatCompactEpisodeLabel(
+                season = item.parentIndexNumber,
+                episode = item.indexNumber,
+                episodeTitle = item.name,
+            )
         } else {
             listOfNotNull(
                 item.productionYear?.toString(),
@@ -621,14 +725,12 @@ fun TvNetflixRailCard(
     Surface(
         onClick = onClick,
         modifier = modifier
-            .width(animatedWidth)
+            .zIndex(if (isFocused) 1f else 0f)
+            .width(cardState.targetWidthDp.dp)
             .height(cardState.targetHeightDp.dp)
             .graphicsLayer {
                 scaleX = animatedScale
                 scaleY = animatedScale
-                shadowElevation = animatedElevation
-                this.shape = shape
-                clip = false
             }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { fs ->
@@ -637,72 +739,51 @@ fun TvNetflixRailCard(
                     onFocusedChanged(fs.isFocused)
                 }
             },
-        shape = ClickableSurfaceDefaults.shape(shape = shape),
+        shape = ClickableSurfaceDefaults.shape(shape = CARD_CORNER_SHAPE),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = TvColors.surface,
             focusedContainerColor = TvColors.surfaceRaised,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-            focusedBorder = Border(BorderStroke(2.2.dp, TvColors.accent), shape = shape),
+            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = CARD_CORNER_SHAPE),
+            focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = CARD_CORNER_SHAPE),
         ),
-        // Scale is handled via GPU graphicsLayer above to keep 60fps smooth without double-scaling
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(shape),
+                .clip(CARD_CORNER_SHAPE),
         ) {
-            // Smooth crossfade between compact poster/thumb art and widescreen backdrop art
-            Crossfade(
-                targetState = activeArtUrl,
-                animationSpec = tween(durationMillis = 220),
-                label = "netflixCardArt",
-                modifier = Modifier.fillMaxSize(),
-            ) { imgUrl ->
-                if (!imgUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = imgUrl,
-                        contentDescription = item.displayTitle,
-                        contentScale = ContentScale.Crop,
-                        alignment = Alignment.TopCenter,
-                        modifier = Modifier.fillMaxSize(),
+            if (!imgUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = imgUrl,
+                    contentDescription = item.displayTitle,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopCenter,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(TvColors.surface),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = TvColors.textFaint,
+                        modifier = Modifier.size(30.dp),
                     )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(TvColors.surface),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Movie,
-                            contentDescription = null,
-                            tint = TvColors.textFaint,
-                            modifier = Modifier.size(30.dp),
-                        )
-                    }
                 }
             }
 
-            // Optional 5-second hover inline trailer video surface
-            if (trailerOverlay != null) {
-                trailerOverlay()
-            }
-
-            // Bottom cinema readability scrim
+            // Cached bottom cinema readability scrim (zero per-frame Brush allocations)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.38f to Color.Transparent,
-                            0.74f to Color(0xB8000000),
-                            1.0f to Color(0xEB000000),
-                        ),
-                    ),
+                    .cardBottomScrim(),
             )
 
             // Top-right badge: Watched checkmark or Remaining time
@@ -728,110 +809,59 @@ fun TvNetflixRailCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(7.dp)
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(Color(0xC0000000))
+                        .clip(BADGE_PILL_SHAPE)
+                        .background(Color(0xCC000000))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
                         text = "${remainingMin}m left",
                         color = TvColors.text,
-                        style = TabularNumStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                        style = TabularNumStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
                     )
                 }
             }
 
-            // Bottom content overlay (compact title when unfocused; ClearLogo + rich metadata when focused)
+            // Bottom title & metadata overlay
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .padding(
-                        start = 10.dp,
-                        end = 10.dp,
-                        bottom = if (progress > 0.01f) 9.dp else 8.dp,
+                        start = 9.dp,
+                        end = 9.dp,
+                        bottom = if (progress > 0.01f) 9.dp else 7.dp,
                     ),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(1.5.dp),
             ) {
-                var logoFailed by remember(item.id, item.logoUrl) { mutableStateOf(false) }
-
-                if (cardState.showExpandedMetadata && !item.logoUrl.isNullOrBlank() && !logoFailed) {
-                    AsyncImage(
-                        model = item.logoUrl,
-                        contentDescription = primaryTitle,
-                        contentScale = ContentScale.Fit,
-                        alignment = Alignment.CenterStart,
-                        onError = { logoFailed = true },
-                        modifier = Modifier
-                            .heightIn(max = 26.dp)
-                            .widthIn(max = 176.dp),
-                    )
-                } else {
+                Text(
+                    text = primaryTitle,
+                    color = if (isFocused) TvColors.text else TvColors.text.copy(alpha = 0.90f),
+                    fontSize = if (usePosterLayout) 11.5.sp else 12.5.sp,
+                    fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (secondaryLine.isNotEmpty()) {
                     Text(
-                        text = primaryTitle,
-                        color = TvColors.text,
-                        fontSize = if (isFocused) 13.5.sp else 12.sp,
-                        fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
+                        text = secondaryLine,
+                        color = if (isFocused) TvColors.textDim else TvColors.textDim.copy(alpha = 0.85f),
+                        style = TabularNumStyle.copy(
+                            fontSize = if (usePosterLayout) 10.sp else 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-
-                AnimatedVisibility(
-                    visible = cardState.showExpandedMetadata,
-                    enter = fadeIn(animationSpec = tween(180)),
-                    exit = fadeOut(animationSpec = tween(120)),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        if (expandedMetaLine.isNotEmpty()) {
-                            Text(
-                                text = expandedMetaLine,
-                                color = TvColors.textDim,
-                                style = TabularNumStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                        }
-                        item.officialRating?.let { rating ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(Color(0x991F1F1F))
-                                    .border(1.dp, TvColors.hairline, RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 5.dp, vertical = 1.dp),
-                            ) {
-                                Text(
-                                    text = rating,
-                                    color = TvColors.textDim,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        item.communityRating?.takeIf { it > 0.0 }?.let { rating ->
-                            Text(
-                                text = String.format(Locale.US, "★ %.1f", rating),
-                                color = TvColors.warn,
-                                style = TabularNumStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
             }
 
-            // Bottom resume progress bar
+            // Unmistakable bottom resume progress bar for Continue Watching
             if (progress > 0.01f) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(3.5.dp)
+                        .height(4.dp)
                         .background(TvColors.meterTrack),
                 ) {
                     Box(
@@ -856,9 +886,30 @@ fun TvPosterCard(
     width: Dp = 148.dp,
     focusRequester: FocusRequester? = null,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    var isFocused by remember { mutableStateOf(false) }
+    val animatedScale by animateFloatAsState(
+        targetValue = if (isFocused) 1.045f else 1.0f,
+        animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
+        label = "posterCardScale",
+    )
+    val imgUrl = remember(item.id, item.posterUrl, item.thumbUrl, item.backdropUrl) {
+        item.posterUrl ?: item.thumbUrl ?: item.backdropUrl
+    }
+    val sub = remember(item.id, item.productionYear, item.isEpisode, item.parentIndexNumber, item.indexNumber, item.isSeries) {
+        buildList {
+            item.productionYear?.let { add(it.toString()) }
+            if (item.isEpisode) {
+                Formatters.formatEpisodeCode(item.parentIndexNumber, item.indexNumber)
+                    .takeIf { it.isNotEmpty() }?.let { add(it) }
+            }
+            if (item.isSeries) add("Series")
+        }.joinToString(" · ")
+    }
+    val progress = if (item.played) 0f else Formatters.playedFraction(item.playbackPositionTicks, item.runtimeTicks)
+
     Column(
         modifier = modifier
+            .zIndex(if (isFocused) 1f else 0f)
             .width(width)
             .wrapContentHeight(),
         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -868,20 +919,28 @@ fun TvPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-            shape = ClickableSurfaceDefaults.shape(shape = shape),
+                .graphicsLayer {
+                    scaleX = animatedScale
+                    scaleY = animatedScale
+                }
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .onFocusChanged { isFocused = it.isFocused },
+            shape = ClickableSurfaceDefaults.shape(shape = CARD_CORNER_SHAPE),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = TvColors.surface,
                 focusedContainerColor = TvColors.surfaceRaised,
             ),
             border = ClickableSurfaceDefaults.border(
-                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-                focusedBorder = Border(BorderStroke(2.2.dp, TvColors.accent), shape = shape),
+                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = CARD_CORNER_SHAPE),
+                focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = CARD_CORNER_SHAPE),
             ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                val imgUrl = item.posterUrl ?: item.thumbUrl ?: item.backdropUrl
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CARD_CORNER_SHAPE),
+            ) {
                 if (!imgUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = imgUrl,
@@ -924,19 +983,18 @@ fun TvPosterCard(
                     }
                 }
 
-                val progress = Formatters.playedFraction(item.playbackPositionTicks, item.runtimeTicks)
-                if (progress > 0.01f && !item.played) {
+                if (progress > 0.01f) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(3.5.dp)
+                            .height(4.dp)
                             .background(TvColors.meterTrack),
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(progress)
-                                .height(3.5.dp)
+                                .fillMaxHeight()
                                 .background(TvColors.accent),
                         )
                     }
@@ -946,21 +1004,13 @@ fun TvPosterCard(
 
         Text(
             text = item.name,
-            color = TvColors.text,
+            color = if (isFocused) TvColors.text else TvColors.text.copy(alpha = 0.90f),
             fontSize = 12.5.sp,
             lineHeight = 16.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val sub = buildList {
-            item.productionYear?.let { add(it.toString()) }
-            if (item.isEpisode) {
-                Formatters.formatEpisodeCode(item.parentIndexNumber, item.indexNumber)
-                    .takeIf { it.isNotEmpty() }?.let { add(it) }
-            }
-            if (item.isSeries) add("Series")
-        }.joinToString(" · ")
         if (sub.isNotEmpty()) {
             Text(
                 text = sub,
@@ -981,9 +1031,43 @@ fun TvLandscapeCard(
     width: Dp = 240.dp,
     focusRequester: FocusRequester? = null,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    var isFocused by remember { mutableStateOf(false) }
+    val animatedScale by animateFloatAsState(
+        targetValue = if (isFocused) 1.045f else 1.0f,
+        animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
+        label = "landscapeCardScale",
+    )
+    val imgUrl = remember(item.id, item.thumbUrl, item.backdropUrl, item.posterUrl) {
+        item.thumbUrl ?: item.backdropUrl ?: item.posterUrl
+    }
+    val primaryTitle = remember(item.id, item.name, item.seriesName, item.isEpisode) {
+        if (item.isEpisode && !item.seriesName.isNullOrBlank()) item.seriesName else item.name
+    }
+    val secondaryLine = remember(
+        item.id,
+        item.isEpisode,
+        item.parentIndexNumber,
+        item.indexNumber,
+        item.name,
+        item.productionYear,
+        item.runtimeTicks,
+    ) {
+        if (item.isEpisode) {
+            Formatters.formatCompactEpisodeLabel(item.parentIndexNumber, item.indexNumber, item.name)
+        } else {
+            listOfNotNull(
+                item.productionYear?.toString(),
+                Formatters.formatRuntimeShort(item.runtimeTicks).takeIf { it.isNotEmpty() },
+            ).joinToString(" · ")
+        }
+    }
+    val posMs = Formatters.ticksToMs(item.playbackPositionTicks)
+    val durMs = Formatters.ticksToMs(item.runtimeTicks)
+    val progress = if (item.played) 0f else Formatters.playedFraction(item.playbackPositionTicks, item.runtimeTicks)
+
     Column(
         modifier = modifier
+            .zIndex(if (isFocused) 1f else 0f)
             .width(width)
             .wrapContentHeight(),
         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -993,20 +1077,28 @@ fun TvLandscapeCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-            shape = ClickableSurfaceDefaults.shape(shape = shape),
+                .graphicsLayer {
+                    scaleX = animatedScale
+                    scaleY = animatedScale
+                }
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                .onFocusChanged { isFocused = it.isFocused },
+            shape = ClickableSurfaceDefaults.shape(shape = CARD_CORNER_SHAPE),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = TvColors.surface,
                 focusedContainerColor = TvColors.surfaceRaised,
             ),
             border = ClickableSurfaceDefaults.border(
-                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-                focusedBorder = Border(BorderStroke(2.2.dp, TvColors.accent), shape = shape),
+                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = CARD_CORNER_SHAPE),
+                focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = CARD_CORNER_SHAPE),
             ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                val imgUrl = item.thumbUrl ?: item.backdropUrl ?: item.posterUrl
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CARD_CORNER_SHAPE),
+            ) {
                 if (!imgUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = imgUrl,
@@ -1030,10 +1122,7 @@ fun TvLandscapeCard(
                     }
                 }
 
-                // Remaining time badge if partially watched
-                val posMs = Formatters.ticksToMs(item.playbackPositionTicks)
-                val durMs = Formatters.ticksToMs(item.runtimeTicks)
-                if (posMs > 0L && durMs > posMs) {
+                if (!item.played && posMs > 0L && durMs > posMs) {
                     val leftMin = ((durMs - posMs) / 60_000L).coerceAtLeast(1L)
                     Box(
                         modifier = Modifier
@@ -1051,19 +1140,18 @@ fun TvLandscapeCard(
                     }
                 }
 
-                val progress = Formatters.playedFraction(item.playbackPositionTicks, item.runtimeTicks)
                 if (progress > 0.01f) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(3.5.dp)
+                            .height(4.dp)
                             .background(TvColors.meterTrack),
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(progress)
-                                .height(3.5.dp)
+                                .fillMaxHeight()
                                 .background(TvColors.accent),
                         )
                     }
@@ -1071,26 +1159,12 @@ fun TvLandscapeCard(
             }
         }
 
-        val primaryTitle = if (item.isEpisode && !item.seriesName.isNullOrBlank()) {
-            item.seriesName
-        } else {
-            item.name
-        }
-        val secondaryLine = if (item.isEpisode) {
-            val code = Formatters.formatEpisodeCode(item.parentIndexNumber, item.indexNumber)
-            listOf(code, item.name).filter { it.isNotBlank() }.joinToString(" · ")
-        } else {
-            listOfNotNull(
-                item.productionYear?.toString(),
-                Formatters.formatRuntimeShort(item.runtimeTicks).takeIf { it.isNotEmpty() },
-            ).joinToString(" · ")
-        }
         Text(
             text = primaryTitle,
-            color = TvColors.text,
+            color = if (isFocused) TvColors.text else TvColors.text.copy(alpha = 0.90f),
             fontSize = 13.sp,
             lineHeight = 17.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
