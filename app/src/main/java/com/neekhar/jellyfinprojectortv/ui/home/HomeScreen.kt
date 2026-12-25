@@ -113,6 +113,8 @@ internal data class FocusedHeroPresentation(
     val slotKey: String,
     val item: MediaItem,
     val badgeLabel: String,
+    /** The focused card widens to 16:9 and plays the trailer inline instead of the Hero stage. */
+    val hostTrailerInCard: Boolean = false,
 )
 
 internal enum class HomeSectionKey {
@@ -120,8 +122,20 @@ internal enum class HomeSectionKey {
     CONTINUE_WATCHING,
     NEXT_UP,
     RECENTLY_ADDED,
+    SUGGESTED,
+    RECOMMENDATIONS,
+    TOP_RATED,
     LIBRARIES,
 }
+
+private val MEDIA_RAIL_SECTIONS = setOf(
+    HomeSectionKey.CONTINUE_WATCHING,
+    HomeSectionKey.NEXT_UP,
+    HomeSectionKey.RECENTLY_ADDED,
+    HomeSectionKey.SUGGESTED,
+    HomeSectionKey.RECOMMENDATIONS,
+    HomeSectionKey.TOP_RATED,
+)
 
 /**
  * Computes the ordered list of populated Home shelf sections so initial focus,
@@ -135,6 +149,9 @@ internal fun computeHomeSectionOrder(
     if (feed.continueWatching.isNotEmpty()) add(HomeSectionKey.CONTINUE_WATCHING)
     if (feed.nextUp.isNotEmpty()) add(HomeSectionKey.NEXT_UP)
     if (feed.recentlyAdded.isNotEmpty()) add(HomeSectionKey.RECENTLY_ADDED)
+    if (feed.suggested.isNotEmpty()) add(HomeSectionKey.SUGGESTED)
+    if (feed.recommendations.any { it.items.isNotEmpty() }) add(HomeSectionKey.RECOMMENDATIONS)
+    if (feed.topRated.isNotEmpty()) add(HomeSectionKey.TOP_RATED)
     if (feed.libraries.isNotEmpty()) add(HomeSectionKey.LIBRARIES)
 }
 
@@ -145,11 +162,7 @@ internal fun computeHomeSectionOrder(
  * or Libraries if no media rails exist.
  */
 internal fun resolveHomeInitialFocusSection(sections: List<HomeSectionKey>): HomeSectionKey? =
-    sections.firstOrNull {
-        it == HomeSectionKey.CONTINUE_WATCHING ||
-            it == HomeSectionKey.NEXT_UP ||
-            it == HomeSectionKey.RECENTLY_ADDED
-    } ?: sections.firstOrNull()
+    sections.firstOrNull { it in MEDIA_RAIL_SECTIONS } ?: sections.firstOrNull()
 
 /**
  * Picks the top-most target when moving Down from the Top Navigation Bar:
@@ -256,7 +269,7 @@ fun HomeScreen(
     }
 
     val knownItems = remember(state.feed) {
-        state.feed.continueWatching + state.feed.nextUp + state.feed.recentlyAdded
+        state.feed.allMediaItems
     }
 
     val effectiveTrailerTarget: TrailerFocusTarget? = remember(
@@ -264,11 +277,12 @@ fun HomeScreen(
         homeContentHasFocus,
         displayedHero?.slotKey,
         displayedHero?.item?.id,
+        displayedHero?.hostTrailerInCard,
     ) {
         if (!trailersEnabled || !homeContentHasFocus) {
             null
         } else {
-            displayedHero?.let { TrailerFocusTarget(it.slotKey, it.item) }
+            displayedHero?.let { TrailerFocusTarget(it.slotKey, it.item, hostInCard = it.hostTrailerInCard) }
         }
     }
 
@@ -505,6 +519,7 @@ fun HomeScreen(
                                     items = state.feed.continueWatching,
                                     preferPosterWhenCompact = false,
                                     pivotSpec = railPivotSpec,
+                                    trailerController = trailerController,
                                     firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
                                     firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
                                     upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
@@ -541,6 +556,7 @@ fun HomeScreen(
                                     items = state.feed.nextUp,
                                     preferPosterWhenCompact = false,
                                     pivotSpec = railPivotSpec,
+                                    trailerController = trailerController,
                                     firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
                                     firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
                                     upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
@@ -577,6 +593,7 @@ fun HomeScreen(
                                     items = state.feed.recentlyAdded,
                                     preferPosterWhenCompact = true,
                                     pivotSpec = railPivotSpec,
+                                    trailerController = trailerController,
                                     firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
                                     firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
                                     upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
@@ -584,6 +601,89 @@ fun HomeScreen(
                                     onItemFocused = { presentation ->
                                         rawFocusedHero = presentation
                                     },
+                                    onItemClick = { item ->
+                                        trailerController.release()
+                                        onOpenItem(item)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Suggested For You — Jellyfin /Users/{uid}/Suggestions
+                        if (state.feed.suggested.isNotEmpty()) {
+                            item(key = "suggested", contentType = "media_rail") {
+                                DiscoveryRailItem(
+                                    section = HomeSectionKey.SUGGESTED,
+                                    title = "Suggested For You",
+                                    rowKeyPrefix = "sg",
+                                    items = state.feed.suggested,
+                                    isLastRowOfSection = true,
+                                    topEntrySection = topEntrySection,
+                                    initialFocusSection = initialFocusSection,
+                                    bottomSection = bottomSection,
+                                    primaryFocusRequester = primaryFocusRequester,
+                                    topEntryFocusRequester = topEntryFocusRequester,
+                                    topBarFocusRequester = topBarFocusRequester,
+                                    onTopEntryAttachedChanged = onTopEntryAttachedChanged,
+                                    pivotSpec = railPivotSpec,
+                                    trailerController = trailerController,
+                                    onItemFocused = { rawFocusedHero = it },
+                                    onItemClick = { item ->
+                                        trailerController.release()
+                                        onOpenItem(item)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Because You Watched X / Starring Y — Jellyfin /Movies/Recommendations
+                        val recommendationRows = state.feed.recommendations.filter { it.items.isNotEmpty() }
+                        recommendationRows.forEachIndexed { rowIdx, row ->
+                            item(key = "rec_${rowIdx}_${row.id}", contentType = "media_rail") {
+                                DiscoveryRailItem(
+                                    section = HomeSectionKey.RECOMMENDATIONS,
+                                    title = row.title,
+                                    rowKeyPrefix = "rc${rowIdx}",
+                                    items = row.items,
+                                    isFirstRowOfSection = rowIdx == 0,
+                                    isLastRowOfSection = rowIdx == recommendationRows.lastIndex,
+                                    topEntrySection = topEntrySection,
+                                    initialFocusSection = initialFocusSection,
+                                    bottomSection = bottomSection,
+                                    primaryFocusRequester = primaryFocusRequester,
+                                    topEntryFocusRequester = topEntryFocusRequester,
+                                    topBarFocusRequester = topBarFocusRequester,
+                                    onTopEntryAttachedChanged = onTopEntryAttachedChanged,
+                                    pivotSpec = railPivotSpec,
+                                    trailerController = trailerController,
+                                    onItemFocused = { rawFocusedHero = it },
+                                    onItemClick = { item ->
+                                        trailerController.release()
+                                        onOpenItem(item)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Top Rated — curated discovery row when Jellyfin has no personal recommendations yet
+                        if (state.feed.topRated.isNotEmpty()) {
+                            item(key = "top_rated", contentType = "media_rail") {
+                                DiscoveryRailItem(
+                                    section = HomeSectionKey.TOP_RATED,
+                                    title = "Top Rated",
+                                    rowKeyPrefix = "tr",
+                                    items = state.feed.topRated,
+                                    isLastRowOfSection = true,
+                                    topEntrySection = topEntrySection,
+                                    initialFocusSection = initialFocusSection,
+                                    bottomSection = bottomSection,
+                                    primaryFocusRequester = primaryFocusRequester,
+                                    topEntryFocusRequester = topEntryFocusRequester,
+                                    topBarFocusRequester = topBarFocusRequester,
+                                    onTopEntryAttachedChanged = onTopEntryAttachedChanged,
+                                    pivotSpec = railPivotSpec,
+                                    trailerController = trailerController,
+                                    onItemFocused = { rawFocusedHero = it },
                                     onItemClick = { item ->
                                         trailerController.release()
                                         onOpenItem(item)
@@ -887,6 +987,60 @@ private fun NetflixHeroStage(
     }
 }
 
+/**
+ * Discovery poster rail (Suggested / Recommendations / Top Rated) with the same top-entry,
+ * initial-focus and bottom-edge wiring as the fixed Home rails. Multi-row sections
+ * (recommendations) only wire top-entry on their first row and bottom clamping on their last.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DiscoveryRailItem(
+    section: HomeSectionKey,
+    title: String,
+    rowKeyPrefix: String,
+    items: List<MediaItem>,
+    isLastRowOfSection: Boolean,
+    topEntrySection: HomeSectionKey?,
+    initialFocusSection: HomeSectionKey?,
+    bottomSection: HomeSectionKey?,
+    primaryFocusRequester: FocusRequester,
+    topEntryFocusRequester: FocusRequester,
+    topBarFocusRequester: FocusRequester?,
+    onTopEntryAttachedChanged: (Boolean) -> Unit,
+    pivotSpec: androidx.compose.foundation.gestures.BringIntoViewSpec,
+    trailerController: TrailerPreviewController,
+    onItemFocused: (FocusedHeroPresentation) -> Unit,
+    onItemClick: (MediaItem) -> Unit,
+    isFirstRowOfSection: Boolean = true,
+) {
+    val isTopEntry = isFirstRowOfSection && topEntrySection == section
+    val isInitial = isFirstRowOfSection && initialFocusSection == section
+    val isBottom = isLastRowOfSection && bottomSection == section
+
+    if (isTopEntry) {
+        DisposableEffect("top_entry_$rowKeyPrefix") {
+            onTopEntryAttachedChanged(true)
+            onDispose { onTopEntryAttachedChanged(false) }
+        }
+    }
+
+    NetflixMediaRail(
+        title = title,
+        rowKeyPrefix = rowKeyPrefix,
+        heroBadgeLabel = title,
+        items = items,
+        preferPosterWhenCompact = true,
+        pivotSpec = pivotSpec,
+        trailerController = trailerController,
+        firstItemPrimaryRequester = if (isInitial) primaryFocusRequester else null,
+        firstItemTopEntryRequester = if (isTopEntry) topEntryFocusRequester else null,
+        upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
+        isBottomSection = isBottom,
+        onItemFocused = onItemFocused,
+        onItemClick = onItemClick,
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NetflixMediaRail(
@@ -896,6 +1050,7 @@ private fun NetflixMediaRail(
     items: List<MediaItem>,
     preferPosterWhenCompact: Boolean,
     pivotSpec: androidx.compose.foundation.gestures.BringIntoViewSpec,
+    trailerController: TrailerPreviewController,
     firstItemPrimaryRequester: FocusRequester?,
     firstItemTopEntryRequester: FocusRequester?,
     upFocusRequester: FocusRequester?,
@@ -952,6 +1107,17 @@ private fun NetflixMediaRail(
                         Modifier
                     }
 
+                    // Poster cards widen to 16:9 on focus and host the trailer inline.
+                    val hostInCard = preferPosterWhenCompact && !item.isEpisode
+                    val cardTrailerLayer: @Composable () -> Unit = {
+                        TrailerPreviewSurface(
+                            controller = trailerController,
+                            slotKey = slotKey,
+                            showBadge = false,
+                            inCardHost = true,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                     TvNetflixRailCard(
                         item = item,
                         onClick = { onItemClick(item) },
@@ -961,6 +1127,7 @@ private fun NetflixMediaRail(
                             null
                         },
                         preferPosterWhenCompact = preferPosterWhenCompact,
+                        isTrailerPlaying = hostInCard && trailerController.isPlayingFor(slotKey),
                         onFocusedChanged = { focused ->
                             if (focused) {
                                 onItemFocused(
@@ -968,10 +1135,12 @@ private fun NetflixMediaRail(
                                         slotKey = slotKey,
                                         item = item,
                                         badgeLabel = heroBadgeLabel,
+                                        hostTrailerInCard = hostInCard,
                                     ),
                                 )
                             }
                         },
+                        trailerLayer = if (hostInCard) cardTrailerLayer else null,
                         modifier = Modifier
                             .then(extraTopEntryMod)
                             .then(upMod)

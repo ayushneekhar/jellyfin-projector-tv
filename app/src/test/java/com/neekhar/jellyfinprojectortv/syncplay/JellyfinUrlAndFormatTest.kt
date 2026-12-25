@@ -19,7 +19,7 @@ class JellyfinUrlAndFormatTest {
             accessToken = "tok1",
         )
         assertEquals(
-            "http://192.168.0.7:8096/Videos/item1/stream?Static=true&MediaSourceId=ms1&api_key=tok1",
+            "http://192.168.0.7:8096/Videos/item1/stream?Static=true&MediaSourceId=ms1&ApiKey=tok1&api_key=tok1",
             direct,
         )
 
@@ -35,6 +35,8 @@ class JellyfinUrlAndFormatTest {
         assertTrue(hls.startsWith("http://192.168.0.7:8096/Videos/item1/master.m3u8?"))
         assertTrue(hls.contains("AudioStreamIndex=2"))
         assertTrue(hls.contains("PlaySessionId=sess1"))
+        // Jellyfin 12.x answers HLS requests carrying only the legacy api_key with 401; ApiKey is required.
+        assertTrue(hls.contains("ApiKey=tok1"))
         assertTrue(hls.contains("api_key=tok1"))
 
         val sub = JellyfinApiClient.buildSubtitleVttUrl(
@@ -45,7 +47,7 @@ class JellyfinUrlAndFormatTest {
             accessToken = "tok1",
         )
         assertEquals(
-            "http://192.168.0.7:8096/Videos/item1/ms1/Subtitles/3/0/Stream.vtt?api_key=tok1",
+            "http://192.168.0.7:8096/Videos/item1/ms1/Subtitles/3/0/Stream.vtt?ApiKey=tok1&api_key=tok1",
             sub,
         )
     }

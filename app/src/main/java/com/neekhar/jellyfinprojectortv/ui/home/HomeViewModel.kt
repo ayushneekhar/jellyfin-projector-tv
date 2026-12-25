@@ -190,7 +190,7 @@ internal fun applyPlaybackSyncEventToHomeFeed(
             }
         } else {
             val fromOtherRail = feed.nextUp.firstOrNull { it.id.equals(event.itemId, ignoreCase = true) }
-                ?: feed.recentlyAdded.firstOrNull { it.id.equals(event.itemId, ignoreCase = true) }
+                ?: feed.allMediaItems.firstOrNull { it.id.equals(event.itemId, ignoreCase = true) }
             if (fromOtherRail != null) {
                 listOf(patch(fromOtherRail)) + feed.continueWatching
             } else {
@@ -211,6 +211,9 @@ internal fun applyPlaybackSyncEventToHomeFeed(
         continueWatching = updatedContinueWatching,
         nextUp = updatedNextUp,
         recentlyAdded = updatedRecentlyAdded,
+        suggested = feed.suggested.map(::patch),
+        recommendations = feed.recommendations.map { row -> row.copy(items = row.items.map(::patch)) },
+        topRated = feed.topRated.map(::patch),
     )
 }
 

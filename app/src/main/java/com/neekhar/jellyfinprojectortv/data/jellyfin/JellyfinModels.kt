@@ -206,6 +206,14 @@ data class JfBaseItemDto(
 )
 
 @Serializable
+data class JfRecommendationDto(
+    @SerialName("Items") val items: List<JfBaseItemDto> = emptyList(),
+    @SerialName("RecommendationType") val recommendationType: String? = null,
+    @SerialName("BaselineItemName") val baselineItemName: String? = null,
+    @SerialName("CategoryId") val categoryId: String? = null,
+)
+
+@Serializable
 data class JfItemsResponse(
     @SerialName("Items") val items: List<JfBaseItemDto> = emptyList(),
     @SerialName("TotalRecordCount") val totalRecordCount: Int = 0,
@@ -985,6 +993,24 @@ data class HomeFeed(
     val nextUp: List<MediaItem> = emptyList(),
     val recentlyAdded: List<MediaItem> = emptyList(),
     val libraries: List<LibraryView> = emptyList(),
+    /** Jellyfin `/Users/{uid}/Suggestions` ("Suggested For You"). */
+    val suggested: List<MediaItem> = emptyList(),
+    /** Jellyfin `/Movies/Recommendations` categories ("Because You Watched X", "Starring Y"). */
+    val recommendations: List<HomeRecommendationRow> = emptyList(),
+    /** Curated library "Top Rated" discovery row, used when Jellyfin has no personal recommendations yet. */
+    val topRated: List<MediaItem> = emptyList(),
+) {
+    /** Every media item shown on Home, in rail order (used for trailer lookups & playback-state patches). */
+    val allMediaItems: List<MediaItem>
+        get() = continueWatching + nextUp + recentlyAdded + suggested +
+            recommendations.flatMap { it.items } + topRated
+}
+
+@Immutable
+data class HomeRecommendationRow(
+    val id: String,
+    val title: String,
+    val items: List<MediaItem>,
 )
 
 enum class LibrarySort(val label: String, val sortBy: String, val sortOrder: String) {

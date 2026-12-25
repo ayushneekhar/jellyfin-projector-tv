@@ -359,10 +359,38 @@ class JellyfinApiClient(
             )
         }
 
+        // Discovery rails: Jellyfin "Suggested For You" + "Because You Watched X" recommendations,
+        // plus a curated Top Rated row used whenever the server has no personal recommendations yet.
+        val suggestionsDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Suggestions?Limit=16&Type=Movie,Series&Fields=$HOME_ITEM_FIELDS",
+                serializer = JfItemsResponse.serializer(),
+            )
+        }
+        val recommendationsDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Movies/Recommendations?UserId=${enc(uid)}&CategoryLimit=3&ItemLimit=12&Fields=$HOME_ITEM_FIELDS",
+                serializer = ListSerializer(JfRecommendationDto.serializer()),
+            )
+        }
+        val topRatedDef = async {
+            executeJson(
+                method = "GET",
+                path = "/Users/${enc(uid)}/Items?Recursive=true&IncludeItemTypes=Movie,Series" +
+                    "&SortBy=CommunityRating,Random&SortOrder=Descending&Limit=16&Fields=$HOME_ITEM_FIELDS",
+                serializer = JfItemsResponse.serializer(),
+            )
+        }
+
         val resumeRes = resumeDef.await()
         val nextUpRes = nextUpDef.await()
         val latestRes = latestDef.await()
         val viewsRes = viewsDef.await()
+        val suggestionsRes = suggestionsDef.await()
+        val recommendationsRes = recommendationsDef.await()
+        val topRatedRes = topRatedDef.await()
 
         val firstErr = listOf(resumeRes, nextUpRes, latestRes, viewsRes)
             .filterIsInstance<JfResult.Err>()
@@ -390,12 +418,28 @@ class JellyfinApiClient(
                 )
             }
 
+        val suggestedItems = (suggestionsRes as? JfResult.Ok)?.data?.items.orEmpty().map { mapItem(it) }
+        val recommendationRows = buildRecommendationRows(
+            (recommendationsRes as? JfResult.Ok)?.data.orEmpty().map { dto ->
+                RawRecommendationCategory(
+                    recommendationType = dto.recommendationType,
+                    baselineItemName = dto.baselineItemName,
+                    categoryId = dto.categoryId,
+                    items = dto.items.map { mapItem(it) },
+                )
+            },
+        )
+        val topRatedItems = (topRatedRes as? JfResult.Ok)?.data?.items.orEmpty().map { mapItem(it) }
+
         JfResult.Ok(
             HomeFeed(
                 continueWatching = resumeItems,
                 nextUp = nextUpItems,
                 recentlyAdded = latestItems,
                 libraries = libraries,
+                suggested = suggestedItems.distinctBy { it.id },
+                recommendations = recommendationRows,
+                topRated = selectTopRatedDiscoveryRow(recommendationRows, topRatedItems),
             ),
         )
     }
@@ -1221,6 +1265,16 @@ class JellyfinApiClient(
             return "$base/Items/${enc(personId)}/Images/Primary?fillWidth=$fillWidth&quality=$quality$tagPart"
         }
 
+        /**
+         * Query-string auth for URLs handed to ExoPlayer / Coil. Jellyfin 10.9+ (and 12.x, which
+         * rejects the legacy `api_key` with HTTP 401 on HLS/Trickplay) reads `ApiKey`; older servers
+         * read `api_key`, so both are sent.
+         */
+        fun authQuery(accessToken: String): String {
+            val tok = enc(accessToken)
+            return "ApiKey=$tok&api_key=$tok"
+        }
+
         fun buildDirectPlayUrl(
             serverUrl: String,
             itemId: String,
@@ -1228,7 +1282,7 @@ class JellyfinApiClient(
             accessToken: String,
         ): String {
             val base = serverUrl.trim().trimEnd('/')
-            return "$base/Videos/${enc(itemId)}/stream?Static=true&MediaSourceId=${enc(mediaSourceId)}&api_key=${enc(accessToken)}"
+            return "$base/Videos/${enc(itemId)}/stream?Static=true&MediaSourceId=${enc(mediaSourceId)}&${authQuery(accessToken)}"
         }
 
         fun buildHlsFallbackUrl(
@@ -1268,7 +1322,7 @@ class JellyfinApiClient(
                 if (audioStreamIndex != null) {
                     append("&AudioStreamIndex=").append(audioStreamIndex)
                 }
-                append("&api_key=").append(enc(accessToken))
+                append("&").append(authQuery(accessToken))
             }
         }
 
@@ -1280,7 +1334,7 @@ class JellyfinApiClient(
             accessToken: String,
         ): String {
             val base = serverUrl.trim().trimEnd('/')
-            return "$base/Videos/${enc(itemId)}/${enc(mediaSourceId)}/Subtitles/$streamIndex/0/Stream.vtt?api_key=${enc(accessToken)}"
+            return "$base/Videos/${enc(itemId)}/${enc(mediaSourceId)}/Subtitles/$streamIndex/0/Stream.vtt?${authQuery(accessToken)}"
         }
 
         fun buildTrickplayTileUrl(
@@ -1292,7 +1346,7 @@ class JellyfinApiClient(
             accessToken: String,
         ): String {
             val base = serverUrl.trim().trimEnd('/')
-            return "$base/Videos/${enc(itemId)}/Trickplay/$width/$tileIndex.jpg?mediaSourceId=${enc(mediaSourceId)}&api_key=${enc(accessToken)}"
+            return "$base/Videos/${enc(itemId)}/Trickplay/$width/$tileIndex.jpg?mediaSourceId=${enc(mediaSourceId)}&${authQuery(accessToken)}"
         }
 
         fun resolveLogoUrl(
@@ -1338,3 +1392,52 @@ class JellyfinApiClient(
         }
     }
 }
+
+/** One `/Movies/Recommendations` category after item mapping (kept free of serialization for unit tests). */
+internal data class RawRecommendationCategory(
+    val recommendationType: String?,
+    val baselineItemName: String?,
+    val categoryId: String?,
+    val items: List<MediaItem>,
+)
+
+/**
+ * Human titles for Jellyfin `RecommendationType` values, matching jellyfin-web wording.
+ */
+internal fun buildRecommendationRowTitle(recommendationType: String?, baselineItemName: String?): String {
+    val baseline = baselineItemName?.trim().orEmpty()
+    if (baseline.isEmpty()) return "Recommended For You"
+    return when (recommendationType?.trim()) {
+        "SimilarToRecentlyPlayed" -> "Because You Watched $baseline"
+        "SimilarToLikedItem" -> "Because You Liked $baseline"
+        "HasDirectorFromRecentlyPlayed", "HasLikedDirector" -> "Directed by $baseline"
+        "HasActorFromRecentlyPlayed", "HasLikedActor" -> "Starring $baseline"
+        else -> "Recommended: $baseline"
+    }
+}
+
+/**
+ * Maps Jellyfin recommendation categories into Home rows: drops empty categories, de-duplicates
+ * items inside each row, and de-duplicates identical row titles.
+ */
+internal fun buildRecommendationRows(categories: List<RawRecommendationCategory>): List<HomeRecommendationRow> {
+    val seenTitles = HashSet<String>()
+    return categories.mapIndexedNotNull { idx, cat ->
+        val items = cat.items.distinctBy { it.id }
+        if (items.isEmpty()) return@mapIndexedNotNull null
+        val title = buildRecommendationRowTitle(cat.recommendationType, cat.baselineItemName)
+        if (!seenTitles.add(title.lowercase())) return@mapIndexedNotNull null
+        val id = cat.categoryId?.trim()?.takeIf { it.isNotEmpty() } ?: "rec$idx"
+        HomeRecommendationRow(id = "${cat.recommendationType.orEmpty()}_$id", title = title, items = items)
+    }
+}
+
+/**
+ * The curated Top Rated row is a fallback: it is shown only when Jellyfin returned no
+ * personal recommendations (e.g. a fresh account with little watch history).
+ */
+internal fun selectTopRatedDiscoveryRow(
+    recommendations: List<HomeRecommendationRow>,
+    topRated: List<MediaItem>,
+): List<MediaItem> =
+    if (recommendations.isEmpty()) topRated.distinctBy { it.id } else emptyList()

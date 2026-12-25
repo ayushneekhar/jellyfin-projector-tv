@@ -8,11 +8,27 @@ import com.neekhar.jellyfinprojectortv.core.ui.computeNetflixRailCardState
 import com.neekhar.jellyfinprojectortv.core.ui.computeRailFocusBoundary
 import com.neekhar.jellyfinprojectortv.core.ui.computeTopBarVisualMetrics
 import com.neekhar.jellyfinprojectortv.data.jellyfin.HomeFeed
+import com.neekhar.jellyfinprojectortv.data.jellyfin.HomeRecommendationRow
+import com.neekhar.jellyfinprojectortv.data.jellyfin.RawRecommendationCategory
+import com.neekhar.jellyfinprojectortv.data.jellyfin.buildRecommendationRowTitle
+import com.neekhar.jellyfinprojectortv.data.jellyfin.buildRecommendationRows
+import com.neekhar.jellyfinprojectortv.data.jellyfin.selectTopRatedDiscoveryRow
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibraryView
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaStreamInfo
 import com.neekhar.jellyfinprojectortv.data.trailer.MEDIA_PREVIEW_CLIP_DURATION_MS
+import com.neekhar.jellyfinprojectortv.data.trailer.PreviewClipDelivery
+import com.neekhar.jellyfinprojectortv.data.trailer.ResolvedTrailerStream
+import com.neekhar.jellyfinprojectortv.data.trailer.YOUTUBE_MAX_REFRESH_ATTEMPTS
+import com.neekhar.jellyfinprojectortv.data.trailer.YOUTUBE_PREVIEW_MAX_DURATION_MS
+import com.neekhar.jellyfinprojectortv.data.trailer.YOUTUBE_RANGE_CHUNK_BYTES
+import com.neekhar.jellyfinprojectortv.data.trailer.choosePreviewClipDelivery
+import com.neekhar.jellyfinprojectortv.data.trailer.extractInnerTubePlayability
+import com.neekhar.jellyfinprojectortv.data.trailer.isYouTubeMediaHost
+import com.neekhar.jellyfinprojectortv.data.trailer.parseYouTubeContentLength
+import com.neekhar.jellyfinprojectortv.data.trailer.planNextRangeChunk
+import com.neekhar.jellyfinprojectortv.data.trailer.planYouTubeResume
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerCandidate
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerSource
@@ -27,6 +43,7 @@ import com.neekhar.jellyfinprojectortv.ui.home.canRequestFocusSafely
 import com.neekhar.jellyfinprojectortv.ui.home.computeHomeSectionOrder
 import com.neekhar.jellyfinprojectortv.ui.home.resolveHomeInitialFocusSection
 import com.neekhar.jellyfinprojectortv.ui.home.resolveHomeTopEntrySection
+import com.neekhar.jellyfinprojectortv.ui.home.shouldAdvanceTrailerFallback
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -261,15 +278,26 @@ class NetflixRailAndTrailerTest {
     }
 
     @Test
-    fun `computePreviewClipStartMs skips opening credits and clamps safely`() {
+    fun `computePreviewClipStartMs starts about 20 percent in and clamps safely`() {
         // Short 2-min video -> start at 0
         assertEquals(0L, computePreviewClipStartMs(Formatters.msToTicks(120_000L)))
-        // 45-min episode -> 12% = 5.4 min = 324_000ms
-        assertEquals(324_000L, computePreviewClipStartMs(Formatters.msToTicks(45L * 60_000L)))
-        // 3-hour movie -> clamped to 10 min cap (600_000ms)
-        assertEquals(600_000L, computePreviewClipStartMs(Formatters.msToTicks(180L * 60_000L)))
-        // 10-min short -> 12% is 72s, raised to 90s minimum
-        assertEquals(90_000L, computePreviewClipStartMs(Formatters.msToTicks(10L * 60_000L)))
+        // 45-min episode -> 20% = 9 min
+        assertEquals(540_000L, computePreviewClipStartMs(Formatters.msToTicks(45L * 60_000L)))
+        // 3-hour movie -> 36 min clamped to 30 min cap
+        assertEquals(1_800_000L, computePreviewClipStartMs(Formatters.msToTicks(180L * 60_000L)))
+        // 10-min short -> 20% = 120s
+        assertEquals(120_000L, computePreviewClipStartMs(Formatters.msToTicks(10L * 60_000L)))
+        // 6-min short -> 20% = 72s, raised to 90s minimum
+        assertEquals(90_000L, computePreviewClipStartMs(Formatters.msToTicks(6L * 60_000L)))
+    }
+
+    @Test
+    fun `choosePreviewClipDelivery direct-plays hardware codecs and transcodes the rest`() {
+        assertEquals(PreviewClipDelivery.DIRECT, choosePreviewClipDelivery("hevc", "mkv"))
+        assertEquals(PreviewClipDelivery.DIRECT, choosePreviewClipDelivery("h264", "mov,mp4,m4a,3gp,3g2,mj2"))
+        assertEquals(PreviewClipDelivery.DIRECT, choosePreviewClipDelivery(null, null))
+        assertEquals(PreviewClipDelivery.HLS_TRANSCODE, choosePreviewClipDelivery("vc1", "mkv"))
+        assertEquals(PreviewClipDelivery.HLS_TRANSCODE, choosePreviewClipDelivery("h264", "asf"))
     }
 
     @Test
@@ -301,31 +329,150 @@ class NetflixRailAndTrailerTest {
         assertNotNull(resolved)
         assertEquals(TrailerSource.MEDIA_PREVIEW_CLIP, resolved!!.source)
         assertTrue(resolved.isClipFallback)
+        assertFalse(resolved.isServerTranscode)
         assertTrue(resolved.url.contains("/Videos/mov99/stream?Static=true"))
-        assertEquals(600_000L, resolved.startPositionMs)
+        assertTrue(resolved.url.contains("ApiKey=tok"))
+        // 166 min * 20% = 33.2 min, clamped to the 30 min cap
+        assertEquals(1_800_000L, resolved.startPositionMs)
         assertEquals(MEDIA_PREVIEW_CLIP_DURATION_MS, resolved.maxDurationMs)
+
+        // Direct clip fails in ExoPlayer -> server HLS transcode (H.264/AAC) with its own PlaySessionId
+        val hls = resolver.resolveFallback(movie, resolved)
+        assertNotNull(hls)
+        assertTrue(hls!!.isHls)
+        assertTrue(hls.isServerTranscode)
+        assertTrue(hls.url.contains("/Videos/mov99/master.m3u8?"))
+        assertTrue(hls.url.contains("ApiKey=tok"))
+        assertTrue(hls.url.contains("PlaySessionId=${hls.playSessionId}"))
+        assertEquals(1_800_000L, hls.startPositionMs)
+
+        // The failure is remembered: the next hover goes straight to the HLS clip
+        assertEquals(hls, resolver.resolveTrailer(movie))
+
+        // HLS also fails -> nothing left, preview quietly keeps the backdrop
+        assertNull(resolver.resolveFallback(movie, hls))
+    }
+
+    @Test
+    fun `failed YouTube trailer falls back to the Jellyfin preview clip`() = runBlocking {
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("[]".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val api = JellyfinApiClient(okHttp)
+        api.updateSession(
+            StoredSession(
+                serverUrl = "http://192.168.0.7:8096",
+                accessToken = "tok",
+                userId = "u1",
+                deviceId = "jptv-1",
+            ),
+        )
+        val resolver = TrailerResolver(api, okHttp)
+        val movie = sampleMediaItem(id = "mov7", name = "Thunderbolts*", runtimeMinutes = 127L)
+        val youtube = ResolvedTrailerStream(
+            url = "https://rr2---sn-x.googlevideo.com/videoplayback?itag=136&clen=9910886",
+            source = TrailerSource.YOUTUBE_INNERTUBE,
+            videoId = "7rs_HhSA7XY",
+        )
+
+        val next = resolver.resolveFallback(movie, youtube)
+        assertNotNull(next)
+        assertEquals(TrailerSource.MEDIA_PREVIEW_CLIP, next!!.source)
+        assertTrue(next.url.contains("/Videos/mov7/stream?Static=true"))
+        assertEquals("mov7", next.itemId)
+    }
+
+    // ------------------------------------------------------------------ YouTube range chunking & resume
+
+    @Test
+    fun `YouTube byte ranges are bounded and resume plans respect attempts and duration`() {
+        assertTrue(isYouTubeMediaHost("rr2---sn-5jucgv5qc5oq-cage7.googlevideo.com"))
+        assertFalse(isYouTubeMediaHost("192.168.0.7"))
+        assertFalse(isYouTubeMediaHost(null))
+
+        assertEquals(9_910_886L, parseYouTubeContentLength("expire=1&itag=136&clen=9910886&dur=150.1"))
+        assertNull(parseYouTubeContentLength("itag=136&dur=150.1"))
+        assertNull(parseYouTubeContentLength(null))
+
+        assertEquals(YOUTUBE_RANGE_CHUNK_BYTES, planNextRangeChunk(0L, 9_910_886L))
+        assertEquals(10_886L, planNextRangeChunk(9_900_000L, 9_910_886L))
+        assertEquals(0L, planNextRangeChunk(9_910_886L, 9_910_886L))
+
+        val resume = planYouTubeResume(refreshAttempt = 0, resumeAtMs = 18_000L)
+        assertNotNull(resume)
+        assertEquals(18_000L, resume!!.startPositionMs)
+        assertEquals(YOUTUBE_PREVIEW_MAX_DURATION_MS - 18_000L, resume.remainingMs)
+        assertNull(planYouTubeResume(refreshAttempt = YOUTUBE_MAX_REFRESH_ATTEMPTS, resumeAtMs = 5_000L))
+        assertNull(planYouTubeResume(refreshAttempt = 0, resumeAtMs = YOUTUBE_PREVIEW_MAX_DURATION_MS - 1_000L))
+    }
+
+    @Test
+    fun `fallback policy and InnerTube playability diagnostics`() {
+        val yt = ResolvedTrailerStream(url = "https://x.googlevideo.com/v", source = TrailerSource.YOUTUBE_INNERTUBE)
+        val clip = ResolvedTrailerStream(url = "http://jf/Videos/1/stream", source = TrailerSource.MEDIA_PREVIEW_CLIP)
+        assertTrue(shouldAdvanceTrailerFallback(yt, afterFirstFrame = false))
+        assertFalse(shouldAdvanceTrailerFallback(yt, afterFirstFrame = true))
+        assertTrue(shouldAdvanceTrailerFallback(clip, afterFirstFrame = true))
+
+        assertEquals(
+            "LOGIN_REQUIRED: Sign in to confirm you're not a bot",
+            extractInnerTubePlayability(
+                """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}""",
+            ),
+        )
+        assertEquals("OK", extractInnerTubePlayability("""{"playabilityStatus":{"status":"OK"}}"""))
+        assertEquals("unparseable", extractInnerTubePlayability("not json"))
+        assertFalse(yt.describe().contains("googlevideo"))
     }
 
     // ------------------------------------------------------------------ Zero-Layout-Thrash Card & Top Bar Logic
 
     @Test
-    fun `computeNetflixRailCardState keeps width and height strictly constant on focus`() {
+    fun `computeNetflixRailCardState keeps landscape geometry constant and widens focused posters to 16x9`() {
         val landscapeUnfocused = computeNetflixRailCardState(isFocused = false, preferPoster = false)
-        val landscapeFocused = computeNetflixRailCardState(isFocused = true, preferPoster = false)
+        val landscapeFocused = computeNetflixRailCardState(isFocused = true, preferPoster = false, isExpanded = true)
         val posterUnfocused = computeNetflixRailCardState(isFocused = false, preferPoster = true)
-        val posterFocused = computeNetflixRailCardState(isFocused = true, preferPoster = true)
+        val posterFocusedDwelling = computeNetflixRailCardState(isFocused = true, preferPoster = true)
+        val posterExpanded = computeNetflixRailCardState(isFocused = true, preferPoster = true, isExpanded = true)
+        val posterExpandedPlaying = computeNetflixRailCardState(
+            isFocused = true,
+            isTrailerPlaying = true,
+            preferPoster = true,
+            isExpanded = true,
+        )
 
-        // ZERO width/height layout animation on focus (pure GPU graphicsLayer scale instead)
+        // Landscape cards never change size (pure GPU scale)
         assertEquals(landscapeUnfocused.targetWidthDp, landscapeFocused.targetWidthDp, 0.001f)
         assertEquals(landscapeUnfocused.targetHeightDp, landscapeFocused.targetHeightDp, 0.001f)
-        assertEquals(posterUnfocused.targetWidthDp, posterFocused.targetWidthDp, 0.001f)
-        assertEquals(posterUnfocused.targetHeightDp, posterFocused.targetHeightDp, 0.001f)
-
         assertTrue(landscapeFocused.scale > landscapeUnfocused.scale)
         assertTrue(landscapeFocused.borderWidthDp > landscapeUnfocused.borderWidthDp)
-        assertTrue(posterFocused.scale > posterUnfocused.scale)
         assertTrue(landscapeUnfocused.useWideBackdropArt)
+
+        // Poster stays 2:3 while the focus dwell runs (no relayout during D-pad scrubbing)
+        assertEquals(posterUnfocused.targetWidthDp, posterFocusedDwelling.targetWidthDp, 0.001f)
+        assertTrue(posterFocusedDwelling.scale > posterUnfocused.scale)
         assertFalse(posterUnfocused.useWideBackdropArt)
+        assertFalse(posterFocusedDwelling.useWideBackdropArt)
+
+        // After the dwell it widens to 16:9 at the same height with wide backdrop art
+        assertEquals(posterUnfocused.targetHeightDp, posterExpanded.targetHeightDp, 0.001f)
+        assertEquals(16f / 9f, posterExpanded.targetWidthDp / posterExpanded.targetHeightDp, 0.001f)
+        assertTrue(posterExpanded.useWideBackdropArt)
+        assertFalse(posterExpanded.showTrailerLayer)
+        assertTrue(posterExpandedPlaying.showTrailerLayer)
+
+        // Unfocused cards never expand or show trailers, even if a stale expanded flag is passed
+        val posterStale = computeNetflixRailCardState(isFocused = false, isTrailerPlaying = true, preferPoster = true, isExpanded = true)
+        assertEquals(posterUnfocused.targetWidthDp, posterStale.targetWidthDp, 0.001f)
+        assertFalse(posterStale.showTrailerLayer)
     }
 
     @Test
@@ -426,6 +573,69 @@ class NetflixRailAndTrailerTest {
         val withoutSyncPlay = computeHomeSectionOrder(feed, hasSyncPlayBanner = false)
         assertEquals(HomeSectionKey.CONTINUE_WATCHING, resolveHomeTopEntrySection(withoutSyncPlay))
         assertEquals(HomeSectionKey.CONTINUE_WATCHING, resolveHomeInitialFocusSection(withoutSyncPlay))
+    }
+
+    @Test
+    fun `discovery rails follow Recently Added and precede Libraries`() {
+        val feed = HomeFeed(
+            recentlyAdded = listOf(sampleMediaItem(id = "ra1", name = "Dune")),
+            suggested = listOf(sampleMediaItem(id = "sg1", name = "The Machinist")),
+            recommendations = listOf(
+                HomeRecommendationRow(
+                    id = "SimilarToRecentlyPlayed_1",
+                    title = "Because You Watched Real Steel",
+                    items = listOf(sampleMediaItem(id = "rc1", name = "Heat")),
+                ),
+            ),
+            topRated = listOf(sampleMediaItem(id = "tr1", name = "Coco")),
+            libraries = listOf(LibraryView("lib1", "Movies", "movies", null)),
+        )
+        assertEquals(
+            listOf(
+                HomeSectionKey.RECENTLY_ADDED,
+                HomeSectionKey.SUGGESTED,
+                HomeSectionKey.RECOMMENDATIONS,
+                HomeSectionKey.TOP_RATED,
+                HomeSectionKey.LIBRARIES,
+            ),
+            computeHomeSectionOrder(feed, hasSyncPlayBanner = false),
+        )
+        assertEquals(listOf("ra1", "sg1", "rc1", "tr1"), feed.allMediaItems.map { it.id })
+
+        // Discovery-only Home (fresh account): initial focus lands on the first discovery rail
+        val discoveryOnly = HomeFeed(
+            suggested = listOf(sampleMediaItem(id = "sg1", name = "The Machinist")),
+            libraries = listOf(LibraryView("lib1", "Movies", "movies", null)),
+        )
+        assertEquals(
+            HomeSectionKey.SUGGESTED,
+            resolveHomeInitialFocusSection(computeHomeSectionOrder(discoveryOnly, hasSyncPlayBanner = false)),
+        )
+    }
+
+    @Test
+    fun `recommendation categories map to titled rows with Top Rated as the empty fallback`() {
+        assertEquals("Because You Watched Real Steel", buildRecommendationRowTitle("SimilarToRecentlyPlayed", "Real Steel"))
+        assertEquals("Because You Liked Coco", buildRecommendationRowTitle("SimilarToLikedItem", "Coco"))
+        assertEquals("Starring Robert Pattinson", buildRecommendationRowTitle("HasActorFromRecentlyPlayed", "Robert Pattinson"))
+        assertEquals("Directed by Denis Villeneuve", buildRecommendationRowTitle("HasDirectorFromRecentlyPlayed", "Denis Villeneuve"))
+        assertEquals("Recommended For You", buildRecommendationRowTitle("SimilarToRecentlyPlayed", "  "))
+
+        val heat = sampleMediaItem(id = "heat", name = "Heat")
+        val rows = buildRecommendationRows(
+            listOf(
+                RawRecommendationCategory("SimilarToRecentlyPlayed", "Real Steel", "c1", listOf(heat, heat)),
+                RawRecommendationCategory("SimilarToRecentlyPlayed", "Real Steel", "c2", listOf(heat)),
+                RawRecommendationCategory("HasActorFromRecentlyPlayed", "Robert Pattinson", "c3", emptyList()),
+            ),
+        )
+        assertEquals(1, rows.size)
+        assertEquals("Because You Watched Real Steel", rows[0].title)
+        assertEquals(listOf("heat"), rows[0].items.map { it.id })
+
+        val coco = sampleMediaItem(id = "coco", name = "Coco")
+        assertEquals(listOf("coco"), selectTopRatedDiscoveryRow(emptyList(), listOf(coco, coco)).map { it.id })
+        assertTrue(selectTopRatedDiscoveryRow(rows, listOf(coco)).isEmpty())
     }
 
     @Test

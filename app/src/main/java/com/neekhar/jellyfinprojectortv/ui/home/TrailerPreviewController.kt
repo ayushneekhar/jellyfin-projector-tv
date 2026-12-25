@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,17 +56,27 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.trailer.ChunkedRangeDataSource
 import com.neekhar.jellyfinprojectortv.data.trailer.ResolvedTrailerStream
+import com.neekhar.jellyfinprojectortv.data.trailer.TrailerLog
 import com.neekhar.jellyfinprojectortv.data.trailer.TrailerResolver
+import com.neekhar.jellyfinprojectortv.data.trailer.TrailerSource
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.net.URI
 import java.util.concurrent.atomic.AtomicReference
@@ -73,7 +84,45 @@ import java.util.concurrent.atomic.AtomicReference
 internal const val TRAILER_HOVER_DELAY_MS = 3_500L
 private const val TRAILER_AUDIBLE_VOLUME = 0.42f
 private const val TRAILER_MAX_BUFFER_BYTES = 8 * 1024 * 1024 // 8 MB RAM cap for 1.78 GB projector
+/** If no video frame appears within this window the stream is treated as failed and the next fallback starts. */
+internal const val TRAILER_FIRST_FRAME_TIMEOUT_MS = 12_000L
 
+/**
+ * Decides whether a playback failure should advance to the next fallback stream.
+ * Failures before the first frame always fall back. Once a real trailer is on screen, a mid-play
+ * failure (typically YouTube's PO-token 403 after a few MB) just ends the preview quietly instead of
+ * jumping into an unrelated movie clip.
+ */
+internal fun shouldAdvanceTrailerFallback(stream: ResolvedTrailerStream, afterFirstFrame: Boolean): Boolean =
+    !afterFirstFrame || stream.isClipFallback
+
+/** A stream that failed while previewing, with enough context to pick the next step. */
+internal data class TrailerStreamFailure(
+    val slotKey: String,
+    val item: MediaItem,
+    val stream: ResolvedTrailerStream,
+    val afterFirstFrame: Boolean,
+    val positionMs: Long,
+)
+
+/** Log-safe one-line summary of an ExoPlayer error, including the HTTP status for bad responses. */
+@OptIn(UnstableApi::class)
+internal fun describePlaybackError(error: PlaybackException): String = buildString {
+    append(error.errorCodeName).append(" (").append(error.errorCode).append(")")
+    var cause: Throwable? = error.cause
+    var depth = 0
+    while (cause != null && depth < 4) {
+        if (cause is HttpDataSource.InvalidResponseCodeException) {
+            append(" HTTP ").append(cause.responseCode)
+            cause.dataSpec.uri.host?.let { append(" host=").append(it) }
+        } else {
+            append(" <- ").append(cause.javaClass.simpleName)
+            cause.message?.take(160)?.let { append(": ").append(it) }
+        }
+        cause = cause.cause
+        depth++
+    }
+}
 /**
  * Identifies which focused UI surface (Hero item / focused rail card) is eligible for
  * 3.5-second dwell inline Hero preview playback.
@@ -82,6 +131,8 @@ private const val TRAILER_MAX_BUFFER_BYTES = 8 * 1024 * 1024 // 8 MB RAM cap for
 data class TrailerFocusTarget(
     val slotKey: String,
     val item: MediaItem,
+    /** True when the focused rail card expands to 16:9 and hosts the video itself (Hero keeps its backdrop). */
+    val hostInCard: Boolean = false,
 )
 
 @OptIn(UnstableApi::class)
@@ -96,6 +147,15 @@ class TrailerPreviewController internal constructor(
     private var mediaSourceFactory: DefaultMediaSourceFactory? = null
     private var boundTextureView: TextureView? = null
     private var playerListener: Player.Listener? = null
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Invoked on the main thread when the active stream fails. */
+    internal var onStreamFailed: ((TrailerStreamFailure) -> Unit)? = null
+
+    var activeItem by mutableStateOf<MediaItem?>(null)
+        internal set
+    var activeHostInCard by mutableStateOf(false)
+        internal set
 
     var activeSlotKey by mutableStateOf<String?>(null)
         internal set
@@ -120,7 +180,19 @@ class TrailerPreviewController internal constructor(
 
     fun toggleMute() {
         isMuted = !isMuted
-        exoPlayer?.volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
+        exoPlayer?.let { applyAudioState(it) }
+    }
+
+    /**
+     * While muted the audio track is disabled entirely, so the Cortex-A53 never spends CPU on
+     * FFmpeg EAC3/DTS decoding for a silent preview.
+     */
+    private fun applyAudioState(exo: ExoPlayer) {
+        exo.volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
+        exo.trackSelectionParameters = exo.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, isMuted)
+            .build()
     }
 
     private fun ensurePlayer(): ExoPlayer {
@@ -145,7 +217,9 @@ class TrailerPreviewController internal constructor(
             .build()
 
         val httpFactory = OkHttpDataSource.Factory(previewOkHttp)
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        // googlevideo.com rejects ExoPlayer's open-ended `Range: bytes=0-` with HTTP 403; split into bounded ranges.
+        val chunkedHttpFactory = ChunkedRangeDataSource.Factory(httpFactory)
+        val dataSourceFactory = DefaultDataSource.Factory(context, chunkedHttpFactory)
         val msFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -165,8 +239,9 @@ class TrailerPreviewController internal constructor(
 
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
-                if (activeSlotKey != null) {
+                if (activeSlotKey != null && !firstFrameRendered) {
                     firstFrameRendered = true
+                    TrailerLog.d("first frame slot=$activeSlotKey ${activeStream?.describe().orEmpty()}")
                 }
             }
 
@@ -179,26 +254,53 @@ class TrailerPreviewController internal constructor(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
+                    TrailerLog.d("ended slot=$activeSlotKey")
                     stop()
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Silent graceful degradation back to crisp backdrop artwork
+                val stream = activeStream
+                val item = activeItem
+                val slot = activeSlotKey
+                val afterFirstFrame = firstFrameRendered
+                val positionMs = exoPlayer?.currentPosition ?: 0L
+                TrailerLog.w(
+                    "player error slot=$slot afterFirstFrame=$afterFirstFrame pos=${positionMs}ms " +
+                        "${stream?.describe().orEmpty()}: ${describePlaybackError(error)}",
+                    error,
+                )
                 stop()
+                if (stream != null && item != null && slot != null) {
+                    onStreamFailed?.invoke(
+                        TrailerStreamFailure(
+                            slotKey = slot,
+                            item = item,
+                            stream = stream,
+                            afterFirstFrame = afterFirstFrame,
+                            positionMs = positionMs,
+                        ),
+                    )
+                }
             }
         }
 
-        val exo = ExoPlayer.Builder(context)
+        // FFmpeg extension decodes AC3/EAC3/DTS/TrueHD (no hardware decoder on the Lumio Arc 7);
+        // decoder fallback lets a busy hardware video decoder fall back instead of erroring.
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
+
+        val exo = ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(msFactory)
             .setAudioAttributes(audioAttrs, false)
             .build()
             .apply {
-                volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
                 repeatMode = Player.REPEAT_MODE_OFF
                 addListener(listener)
             }
+        applyAudioState(exo)
 
         mediaSourceFactory = msFactory
         playerListener = listener
@@ -225,17 +327,26 @@ class TrailerPreviewController internal constructor(
         }
     }
 
-    fun startStream(slotKey: String, stream: ResolvedTrailerStream) {
+    fun startStream(
+        slotKey: String,
+        stream: ResolvedTrailerStream,
+        item: MediaItem,
+        hostInCard: Boolean = false,
+    ) {
         val player = ensurePlayer()
         val msFactory = mediaSourceFactory ?: return
 
+        stopServerTranscode(activeStream)
         activeUserAgentRef.set(stream.userAgent)
         firstFrameRendered = false
         videoWidth = 0
         videoHeight = 0
         activeStream = stream
+        activeItem = item
+        activeHostInCard = hostInCard
         activeSlotKey = slotKey
         playbackSessionId++
+        TrailerLog.d("start slot=$slotKey host=${if (hostInCard) "card" else "hero"} ${stream.describe()}")
 
         val videoItemBuilder = ExoMediaItem.Builder().setUri(stream.url)
         if (stream.isHls) {
@@ -251,7 +362,7 @@ class TrailerPreviewController internal constructor(
 
         player.stop()
         player.clearMediaItems()
-        player.volume = if (isMuted) 0f else TRAILER_AUDIBLE_VOLUME
+        applyAudioState(player)
         player.repeatMode = Player.REPEAT_MODE_OFF
         if (stream.startPositionMs > 0L) {
             player.setMediaSource(finalSource, stream.startPositionMs)
@@ -262,9 +373,36 @@ class TrailerPreviewController internal constructor(
         player.playWhenReady = true
     }
 
+    /** Treats a stream that never produced a frame as failed (stalled CDN, silent decoder hang). */
+    internal fun onFirstFrameTimeout(sessionId: Int) {
+        if (sessionId != playbackSessionId || firstFrameRendered) return
+        val stream = activeStream ?: return
+        val item = activeItem ?: return
+        val slot = activeSlotKey ?: return
+        TrailerLog.w(
+            "no first frame after ${TRAILER_FIRST_FRAME_TIMEOUT_MS}ms slot=$slot ${stream.describe()} " +
+                "state=${exoPlayer?.playbackState}",
+        )
+        stop()
+        onStreamFailed?.invoke(
+            TrailerStreamFailure(slotKey = slot, item = item, stream = stream, afterFirstFrame = false, positionMs = 0L),
+        )
+    }
+
+    private fun stopServerTranscode(stream: ResolvedTrailerStream?) {
+        val psid = stream?.playSessionId?.takeIf { it.isNotBlank() } ?: return
+        ioScope.launch {
+            runCatching { jellyfinApi.stopActiveEncodings(psid) }
+                .onFailure { TrailerLog.w("stopActiveEncodings failed for preview", it) }
+        }
+    }
+
     fun stop() {
+        stopServerTranscode(activeStream)
         activeSlotKey = null
         activeStream = null
+        activeItem = null
+        activeHostInCard = false
         firstFrameRendered = false
         videoWidth = 0
         videoHeight = 0
@@ -357,6 +495,50 @@ fun rememberTrailerPreviewController(
         }
     }
 
+    // Fallback chain on player errors: YouTube/remote/local -> direct Jellyfin clip -> HLS clip.
+    val currentTarget by rememberUpdatedState(focusedTarget)
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentKnownItems by rememberUpdatedState(knownItems)
+    val fallbackScope = rememberCoroutineScope()
+    DisposableEffect(controller, trailerResolver) {
+        controller.onStreamFailed = { failure ->
+            fallbackScope.launch {
+                val failed = failure.stream
+                val isYouTube = failed.source == TrailerSource.YOUTUBE_INNERTUBE
+                val next = when {
+                    // YouTube cut the stream mid-trailer (PO-token byte budget): resume with fresh URLs.
+                    isYouTube && failure.afterFirstFrame ->
+                        trailerResolver.refreshYouTubeStream(failed, resumeAtMs = failure.positionMs)
+                    shouldAdvanceTrailerFallback(failed, failure.afterFirstFrame) ->
+                        trailerResolver.resolveFallback(failure.item, failed, currentKnownItems)
+                    else -> null
+                }
+                val target = currentTarget
+                if (next != null && currentEnabled && target != null &&
+                    target.slotKey == failure.slotKey && controller.activeSlotKey == null
+                ) {
+                    controller.startStream(
+                        slotKey = failure.slotKey,
+                        stream = next,
+                        item = failure.item,
+                        hostInCard = target.hostInCard,
+                    )
+                } else if (next == null) {
+                    TrailerLog.d("preview for slot=${failure.slotKey} ended; keeping backdrop")
+                }
+            }
+        }
+        onDispose { controller.onStreamFailed = null }
+    }
+
+    // First-frame watchdog: a stream that never renders counts as failed and advances the fallback chain
+    LaunchedEffect(controller.playbackSessionId, controller.activeSlotKey) {
+        if (controller.activeSlotKey == null) return@LaunchedEffect
+        val session = controller.playbackSessionId
+        delay(TRAILER_FIRST_FRAME_TIMEOUT_MS)
+        controller.onFirstFrameTimeout(session)
+    }
+
     // 3.5-second debounced hover trigger; cancelled immediately on any D-pad move or screen change
     LaunchedEffect(enabled, focusedTarget?.slotKey, focusedTarget?.item?.id) {
         controller.stop()
@@ -367,11 +549,17 @@ fun rememberTrailerPreviewController(
         val stream = trailerResolver.resolveTrailer(
             item = focusedTarget.item,
             knownItems = knownItems,
-        ) ?: return@LaunchedEffect
+        )
+        if (stream == null) {
+            TrailerLog.d("no trailer or preview available for '${focusedTarget.item.name}' (${focusedTarget.item.id})")
+            return@LaunchedEffect
+        }
 
         controller.startStream(
             slotKey = focusedTarget.slotKey,
             stream = stream,
+            item = focusedTarget.item,
+            hostInCard = focusedTarget.hostInCard,
         )
     }
 
@@ -387,10 +575,12 @@ fun TrailerPreviewSurface(
     controller: TrailerPreviewController,
     slotKey: String,
     showBadge: Boolean = true,
+    inCardHost: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val isAttached = controller.isPreparingOrPlayingFor(slotKey)
-    val isVisible = controller.isPlayingFor(slotKey)
+    // Exactly one TextureView per stream: either the expanded focused card or the Hero stage.
+    val isAttached = controller.isPreparingOrPlayingFor(slotKey) && controller.activeHostInCard == inCardHost
+    val isVisible = isAttached && controller.isPlayingFor(slotKey)
 
     if (!isAttached) return
 

@@ -1,6 +1,7 @@
 package com.neekhar.jellyfinprojectortv.core.ui
 
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -34,6 +35,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +74,7 @@ import com.neekhar.jellyfinprojectortv.core.theme.TvColors
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayChipTone
 import com.neekhar.jellyfinprojectortv.data.syncplay.SyncPlayStatusChip
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 
@@ -339,24 +342,49 @@ internal const val NETFLIX_LANDSCAPE_CARD_HEIGHT_DP = 136f
 internal const val NETFLIX_POSTER_CARD_WIDTH_DP = 128f
 internal const val NETFLIX_POSTER_CARD_HEIGHT_DP = 184f
 
+/** Expanded poster card: same 184dp height, 16:9 width so trailers fit without letterboxing. */
+internal const val NETFLIX_POSTER_EXPANDED_WIDTH_DP = NETFLIX_POSTER_CARD_HEIGHT_DP * 16f / 9f
+
 /**
- * Zero-layout-thrashing rail card visual metrics:
- * width & height stay strictly constant on focus; all focus emphasis happens in GPU
- * `graphicsLayer { scaleX; scaleY }` + crisp specular focus border (no shadowElevation).
+ * Focus dwell before a poster card widens. Rapid D-pad scrubbing never triggers the width
+ * animation, so LazyRow relayout only happens once the user settles on a title.
+ */
+const val NETFLIX_CARD_EXPAND_DWELL_MS = 420L
+internal const val NETFLIX_CARD_EXPAND_ANIM_MS = 240
+
+/**
+ * Rail card visual metrics.
+ * - Landscape cards (Continue Watching / Next Up) keep constant geometry; focus is a GPU scale + border.
+ * - Poster cards (Recently Added, Suggested, Recommendations) widen from 2:3 to a 16:9 card
+ *   once [isExpanded] (focused + dwell), swapping to wide backdrop art so the inline trailer fits.
+ *   Height never changes, so the rail's vertical layout stays fixed.
  */
 fun computeNetflixRailCardState(
     isFocused: Boolean,
     isTrailerPlaying: Boolean = false,
     preferPoster: Boolean = false,
-): NetflixRailCardState = NetflixRailCardState(
-    targetWidthDp = if (preferPoster) NETFLIX_POSTER_CARD_WIDTH_DP else NETFLIX_LANDSCAPE_CARD_WIDTH_DP,
-    targetHeightDp = if (preferPoster) NETFLIX_POSTER_CARD_HEIGHT_DP else NETFLIX_LANDSCAPE_CARD_HEIGHT_DP,
-    scale = if (isFocused) 1.055f else 1.0f,
-    borderWidthDp = if (isFocused) 2.2f else 1.0f,
-    useWideBackdropArt = !preferPoster,
-    showExpandedMetadata = isFocused,
-    showTrailerLayer = isFocused && isTrailerPlaying,
-)
+    isExpanded: Boolean = false,
+): NetflixRailCardState {
+    val expandedPoster = preferPoster && isFocused && isExpanded
+    return NetflixRailCardState(
+        targetWidthDp = when {
+            !preferPoster -> NETFLIX_LANDSCAPE_CARD_WIDTH_DP
+            expandedPoster -> NETFLIX_POSTER_EXPANDED_WIDTH_DP
+            else -> NETFLIX_POSTER_CARD_WIDTH_DP
+        },
+        targetHeightDp = if (preferPoster) NETFLIX_POSTER_CARD_HEIGHT_DP else NETFLIX_LANDSCAPE_CARD_HEIGHT_DP,
+        // Expanded cards already stand out by width; a smaller lift avoids overlapping neighbours.
+        scale = when {
+            expandedPoster -> 1.03f
+            isFocused -> 1.055f
+            else -> 1.0f
+        },
+        borderWidthDp = if (isFocused) 2.2f else 1.0f,
+        useWideBackdropArt = !preferPoster || expandedPoster,
+        showExpandedMetadata = isFocused,
+        showTrailerLayer = isFocused && isTrailerPlaying && (!preferPoster || expandedPoster),
+    )
+}
 
 // ------------------------------------------------------------------ Cohesive TV Buttons & Pills
 
@@ -639,8 +667,9 @@ private val CARD_CORNER_SHAPE = RoundedCornerShape(10.dp)
 private val BADGE_PILL_SHAPE = RoundedCornerShape(5.dp)
 
 /**
- * Zero-layout-thrashing TV rail card tuned for Mali-G52 / Cortex-A53 (`render_dirty_regions=false`):
- * - Fixed width & height (never animates size/padding on focus -> zero LazyRow relayout).
+ * TV rail card tuned for Mali-G52 / Cortex-A53 (`render_dirty_regions=false`):
+ * - Fixed height. Landscape cards keep a fixed width; poster cards widen once to 16:9 after a
+ *   [NETFLIX_CARD_EXPAND_DWELL_MS] focus dwell (no relayout while scrubbing) to host the inline trailer.
  * - Pure GPU `graphicsLayer { scaleX; scaleY }` focus lift (1.0 -> 1.055) + crisp white focus border.
  * - Zero `shadowElevation`, zero nested `Crossfade`, single `AsyncImage`, cached scrim via `drawWithCache`.
  * - Landscape mode (Continue Watching / Next Up): 240x136dp 16:9 tile with unmistakable 4dp progress bar,
@@ -654,15 +683,30 @@ fun TvNetflixRailCard(
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
     preferPosterWhenCompact: Boolean = true,
+    isTrailerPlaying: Boolean = false,
     onFocusedChanged: (Boolean) -> Unit = {},
+    trailerLayer: (@Composable () -> Unit)? = null,
 ) {
     var isFocused by remember { mutableStateOf(false) }
+    var isExpanded by remember { mutableStateOf(false) }
     val usePosterLayout = preferPosterWhenCompact && !item.isEpisode
-    val cardState = remember(isFocused, usePosterLayout) {
+
+    // Widen only after a short focus dwell; collapse immediately on focus loss.
+    LaunchedEffect(isFocused, usePosterLayout) {
+        if (isFocused && usePosterLayout) {
+            delay(NETFLIX_CARD_EXPAND_DWELL_MS)
+            isExpanded = true
+        } else {
+            isExpanded = false
+        }
+    }
+
+    val cardState = remember(isFocused, usePosterLayout, isExpanded, isTrailerPlaying) {
         computeNetflixRailCardState(
             isFocused = isFocused,
-            isTrailerPlaying = false,
+            isTrailerPlaying = isTrailerPlaying,
             preferPoster = usePosterLayout,
+            isExpanded = isExpanded,
         )
     }
 
@@ -670,6 +714,18 @@ fun TvNetflixRailCard(
         targetValue = cardState.scale,
         animationSpec = tween(durationMillis = 115, easing = FastOutSlowInEasing),
         label = "netflixCardScale",
+    )
+    // Width is the only animated layout property (height is fixed), so the vertical rail never relayouts.
+    val animatedWidth by animateDpAsState(
+        targetValue = cardState.targetWidthDp.dp,
+        animationSpec = tween(durationMillis = NETFLIX_CARD_EXPAND_ANIM_MS, easing = FastOutSlowInEasing),
+        label = "netflixCardWidth",
+    )
+    val showWideArt = usePosterLayout && cardState.useWideBackdropArt
+    val wideArtAlpha by animateFloatAsState(
+        targetValue = if (showWideArt) 1f else 0f,
+        animationSpec = tween(durationMillis = NETFLIX_CARD_EXPAND_ANIM_MS),
+        label = "netflixCardWideArtAlpha",
     )
 
     val imgUrl = remember(item.id, item.posterUrl, item.thumbUrl, item.backdropUrl, usePosterLayout) {
@@ -679,6 +735,10 @@ fun TvNetflixRailCard(
             item.thumbUrl ?: item.backdropUrl ?: item.posterUrl
         }
     }
+    val wideImgUrl = remember(item.id, item.backdropUrl, item.thumbUrl) {
+        item.backdropUrl ?: item.thumbUrl
+    }
+    val compactText = usePosterLayout && !showWideArt
 
     val primaryTitle = remember(item.id, item.name, item.seriesName, item.isEpisode) {
         if (item.isEpisode && !item.seriesName.isNullOrBlank()) {
@@ -726,7 +786,7 @@ fun TvNetflixRailCard(
         onClick = onClick,
         modifier = modifier
             .zIndex(if (isFocused) 1f else 0f)
-            .width(cardState.targetWidthDp.dp)
+            .width(if (usePosterLayout) animatedWidth else cardState.targetWidthDp.dp)
             .height(cardState.targetHeightDp.dp)
             .graphicsLayer {
                 scaleX = animatedScale
@@ -776,6 +836,26 @@ fun TvNetflixRailCard(
                         tint = TvColors.textFaint,
                         modifier = Modifier.size(30.dp),
                     )
+                }
+            }
+
+            // Expanded poster card: 16:9 backdrop fades in over the poster (GPU alpha only)
+            if (usePosterLayout && !wideImgUrl.isNullOrBlank() && (showWideArt || wideArtAlpha > 0.01f)) {
+                AsyncImage(
+                    model = wideImgUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = wideArtAlpha },
+                )
+            }
+
+            // Inline trailer / preview clip inside the focused card (TextureView, hardware layer)
+            if (trailerLayer != null && isFocused && (!usePosterLayout || showWideArt)) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    trailerLayer()
                 }
             }
 
@@ -836,7 +916,7 @@ fun TvNetflixRailCard(
                 Text(
                     text = primaryTitle,
                     color = if (isFocused) TvColors.text else TvColors.text.copy(alpha = 0.90f),
-                    fontSize = if (usePosterLayout) 11.5.sp else 12.5.sp,
+                    fontSize = if (compactText) 11.5.sp else 12.5.sp,
                     fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -846,7 +926,7 @@ fun TvNetflixRailCard(
                         text = secondaryLine,
                         color = if (isFocused) TvColors.textDim else TvColors.textDim.copy(alpha = 0.85f),
                         style = TabularNumStyle.copy(
-                            fontSize = if (usePosterLayout) 10.sp else 11.sp,
+                            fontSize = if (compactText) 10.sp else 11.sp,
                             fontWeight = FontWeight.Medium,
                         ),
                         maxLines = 1,

@@ -27,6 +27,7 @@ import okhttp3.Response
 import java.io.IOException
 import java.net.URI
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -48,8 +49,35 @@ data class ResolvedTrailerStream(
     val audioUrl: String? = null,
     val startPositionMs: Long = 0L,
     val maxDurationMs: Long? = null,
+    /** Jellyfin item the stream belongs to (preview clips only). */
+    val itemId: String? = null,
+    /** Set for server-side HLS transcodes so the encoding can be stopped when the preview ends. */
+    val playSessionId: String? = null,
+    /** How many times this YouTube preview was re-resolved with fresh URLs after a mid-play 403. */
+    val refreshAttempt: Int = 0,
 ) {
     val isClipFallback: Boolean get() = source == TrailerSource.MEDIA_PREVIEW_CLIP
+    val isServerTranscode: Boolean get() = !playSessionId.isNullOrBlank()
+
+    /** Log-safe description (never includes tokens or signed URLs). */
+    fun describe(): String = buildString {
+        append(source.name)
+        if (!videoId.isNullOrBlank()) append(" yt=").append(videoId)
+        if (!itemId.isNullOrBlank()) append(" item=").append(itemId)
+        append(if (isHls) " hls" else " progressive")
+        if (isServerTranscode) append(" transcode")
+        if (!audioUrl.isNullOrBlank()) append(" +audio")
+        if (startPositionMs > 0L) append(" start=").append(startPositionMs).append("ms")
+        maxDurationMs?.let { append(" max=").append(it).append("ms") }
+    }
+}
+
+/** How a Jellyfin preview clip is delivered to the projector. */
+enum class PreviewClipDelivery {
+    /** Static direct stream (`/Videos/{id}/stream?Static=true`): zero server CPU. */
+    DIRECT,
+    /** Server HLS transcode to H.264/AAC 720p: works for any source codec. */
+    HLS_TRANSCODE,
 }
 
 sealed interface TrailerCandidate {
@@ -58,25 +86,81 @@ sealed interface TrailerCandidate {
 }
 
 internal const val MEDIA_PREVIEW_CLIP_DURATION_MS = 25_000L
+/** YouTube streams without a PO token are only served for the first few MB, so previews stay short. */
+internal const val YOUTUBE_PREVIEW_MAX_DURATION_MS = 40_000L
+/** Fresh InnerTube URLs get a new byte budget; allow a few resumes within one preview. */
+internal const val YOUTUBE_MAX_REFRESH_ATTEMPTS = 3
+private const val YOUTUBE_MIN_REMAINING_MS = 4_000L
 private const val MEDIA_PREVIEW_MIN_RUNTIME_MS = 180_000L // 3 min
 private const val MEDIA_PREVIEW_MIN_START_MS = 90_000L // 1m 30s (skips studio logos)
-private const val MEDIA_PREVIEW_MAX_START_MS = 600_000L // 10m cap
+private const val MEDIA_PREVIEW_MAX_START_MS = 1_800_000L // 30m cap
+private const val MEDIA_PREVIEW_START_PERCENT = 20L
+private const val PREVIEW_HLS_MAX_BITRATE = 4_000_000L
+private const val PREVIEW_HLS_MAX_WIDTH = 1280
+private const val PREVIEW_HLS_AUDIO_BITRATE = 128_000L
+
+/**
+ * Video codecs the Lumio Arc 7 (MStar/MediaTek m7332, `OMX.MS.*` hardware decoders) plays
+ * directly. Audio is not checked: the preview player enables the FFmpeg extension renderer,
+ * which decodes AC3/EAC3/DTS/TrueHD that the device has no hardware decoder for.
+ */
+private val DIRECT_PREVIEW_VIDEO_CODECS = setOf(
+    "h264", "avc", "avc1", "hevc", "h265", "hev1", "hvc1", "vp9", "av1", "mpeg2video", "mpeg4",
+)
+private val DIRECT_PREVIEW_CONTAINERS = setOf(
+    "mkv", "matroska", "webm", "mp4", "m4v", "mov", "ts", "mpegts", "m2ts", "avi",
+)
 
 private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
 private val DIRECT_MEDIA_EXTENSIONS = setOf(".mp4", ".m3u8", ".mkv", ".webm", ".mov", ".ts")
 
 /**
- * Computes a clean preview-clip start offset (~12% into a movie or episode, clamped to
- * 1m30s..10m00s so studio logos & opening credits are skipped cleanly).
+ * Computes a clean preview-clip start offset (~20% into a movie or episode, clamped to
+ * 1m30s..30m00s so studio logos & opening credits are skipped cleanly).
  */
 fun computePreviewClipStartMs(runtimeTicks: Long?): Long {
     val runtimeMs = Formatters.ticksToMs(runtimeTicks)
     if (runtimeMs < MEDIA_PREVIEW_MIN_RUNTIME_MS) return 0L
-    val twelvePct = (runtimeMs * 12L) / 100L
+    val pctStart = (runtimeMs * MEDIA_PREVIEW_START_PERCENT) / 100L
     val maxSafeStart = (runtimeMs - MEDIA_PREVIEW_CLIP_DURATION_MS - 15_000L).coerceAtLeast(0L)
-    return twelvePct
+    return pctStart
         .coerceIn(MEDIA_PREVIEW_MIN_START_MS, MEDIA_PREVIEW_MAX_START_MS)
         .coerceAtMost(maxSafeStart)
+}
+
+internal data class YouTubeResumePlan(val startPositionMs: Long, val remainingMs: Long)
+
+/**
+ * Plans resuming a YouTube preview with fresh URLs after a mid-play 403: null once the refresh
+ * attempts are spent or too little of the [YOUTUBE_PREVIEW_MAX_DURATION_MS] window remains.
+ * [resumeAtMs] is the playback position inside the trailer; [YOUTUBE_PREVIEW_MAX_DURATION_MS]
+ * caps the total preview length measured from the trailer start.
+ */
+internal fun planYouTubeResume(refreshAttempt: Int, resumeAtMs: Long): YouTubeResumePlan? {
+    if (refreshAttempt >= YOUTUBE_MAX_REFRESH_ATTEMPTS) return null
+    val start = resumeAtMs.coerceAtLeast(0L)
+    val remaining = YOUTUBE_PREVIEW_MAX_DURATION_MS - start
+    if (remaining < YOUTUBE_MIN_REMAINING_MS) return null
+    return YouTubeResumePlan(startPositionMs = start, remainingMs = remaining)
+}
+
+/**
+ * Chooses direct static streaming when the source video codec & container play natively on the
+ * projector, otherwise a server HLS transcode. Unknown codecs try direct first (the player
+ * falls back to HLS automatically on a decoder error).
+ */
+fun choosePreviewClipDelivery(videoCodec: String?, container: String?): PreviewClipDelivery {
+    val codec = videoCodec?.trim()?.lowercase(Locale.US).orEmpty()
+    if (codec.isNotEmpty() && codec !in DIRECT_PREVIEW_VIDEO_CODECS) return PreviewClipDelivery.HLS_TRANSCODE
+    val containers = container?.lowercase(Locale.US)
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        .orEmpty()
+    if (containers.isNotEmpty() && containers.none { it in DIRECT_PREVIEW_CONTAINERS }) {
+        return PreviewClipDelivery.HLS_TRANSCODE
+    }
+    return PreviewClipDelivery.DIRECT
 }
 
 /**
@@ -312,6 +396,16 @@ fun selectBestInnerTubeStream(
     )
 }
 
+/** Extracts `playabilityStatus.status` + `reason` from an InnerTube response for diagnostics. */
+internal fun extractInnerTubePlayability(responseJson: String, json: Json = DEFAULT_TRAILER_JSON): String {
+    val root = runCatching { json.parseToJsonElement(responseJson) }.getOrNull() as? JsonObject
+        ?: return "unparseable"
+    val ps = root["playabilityStatus"] as? JsonObject ?: return "missing"
+    val status = (ps["status"] as? JsonPrimitive)?.contentOrNull ?: "?"
+    val reason = (ps["reason"] as? JsonPrimitive)?.contentOrNull
+    return if (reason.isNullOrBlank()) status else "$status: $reason"
+}
+
 internal val DEFAULT_TRAILER_JSON: Json = Json {
     ignoreUnknownKeys = true
     isLenient = true
@@ -321,9 +415,12 @@ internal val DEFAULT_TRAILER_JSON: Json = Json {
  * Resolves playable hero preview / trailer streams directly on the projector:
  * 1. Jellyfin `/Users/{uid}/Items/{id}/LocalTrailers` (LAN direct play)
  * 2. Jellyfin `RemoteTrailers` (direct video URL or YouTube InnerTube IOS -> ANDROID_VR)
- * 3. Direct media preview clip fallback (~25s starting 12% into the movie/episode via Jellyfin LAN stream)
+ * 3. Jellyfin preview clip (~25s starting ~20% into the movie/episode): direct static stream,
+ *    or a server HLS transcode when the source codec can't play natively.
  *
- * Results are cached in memory (30 min positive, 5 min negative) and all failures degrade silently.
+ * When ExoPlayer fails on a resolved stream, [resolveFallback] walks down this chain
+ * (YouTube/remote/local -> direct clip -> HLS clip) and remembers the failure so the
+ * next hover goes straight to a working source. Every step is logged under [TrailerLog.TAG].
  */
 class TrailerResolver(
     private val jellyfinApi: JellyfinApiClient,
@@ -352,34 +449,50 @@ class TrailerResolver(
         youtubeCache.clear()
     }
 
+    private fun cacheKeyFor(item: MediaItem): String? {
+        val targetId = trailerTargetId(item) ?: return null
+        return "${item.id.trim()}|$targetId"
+    }
+
+    private fun trailerTargetId(item: MediaItem): String? {
+        val id = if (item.isEpisode && !item.seriesId.isNullOrBlank()) item.seriesId.trim() else item.id.trim()
+        return id.takeIf { it.isNotEmpty() }
+    }
+
     suspend fun resolveTrailer(
         item: MediaItem,
         knownItems: List<MediaItem> = emptyList(),
     ): ResolvedTrailerStream? {
-        val targetId = if (item.isEpisode && !item.seriesId.isNullOrBlank()) {
-            item.seriesId.trim()
-        } else {
-            item.id.trim()
-        }
-        if (targetId.isEmpty()) return null
-
-        val cacheKey = "${item.id.trim()}|$targetId"
+        val targetId = trailerTargetId(item) ?: return null
+        val cacheKey = cacheKeyFor(item) ?: return null
         val now = clockMs()
         itemCache[cacheKey]?.let { cached ->
-            if (cached.expiresAtMs > now) return cached.stream
+            if (cached.expiresAtMs > now) {
+                TrailerLog.d("resolve '${item.name}' (${item.id}): cached -> ${cached.stream?.describe() ?: "none"}")
+                return cached.stream
+            }
         }
 
         // 1. Prefer local Jellyfin trailers (zero external network calls)
-        val localTrailerUrl = runCatching {
-            val res = jellyfinApi.getLocalTrailers(targetId)
-            val first = (res as? JfResult.Ok)?.data?.firstOrNull()
-            first?.let { trailer ->
-                jellyfinApi.directPlayUrl(
-                    itemId = trailer.id,
-                    mediaSourceId = trailer.mediaSourceId.ifBlank { trailer.id },
-                )
+        val localTrailerUrl = try {
+            when (val res = jellyfinApi.getLocalTrailers(targetId)) {
+                is JfResult.Ok -> res.data.firstOrNull()?.let { trailer ->
+                    jellyfinApi.directPlayUrl(
+                        itemId = trailer.id,
+                        mediaSourceId = trailer.mediaSourceId.ifBlank { trailer.id },
+                    )
+                }
+                is JfResult.Err -> {
+                    TrailerLog.w("LocalTrailers failed for $targetId: HTTP ${res.statusCode} ${res.message}")
+                    null
+                }
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrailerLog.w("LocalTrailers error for $targetId", e)
+            null
+        }
 
         // 2. Gather RemoteTrailers (for episodes, also inspect parent series)
         val remoteUrls = if (localTrailerUrl != null) {
@@ -402,6 +515,10 @@ class TrailerResolver(
             localTrailerUrl = localTrailerUrl,
             remoteTrailerUrls = remoteUrls,
         )
+        TrailerLog.d(
+            "resolve '${item.name}' (${item.id}): local=${localTrailerUrl != null} " +
+                "remote=${remoteUrls.size} candidate=${candidate?.javaClass?.simpleName ?: "none"}",
+        )
 
         val trailerResolved: ResolvedTrailerStream? = when (candidate) {
             null -> null
@@ -414,19 +531,84 @@ class TrailerResolver(
             is TrailerCandidate.YouTube -> resolveYouTubeVideo(candidate.videoId)
         }
 
-        // 3. Guaranteed fallback: muted 25s preview clip starting ~12% into the real Jellyfin item
-        val resolved = trailerResolved ?: resolveMediaPreviewClip(item, knownItems)
+        // 3. Guaranteed fallback: 25s preview clip starting ~20% into the real Jellyfin item
+        val resolved = trailerResolved ?: resolveMediaPreviewClip(item, knownItems, forceHls = false)
 
+        TrailerLog.d("resolve '${item.name}' (${item.id}) -> ${resolved?.describe() ?: "nothing playable"}")
         val ttl = if (resolved != null) positiveCacheTtlMs else negativeCacheTtlMs
         itemCache[cacheKey] = CacheEntry(stream = resolved, expiresAtMs = clockMs() + ttl)
         return resolved
     }
 
+    /**
+     * Called when ExoPlayer could not play [failed] for [item]. Records the failure (so future
+     * hovers skip the broken source) and returns the next stream in the fallback chain, or null.
+     */
+    suspend fun resolveFallback(
+        item: MediaItem,
+        failed: ResolvedTrailerStream,
+        knownItems: List<MediaItem> = emptyList(),
+    ): ResolvedTrailerStream? {
+        failed.videoId?.let { vid ->
+            youtubeCache[vid] = CacheEntry(stream = null, expiresAtMs = clockMs() + negativeCacheTtlMs)
+        }
+        val next: ResolvedTrailerStream? = when {
+            !failed.isClipFallback -> resolveMediaPreviewClip(item, knownItems, forceHls = false)
+            !failed.isServerTranscode -> resolveMediaPreviewClip(item, knownItems, forceHls = true)
+            else -> null
+        }
+        // Never hand back the exact stream that just failed.
+        val safeNext = next?.takeUnless { it.url == failed.url }
+        TrailerLog.w(
+            "fallback '${item.name}' (${item.id}): ${failed.describe()} failed -> " +
+                (safeNext?.describe() ?: "no further fallback"),
+        )
+        cacheKeyFor(item)?.let { key ->
+            val ttl = if (safeNext != null) positiveCacheTtlMs else negativeCacheTtlMs
+            itemCache[key] = CacheEntry(stream = safeNext, expiresAtMs = clockMs() + ttl)
+        }
+        return safeNext
+    }
+
+    /**
+     * YouTube streams fetched without a PO token are cut off with HTTP 403 after a few MB.
+     * Re-fetches fresh InnerTube URLs (bypassing the cache) and resumes at [resumeAtMs] so the
+     * preview continues where it stopped. Returns null when attempts or preview time are used up.
+     */
+    suspend fun refreshYouTubeStream(
+        failed: ResolvedTrailerStream,
+        resumeAtMs: Long,
+    ): ResolvedTrailerStream? {
+        val videoId = failed.videoId ?: return null
+        if (failed.source != TrailerSource.YOUTUBE_INNERTUBE) return null
+        val plan = planYouTubeResume(
+            refreshAttempt = failed.refreshAttempt,
+            resumeAtMs = resumeAtMs,
+        ) ?: run {
+            TrailerLog.d("YouTube yt=$videoId: no resume (attempt=${failed.refreshAttempt} at=${resumeAtMs}ms)")
+            return null
+        }
+        val fresh = fetchInnerTube(videoId, InnerTubeClient.IOS)
+            ?: fetchInnerTube(videoId, InnerTubeClient.ANDROID_VR)
+            ?: return null
+        val resumed = fresh.copy(
+            startPositionMs = plan.startPositionMs,
+            maxDurationMs = plan.remainingMs,
+            refreshAttempt = failed.refreshAttempt + 1,
+        )
+        TrailerLog.d("YouTube yt=$videoId refreshed -> ${resumed.describe()}")
+        return resumed
+    }
+
     private suspend fun resolveMediaPreviewClip(
         item: MediaItem,
         knownItems: List<MediaItem>,
+        forceHls: Boolean,
     ): ResolvedTrailerStream? {
-        if (!jellyfinApi.currentSession.isSignedIn) return null
+        if (!jellyfinApi.currentSession.isSignedIn) {
+            TrailerLog.w("preview clip skipped for ${item.id}: not signed in")
+            return null
+        }
         val playable: MediaItem = when {
             item.isPlayable -> item
             item.isSeries -> {
@@ -436,22 +618,52 @@ class TrailerResolver(
                 knownEp ?: runCatching {
                     val eps = (jellyfinApi.getEpisodes(item.id) as? JfResult.Ok)?.data.orEmpty()
                     eps.firstOrNull { !it.played } ?: eps.firstOrNull()
-                }.getOrNull() ?: return null
+                }.getOrNull() ?: run {
+                    TrailerLog.w("preview clip skipped for series ${item.id}: no episodes")
+                    return null
+                }
             }
             else -> return null
         }
 
         val msId = playable.mediaSourceId.ifBlank { playable.id }
-        val url = jellyfinApi.directPlayUrl(itemId = playable.id, mediaSourceId = msId)
         val startMs = computePreviewClipStartMs(playable.runtimeTicks)
-        return ResolvedTrailerStream(
-            url = url,
-            source = TrailerSource.MEDIA_PREVIEW_CLIP,
-            isHls = false,
-            userAgent = null,
-            startPositionMs = startMs,
-            maxDurationMs = MEDIA_PREVIEW_CLIP_DURATION_MS,
-        )
+        val delivery = if (forceHls) {
+            PreviewClipDelivery.HLS_TRANSCODE
+        } else {
+            choosePreviewClipDelivery(playable.videoCodec, playable.container)
+        }
+        return when (delivery) {
+            PreviewClipDelivery.DIRECT -> ResolvedTrailerStream(
+                url = jellyfinApi.directPlayUrl(itemId = playable.id, mediaSourceId = msId),
+                source = TrailerSource.MEDIA_PREVIEW_CLIP,
+                isHls = false,
+                userAgent = null,
+                startPositionMs = startMs,
+                maxDurationMs = MEDIA_PREVIEW_CLIP_DURATION_MS,
+                itemId = playable.id,
+            )
+            PreviewClipDelivery.HLS_TRANSCODE -> {
+                val playSessionId = "jptv-preview-" + UUID.randomUUID().toString().replace("-", "").take(16)
+                ResolvedTrailerStream(
+                    url = jellyfinApi.hlsFallbackUrl(
+                        itemId = playable.id,
+                        mediaSourceId = msId,
+                        playSessionId = playSessionId,
+                        maxBitrate = PREVIEW_HLS_MAX_BITRATE,
+                        maxWidth = PREVIEW_HLS_MAX_WIDTH,
+                        audioBitrate = PREVIEW_HLS_AUDIO_BITRATE,
+                    ),
+                    source = TrailerSource.MEDIA_PREVIEW_CLIP,
+                    isHls = true,
+                    userAgent = null,
+                    startPositionMs = startMs,
+                    maxDurationMs = MEDIA_PREVIEW_CLIP_DURATION_MS,
+                    itemId = playable.id,
+                    playSessionId = playSessionId,
+                )
+            }
+        }
     }
 
     private suspend fun resolveYouTubeVideo(videoId: String): ResolvedTrailerStream? {
@@ -460,10 +672,12 @@ class TrailerResolver(
             if (cached.expiresAtMs > now) return cached.stream
         }
 
-        // IOS client currently returns direct HTTP 206 adaptive H.264/M4A without login challenge;
-        // ANDROID_VR remains as secondary fallback.
-        val resolved = fetchInnerTube(videoId, InnerTubeClient.IOS)
-            ?: fetchInnerTube(videoId, InnerTubeClient.ANDROID_VR)
+        // IOS client currently returns direct adaptive H.264/M4A without login challenge
+        // (ANDROID_VR now answers LOGIN_REQUIRED "confirm you're not a bot"; kept as a secondary try).
+        val resolved = (
+            fetchInnerTube(videoId, InnerTubeClient.IOS)
+                ?: fetchInnerTube(videoId, InnerTubeClient.ANDROID_VR)
+            )?.copy(maxDurationMs = YOUTUBE_PREVIEW_MAX_DURATION_MS)
 
         val ttl = if (resolved != null) positiveCacheTtlMs else negativeCacheTtlMs
         youtubeCache[videoId] = CacheEntry(stream = resolved, expiresAtMs = clockMs() + ttl)
@@ -541,18 +755,34 @@ class TrailerResolver(
 
         try {
             httpClient.newCall(req).awaitResponse().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
+                if (!resp.isSuccessful) {
+                    TrailerLog.w("InnerTube ${client.name} yt=$videoId: HTTP ${resp.code}")
+                    return@withContext null
+                }
                 val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) return@withContext null
-                selectBestInnerTubeStream(
+                if (body.isBlank()) {
+                    TrailerLog.w("InnerTube ${client.name} yt=$videoId: empty body")
+                    return@withContext null
+                }
+                val stream = selectBestInnerTubeStream(
                     responseJson = body,
                     userAgent = client.userAgent,
                     videoId = videoId,
                 )
+                if (stream == null) {
+                    TrailerLog.w(
+                        "InnerTube ${client.name} yt=$videoId: no playable stream " +
+                            "(playability=${extractInnerTubePlayability(body)})",
+                    )
+                } else {
+                    TrailerLog.d("InnerTube ${client.name} yt=$videoId -> ${stream.describe()}")
+                }
+                stream
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            TrailerLog.w("InnerTube ${client.name} yt=$videoId request failed", e)
             null
         }
     }
