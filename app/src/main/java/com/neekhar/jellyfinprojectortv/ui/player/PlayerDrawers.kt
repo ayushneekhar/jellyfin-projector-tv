@@ -58,6 +58,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -512,8 +513,7 @@ internal fun SubtitleStyleDrawer(
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(TvColors.bg)
-                            .border(1.dp, TvColors.hairline, RoundedCornerShape(12.dp))
+                            .background(TvColors.surfaceRaised)
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -862,11 +862,11 @@ internal fun SubtitleStyleDrawer(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 shape = ClickableSurfaceDefaults.shape(shape = cueShape),
                                                 colors = ClickableSurfaceDefaults.colors(
-                                                    containerColor = TvColors.surfaceRaised,
+                                                    containerColor = Color(0x14FFFFFF),
                                                     focusedContainerColor = TvColors.surfaceFocused,
                                                 ),
                                                 border = ClickableSurfaceDefaults.border(
-                                                    border = Border(BorderStroke(1.dp, TvColors.hairline), shape = cueShape),
+                                                    border = Border.None,
                                                     focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = cueShape),
                                                 ),
                                                 scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
@@ -1164,17 +1164,11 @@ internal fun RemoteSubtitleSearchDrawer(
                                     .then(if (idx == 0) Modifier.focusRequester(firstResultFocus) else Modifier),
                                 shape = ClickableSurfaceDefaults.shape(shape = shape),
                                 colors = ClickableSurfaceDefaults.colors(
-                                    containerColor = TvColors.surfaceRaised,
+                                    containerColor = if (isBestMatch) TvColors.accentSoft else Color.Transparent,
                                     focusedContainerColor = TvColors.surfaceFocused,
                                 ),
                                 border = ClickableSurfaceDefaults.border(
-                                    border = Border(
-                                        BorderStroke(
-                                            1.dp,
-                                            if (isBestMatch) TvColors.accent.copy(alpha = 0.55f) else TvColors.hairline,
-                                        ),
-                                        shape = shape,
-                                    ),
+                                    border = Border.None,
                                     focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
                                 ),
                                 scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
@@ -1314,17 +1308,11 @@ internal fun ChaptersDrawer(
                             .then(if (idx == initialIdx) Modifier.focusRequester(firstFocus) else Modifier),
                         shape = ClickableSurfaceDefaults.shape(shape = shape),
                         colors = ClickableSurfaceDefaults.colors(
-                            containerColor = if (isCurrent) TvColors.accentSoft else TvColors.surfaceRaised,
+                            containerColor = if (isCurrent) TvColors.accentSoft else Color.Transparent,
                             focusedContainerColor = TvColors.surfaceFocused,
                         ),
                         border = ClickableSurfaceDefaults.border(
-                            border = Border(
-                                BorderStroke(
-                                    1.dp,
-                                    if (isCurrent) TvColors.accent.copy(alpha = 0.6f) else TvColors.hairline,
-                                ),
-                                shape = shape,
-                            ),
+                            border = Border.None,
                             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
                         ),
                         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
@@ -1564,10 +1552,7 @@ internal fun PlaybackSettingsDrawer(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(TvColors.surfaceRaised)
-                                .border(1.dp, TvColors.hairline, RoundedCornerShape(8.dp))
-                                .padding(vertical = 9.dp),
+                                .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1857,17 +1842,11 @@ private fun SelectableRow(
         modifier = modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) TvColors.accentSoft else TvColors.surfaceRaised,
+            containerColor = if (selected) TvColors.accentSoft else Color.Transparent,
             focusedContainerColor = TvColors.surfaceFocused,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(
-                BorderStroke(
-                    1.dp,
-                    if (selected) TvColors.accent.copy(alpha = 0.6f) else TvColors.hairline,
-                ),
-                shape = shape,
-            ),
+            border = Border.None,
             focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),

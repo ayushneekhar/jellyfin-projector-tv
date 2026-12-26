@@ -7,7 +7,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -460,18 +459,7 @@ fun TvButton(
             disabledContentColor = TvColors.textFaint,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(
-                border = BorderStroke(
-                    1.dp,
-                    when (variant) {
-                        TvButtonVariant.Primary -> TvColors.accent
-                        TvButtonVariant.Danger -> TvColors.bad.copy(alpha = 0.45f)
-                        TvButtonVariant.Secondary -> TvColors.hairline
-                        TvButtonVariant.Ghost -> Color.Transparent
-                    },
-                ),
-                shape = shape,
-            ),
+            border = Border.None,
             focusedBorder = Border(
                 border = BorderStroke(2.dp, focusedBorderColor),
                 shape = shape,
@@ -556,23 +544,13 @@ fun TvNavPill(
             focusedContentColor = TvColors.text,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(
-                border = BorderStroke(
-                    1.dp,
-                    when {
-                        highlightAccent -> TvColors.accent.copy(alpha = 0.55f)
-                        selected -> TvColors.hairline
-                        else -> Color.Transparent
-                    },
-                ),
-                shape = shape,
-            ),
+            border = Border.None,
             focusedBorder = Border(
                 border = BorderStroke(2.dp, TvColors.accent),
                 shape = shape,
             ),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
     ) {
         Box(
             modifier = Modifier.fillMaxHeight(),
@@ -629,18 +607,17 @@ fun SyncPlayStatusBadge(
     chip: SyncPlayStatusChip,
     modifier: Modifier = Modifier,
 ) {
-    val (bg, border, fg) = when (chip.tone) {
-        SyncPlayChipTone.OK -> Triple(TvColors.okSoft, TvColors.ok, TvColors.ok)
-        SyncPlayChipTone.WARN -> Triple(TvColors.warnSoft, TvColors.warn, TvColors.warn)
-        SyncPlayChipTone.BAD -> Triple(TvColors.badSoft, TvColors.bad, TvColors.bad)
-        SyncPlayChipTone.NEUTRAL -> Triple(TvColors.surfaceRaised, TvColors.hairline, TvColors.textDim)
+    val (bg, fg) = when (chip.tone) {
+        SyncPlayChipTone.OK -> TvColors.okSoft to TvColors.ok
+        SyncPlayChipTone.WARN -> TvColors.warnSoft to TvColors.warn
+        SyncPlayChipTone.BAD -> TvColors.badSoft to TvColors.bad
+        SyncPlayChipTone.NEUTRAL -> TvColors.surfaceRaised to TvColors.textDim
     }
     Row(
         modifier = modifier
             .height(28.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
-            .border(1.dp, border.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -805,7 +782,7 @@ fun TvNetflixRailCard(
             focusedContainerColor = TvColors.surfaceRaised,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = CARD_CORNER_SHAPE),
+            border = Border.None,
             focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = CARD_CORNER_SHAPE),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
@@ -1011,7 +988,7 @@ fun TvPosterCard(
                 focusedContainerColor = TvColors.surfaceRaised,
             ),
             border = ClickableSurfaceDefaults.border(
-                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = CARD_CORNER_SHAPE),
+                border = Border.None,
                 focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = CARD_CORNER_SHAPE),
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
@@ -1169,7 +1146,7 @@ fun TvLandscapeCard(
                 focusedContainerColor = TvColors.surfaceRaised,
             ),
             border = ClickableSurfaceDefaults.border(
-                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = CARD_CORNER_SHAPE),
+                border = Border.None,
                 focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = CARD_CORNER_SHAPE),
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),

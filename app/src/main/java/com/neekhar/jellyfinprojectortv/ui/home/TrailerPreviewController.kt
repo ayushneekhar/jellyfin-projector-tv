@@ -11,7 +11,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -670,12 +669,7 @@ fun TrailerAudioStatusBadge(
         Row(
             modifier = Modifier
                 .clip(pillShape)
-                .background(Color(0xC80A0A0A))
-                .border(
-                    width = 1.dp,
-                    color = if (isMuted) TvColors.hairline else TvColors.accent.copy(alpha = 0.6f),
-                    shape = pillShape,
-                )
+                .background(Color(0x88000000))
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),

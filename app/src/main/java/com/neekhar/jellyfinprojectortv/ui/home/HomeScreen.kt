@@ -6,7 +6,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -106,7 +105,6 @@ private val RAIL_TRAILING_PIVOT_PADDING = 640.dp
 private val HERO_STAGE_HEIGHT = 264.dp
 private val BANNER_SHAPE = RoundedCornerShape(12.dp)
 private val LIBRARY_TILE_SHAPE = RoundedCornerShape(10.dp)
-private val META_PILL_SHAPE = RoundedCornerShape(5.dp)
 
 @Immutable
 internal data class FocusedHeroPresentation(
@@ -883,47 +881,43 @@ private fun NetflixHeroStage(
                 )
             }
 
-            // Year · Runtime · Rating · 4K/HDR/5.1 Tech Badges · Genres
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier.widthIn(max = 620.dp),
-            ) {
-                if (basicMetaLine.isNotEmpty()) {
-                    Text(
-                        text = basicMetaLine,
-                        color = TvColors.textDim,
-                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                        maxLines = 1,
-                    )
-                }
-                item.officialRating?.let { rating ->
-                    HeroMetaPill(text = rating)
-                }
+            // Year · Runtime · Rating · ★ Score · 4K · HDR · 5.1 · Genres (clean borderless typography)
+            val heroMetaParts = buildList {
+                if (basicMetaLine.isNotEmpty()) add(basicMetaLine to TvColors.textDim)
+                item.officialRating?.takeIf { it.isNotBlank() }?.let { add(it to TvColors.text) }
                 item.communityRating?.takeIf { it > 0.0 }?.let { rating ->
-                    HeroMetaPill(
-                        text = String.format(Locale.US, "★ %.1f", rating),
-                        textColor = TvColors.warn,
-                        borderColor = TvColors.warn.copy(alpha = 0.45f),
-                        bgColor = TvColors.warnSoft,
-                    )
+                    add(String.format(Locale.US, "★ %.1f", rating) to TvColors.warn)
                 }
-                techBadges.forEach { badge ->
-                    HeroMetaPill(
-                        text = badge,
-                        textColor = TvColors.text,
-                        borderColor = TvColors.text.copy(alpha = 0.25f),
-                        bgColor = Color(0x991C1C1C),
-                    )
+                if (techBadges.isNotEmpty()) {
+                    add(techBadges.joinToString(" · ") to TvColors.text.copy(alpha = 0.92f))
                 }
-                if (genresLine.isNotEmpty()) {
-                    Text(
-                        text = genresLine,
-                        color = TvColors.textDim,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (genresLine.isNotEmpty()) add(genresLine to TvColors.textDim)
+            }
+            if (heroMetaParts.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.widthIn(max = 640.dp),
+                ) {
+                    heroMetaParts.forEachIndexed { idx, (label, color) ->
+                        if (idx > 0) {
+                            Text(
+                                text = "·",
+                                color = TvColors.textFaint,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                        Text(
+                            text = label,
+                            color = color,
+                            style = TabularNumStyle.copy(
+                                fontSize = 12.sp,
+                                fontWeight = if (color == TvColors.textDim) FontWeight.Medium else FontWeight.SemiBold,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 
@@ -1235,29 +1229,6 @@ private fun LibrariesQuickRail(
     }
 }
 
-@Composable
-private fun HeroMetaPill(
-    text: String,
-    textColor: Color = TvColors.textDim,
-    borderColor: Color = TvColors.hairline,
-    bgColor: Color = TvColors.surfaceRaised,
-) {
-    Box(
-        modifier = Modifier
-            .clip(META_PILL_SHAPE)
-            .background(bgColor)
-            .border(1.dp, borderColor, META_PILL_SHAPE)
-            .padding(horizontal = 6.dp, vertical = 1.5.dp),
-    ) {
-        Text(
-            text = text,
-            color = textColor,
-            style = TabularNumStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
-            maxLines = 1,
-        )
-    }
-}
-
 /**
  * Full-width focusable SyncPlay banner so navigating Up from ANY rail card or Down from the
  * Top Navigation Bar hits "Manage SyncPlay" / "Join Now" 100% deterministically.
@@ -1364,12 +1335,7 @@ private fun HomeSyncPlayBanner(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (isFocused) TvColors.accent else TvColors.surfaceRaised)
-                        .border(
-                            width = 1.dp,
-                            color = if (isFocused) TvColors.accent else TvColors.hairline,
-                            shape = RoundedCornerShape(8.dp),
-                        )
+                        .background(if (isFocused) TvColors.accent else Color.Transparent)
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1377,7 +1343,7 @@ private fun HomeSyncPlayBanner(
                     Icon(
                         imageVector = Icons.Rounded.Group,
                         contentDescription = null,
-                        tint = if (isFocused) TvColors.onAccent else TvColors.text,
+                        tint = if (isFocused) TvColors.onAccent else TvColors.textDim,
                         modifier = Modifier.size(15.dp),
                     )
                     Text(
@@ -1429,7 +1395,7 @@ private fun HomeSyncPlayBanner(
                     focusedContainerColor = TvColors.surfaceRaised,
                 ),
                 border = ClickableSurfaceDefaults.border(
-                    border = Border(BorderStroke(1.dp, TvColors.hairline), shape = BANNER_SHAPE),
+                    border = Border.None,
                     focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = BANNER_SHAPE),
                 ),
                 scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
@@ -1553,7 +1519,7 @@ private fun LibraryTile(
             focusedContentColor = TvColors.text,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = LIBRARY_TILE_SHAPE),
+            border = Border.None,
             focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = LIBRARY_TILE_SHAPE),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),

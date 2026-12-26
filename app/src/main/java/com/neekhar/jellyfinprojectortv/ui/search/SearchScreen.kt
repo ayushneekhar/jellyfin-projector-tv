@@ -116,7 +116,7 @@ fun SearchScreen(
                 TvButton(
                     label = "Clear",
                     onClick = { viewModel.clear() },
-                    variant = TvButtonVariant.Secondary,
+                    variant = TvButtonVariant.Ghost,
                     icon = Icons.Rounded.Clear,
                 )
             }

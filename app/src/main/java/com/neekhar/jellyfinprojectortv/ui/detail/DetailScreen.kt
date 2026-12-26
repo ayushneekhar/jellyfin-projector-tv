@@ -3,7 +3,6 @@ package com.neekhar.jellyfinprojectortv.ui.detail
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -297,7 +296,7 @@ fun DetailScreen(
                                 TvButton(
                                     label = if (syncPlayState.joined) "SyncPlay" else "SyncPlay Groups",
                                     onClick = onOpenSyncPlayPanel,
-                                    variant = TvButtonVariant.Secondary,
+                                    variant = TvButtonVariant.Ghost,
                                     icon = Icons.Rounded.Group,
                                     compact = true,
                                 )
@@ -392,81 +391,86 @@ fun DetailScreen(
                             }
 
                             // Concise Metadata Row: Year · Runtime/Seasons · Official Rating · IMDb ★ · Critic % · Genres · Studio
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.widthIn(max = 820.dp),
-                            ) {
-                                item.productionYear?.let { year ->
-                                    MetadataTextItem(year.toString())
-                                }
+                            val primaryMetaParts = buildList {
+                                item.productionYear?.let { add(it.toString() to TvColors.textDim) }
                                 if (item.isSeries) {
                                     val seasonCount = state.seasons
                                         .count { (it.indexNumber ?: 1) > 0 }
                                         .takeIf { it > 0 }
                                         ?: item.childCount
                                     seasonCount?.takeIf { it > 0 }?.let { sc ->
-                                        MetadataTextItem(if (sc == 1) "1 Season" else "$sc Seasons")
+                                        add((if (sc == 1) "1 Season" else "$sc Seasons") to TvColors.textDim)
                                     }
                                     val epCount = state.allSeriesEpisodes.size.takeIf { it > 0 }
                                         ?: item.recursiveItemCount
                                     epCount?.takeIf { it > 0 }?.let { ec ->
-                                        MetadataTextItem(if (ec == 1) "1 Episode" else "$ec Episodes")
+                                        add((if (ec == 1) "1 Episode" else "$ec Episodes") to TvColors.textDim)
                                     }
                                 }
                                 Formatters.formatRuntimeShort(activeSpecItem.runtimeTicks ?: item.runtimeTicks)
                                     .takeIf { it.isNotEmpty() }
-                                    ?.let { rt -> MetadataTextItem(rt) }
-
-                                item.officialRating?.let { rating ->
-                                    MetadataChip(text = rating, emphasized = false)
+                                    ?.let { rt -> add(rt to TvColors.textDim) }
+                                item.officialRating?.takeIf { it.isNotBlank() }?.let { rating ->
+                                    add(rating to TvColors.text)
                                 }
-
                                 item.communityRating?.takeIf { it > 0.0 }?.let { rating ->
-                                    MetadataChip(
-                                        text = String.format(Locale.US, "★ %.1f", rating),
-                                        textColor = TvColors.warn,
-                                        borderColor = TvColors.warn.copy(alpha = 0.45f),
-                                        bgColor = TvColors.warnSoft,
-                                    )
+                                    add(String.format(Locale.US, "★ %.1f", rating) to TvColors.warn)
                                 }
-
                                 item.criticRating?.takeIf { it > 0.0 }?.let { critic ->
                                     val pct = critic.roundToInt().coerceIn(0, 100)
                                     val fresh = pct >= 60
-                                    MetadataChip(
-                                        text = "$pct% Critics",
-                                        textColor = if (fresh) TvColors.ok else TvColors.warn,
-                                        borderColor = (if (fresh) TvColors.ok else TvColors.warn).copy(alpha = 0.45f),
-                                        bgColor = if (fresh) TvColors.okSoft else TvColors.warnSoft,
-                                    )
+                                    add("$pct% Critics" to if (fresh) TvColors.ok else TvColors.warn)
                                 }
-
                                 if (item.genres.isNotEmpty()) {
-                                    MetadataTextItem(item.genres.take(3).joinToString(" · "))
+                                    add(item.genres.take(3).joinToString(" · ") to TvColors.textDim)
                                 }
-
-                                item.studios.firstOrNull()?.let { studio ->
-                                    MetadataTextItem(studio, dim = true)
+                                item.studios.firstOrNull()?.takeIf { it.isNotBlank() }?.let { studio ->
+                                    add(studio to TvColors.textFaint)
+                                }
+                            }
+                            if (primaryMetaParts.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.widthIn(max = 820.dp),
+                                ) {
+                                    primaryMetaParts.forEachIndexed { idx, (label, color) ->
+                                        if (idx > 0) {
+                                            MetadataDotSeparator()
+                                        }
+                                        MetadataTextItem(
+                                            text = label,
+                                            color = color,
+                                            emphasized = color == TvColors.text || color == TvColors.warn || color == TvColors.ok,
+                                        )
+                                    }
                                 }
                             }
 
-                            // Quality / Codec / HDR / Audio / File Size Pills
+                            // Quality / Codec / HDR / Audio / File Size (clean borderless dot-separated specs)
                             val techList = techBadges.toDisplayList()
                             if (techList.isNotEmpty()) {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier.widthIn(max = 820.dp),
                                 ) {
-                                    techList.forEach { badge ->
+                                    techList.forEachIndexed { idx, badge ->
+                                        if (idx > 0) {
+                                            MetadataDotSeparator()
+                                        }
                                         val isHighlight = badge == "4K" ||
                                             badge == "DV" ||
                                             badge.startsWith("HDR") ||
                                             badge == "HLG"
-                                        MetadataChip(
+                                        Text(
                                             text = badge,
-                                            emphasized = isHighlight,
+                                            color = if (isHighlight) TvColors.text else TvColors.textDim,
+                                            style = TabularNumStyle.copy(
+                                                fontSize = 12.5.sp,
+                                                fontWeight = if (isHighlight) FontWeight.SemiBold else FontWeight.Medium,
+                                            ),
+                                            maxLines = 1,
                                         )
                                     }
                                 }
@@ -784,8 +788,7 @@ fun DetailScreen(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 28.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(TvColors.surfaceRaised)
-                    .border(1.dp, TvColors.accent.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                    .background(TvColors.hudPanel)
                     .padding(horizontal = 20.dp, vertical = 10.dp),
             ) {
                 Text(
@@ -802,52 +805,28 @@ fun DetailScreen(
 @Composable
 private fun MetadataTextItem(
     text: String,
-    dim: Boolean = false,
+    color: Color = TvColors.textDim,
+    emphasized: Boolean = false,
 ) {
-    Box(
-        modifier = Modifier.height(26.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(
-            text = text,
-            color = if (dim) TvColors.textFaint else TvColors.textDim,
-            style = TabularNumStyle.copy(
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
+    Text(
+        text = text,
+        color = color,
+        style = TabularNumStyle.copy(
+            fontSize = 14.sp,
+            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
+        ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
-private fun MetadataChip(
-    text: String,
-    emphasized: Boolean = false,
-    textColor: Color = if (emphasized) TvColors.accent else TvColors.textDim,
-    borderColor: Color = if (emphasized) TvColors.accent.copy(alpha = 0.55f) else TvColors.hairline,
-    bgColor: Color = if (emphasized) TvColors.accentSoft else TvColors.surfaceRaised,
-) {
-    val shape = RoundedCornerShape(6.dp)
-    Box(
-        modifier = Modifier
-            .clip(shape)
-            .background(bgColor)
-            .border(1.dp, borderColor, shape)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = text,
-            color = textColor,
-            style = TabularNumStyle.copy(
-                fontSize = 11.5.sp,
-                fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            maxLines = 1,
-        )
-    }
+private fun MetadataDotSeparator() {
+    Text(
+        text = "·",
+        color = TvColors.textFaint,
+        fontSize = 14.sp,
+    )
 }
 
 @Composable
@@ -874,8 +853,8 @@ private fun CastPortraitCard(
                 focusedContainerColor = TvColors.surfaceRaised,
             ),
             border = ClickableSurfaceDefaults.border(
-                border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-                focusedBorder = Border(BorderStroke(2.5.dp, TvColors.accent), shape = shape),
+                border = Border.None,
+                focusedBorder = Border(BorderStroke(2.2.dp, TvColors.text), shape = shape),
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
         ) {
@@ -890,8 +869,7 @@ private fun CastPortraitCard(
                     modifier = Modifier
                         .size(54.dp)
                         .clip(CircleShape)
-                        .background(TvColors.surface)
-                        .border(1.dp, TvColors.hairline, CircleShape),
+                        .background(TvColors.surface),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -946,12 +924,12 @@ private fun EpisodeRowCard(
         modifier = modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = TvColors.surface,
-            focusedContainerColor = TvColors.surfaceFocused,
+            containerColor = Color.Transparent,
+            focusedContainerColor = TvColors.surfaceRaised,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
-            focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
+            border = Border.None,
+            focusedBorder = Border(BorderStroke(2.dp, TvColors.text), shape = shape),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
     ) {

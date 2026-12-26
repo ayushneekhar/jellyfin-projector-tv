@@ -77,15 +77,12 @@ fun PersonScreen(
                         profile?.birthplace,
                     )
                     if (metadata.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            metadata.forEach {
-                                Text(
-                                    it, color = TvColors.text, fontSize = 14.sp,
-                                    modifier = Modifier.background(TvColors.surfaceRaised, CircleShape)
-                                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                                )
-                            }
-                        }
+                        Text(
+                            text = metadata.joinToString("  ·  "),
+                            color = TvColors.textDim,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
                     if (bio != null) {
                         Text(bio, color = TvColors.textDim, fontSize = 16.sp, lineHeight = 21.sp,

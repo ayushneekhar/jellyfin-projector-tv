@@ -27,7 +27,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -89,6 +88,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -1495,7 +1495,18 @@ fun PlayerScreen(
             }
         }
 
-        // Restrained center Play indicator when paused (hidden while buffering, scrubbing, or in a drawer)
+        // Sleek, borderless Netflix-style center Play icon when paused (no circle ring/outline)
+        val centerPlayFocused = isScrubBarFocused || !hudOverlayVisible
+        val centerPlayScale by animateFloatAsState(
+            targetValue = if (centerPlayFocused) 1.10f else 0.94f,
+            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+            label = "centerPlayScale",
+        )
+        val centerPlayAlpha by animateFloatAsState(
+            targetValue = if (centerPlayFocused) 0.96f else 0.56f,
+            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+            label = "centerPlayAlpha",
+        )
         AnimatedVisibility(
             visible = !state.isPlaying &&
                 !state.loading &&
@@ -1504,23 +1515,33 @@ fun PlayerScreen(
                 state.error == null &&
                 state.activeDrawer == PlayerDrawer.NONE &&
                 pendingSeekTargetMs == null,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(animationSpec = tween(160)),
+            exit = fadeOut(animationSpec = tween(140)),
             modifier = Modifier.align(Alignment.Center),
         ) {
             Box(
                 modifier = Modifier
-                    .size(68.dp)
-                    .clip(CircleShape)
-                    .background(Color(0x99141414))
-                    .border(1.5.dp, Color(0x4DFFFFFF), CircleShape),
+                    .graphicsLayer {
+                        scaleX = centerPlayScale
+                        scaleY = centerPlayScale
+                        alpha = centerPlayAlpha
+                    },
                 contentAlignment = Alignment.Center,
             ) {
+                // Soft dark offset silhouette keeps the bare white glyph legible over bright scenes
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = Color(0x73000000),
+                    modifier = Modifier
+                        .offset(y = 2.dp)
+                        .size(64.dp),
+                )
                 Icon(
                     imageVector = Icons.Rounded.PlayArrow,
                     contentDescription = "Paused",
-                    tint = TvColors.text,
-                    modifier = Modifier.size(36.dp),
+                    tint = Color.White,
+                    modifier = Modifier.size(64.dp),
                 )
             }
         }
@@ -1637,8 +1658,8 @@ fun PlayerScreen(
                     }
                 }
 
-                // Top-right HUD tech & active status pills (Direct Play / HLS, resolution/HDR/codec, speed, sleep)
-                val hudTechPill = remember(state.item, state.qualityPreset) {
+                // Top-right HUD tech & active playback metadata (clean borderless dot-separated typography)
+                val hudTechSummary = remember(state.item, state.qualityPreset) {
                     val badges = state.item?.let { extractMediaTechBadges(it) }
                     listOfNotNull(
                         state.qualityPreset.shortLabel,
@@ -1646,45 +1667,61 @@ fun PlayerScreen(
                         badges?.hdr,
                         badges?.videoCodec,
                         badges?.audioCodec,
-                    ).joinToString(" · ")
+                    ).joinToString("  ·  ")
                 }
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 30.dp, end = 48.dp),
-                    horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (hudTechPill.isNotBlank()) {
-                        HudMetaBadge(
-                            text = hudTechPill,
-                            accentHighlight = !state.isHls,
-                        )
+                val hudActiveModifiers = buildList {
+                    if (!syncPlayState.joined && abs(state.playbackRate - 1.0f) > 0.02f) {
+                        val speedFmt = if (state.playbackRate == state.playbackRate.toInt().toFloat()) {
+                            "${state.playbackRate.toInt()}x"
+                        } else {
+                            String.format(Locale.US, "%.2fx", state.playbackRate).replace(Regex("0+x$"), "x")
+                        }
+                        add(speedFmt)
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    if (state.sleepTimerPreset != SleepTimerPreset.OFF) {
+                        val sleepText = state.sleepTimerRemainingMs?.let {
+                            "Sleep ${formatSleepTimerRemainingShort(it)}"
+                        } ?: "Sleep · End"
+                        add(sleepText)
+                    }
+                    if (state.playerPrefs.audioBoostMode != AudioBoostMode.OFF) {
+                        add(state.playerPrefs.audioBoostMode.label)
+                    }
+                    if (state.playerPrefs.audioDelayMs != 0L) {
+                        val sign = if (state.playerPrefs.audioDelayMs > 0L) "+" else ""
+                        add("BT ${sign}${state.playerPrefs.audioDelayMs}ms")
+                    }
+                }.joinToString("  ·  ")
+
+                if (hudTechSummary.isNotBlank() || hudActiveModifiers.isNotBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 32.dp, end = 48.dp),
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (!syncPlayState.joined && abs(state.playbackRate - 1.0f) > 0.02f) {
-                            val speedFmt = if (state.playbackRate == state.playbackRate.toInt().toFloat()) {
-                                "${state.playbackRate.toInt()}x"
-                            } else {
-                                String.format(Locale.US, "%.2fx", state.playbackRate).replace(Regex("0+x$"), "x")
-                            }
-                            HudMetaBadge(text = speedFmt, accentHighlight = true)
+                        if (hudTechSummary.isNotBlank()) {
+                            Text(
+                                text = hudTechSummary,
+                                color = Color(0xC2FFFFFF),
+                                style = TabularNumStyle.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                            )
                         }
-                        if (state.sleepTimerPreset != SleepTimerPreset.OFF) {
-                            val sleepText = state.sleepTimerRemainingMs?.let {
-                                "Sleep · ${formatSleepTimerRemainingShort(it)}"
-                            } ?: "Sleep · End"
-                            HudMetaBadge(text = sleepText, accentHighlight = true)
-                        }
-                        if (state.playerPrefs.audioBoostMode != AudioBoostMode.OFF) {
-                            HudMetaBadge(text = state.playerPrefs.audioBoostMode.label)
-                        }
-                        if (state.playerPrefs.audioDelayMs != 0L) {
-                            val sign = if (state.playerPrefs.audioDelayMs > 0L) "+" else ""
-                            HudMetaBadge(text = "BT ${sign}${state.playerPrefs.audioDelayMs}ms")
+                        if (hudActiveModifiers.isNotBlank()) {
+                            Text(
+                                text = hudActiveModifiers,
+                                color = TvColors.accent,
+                                style = TabularNumStyle.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
@@ -1720,7 +1757,7 @@ fun PlayerScreen(
                         barWidthPx = progressBarWidthPx,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(start = 48.dp, bottom = 112.dp),
+                            .padding(start = 48.dp, bottom = 106.dp),
                     )
                 }
 
@@ -1842,7 +1879,7 @@ fun PlayerScreen(
                         ) {
                             Text(
                                 text = Formatters.formatDurationMs(displayPos),
-                                color = if (pendingSeekTargetMs != null) TvColors.accent else TvColors.text,
+                                color = if (pendingSeekTargetMs != null) Color.White else TvColors.text,
                                 style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
                             )
                             if (!currentChapterName.isNullOrBlank()) {
@@ -1878,7 +1915,7 @@ fun PlayerScreen(
 
                     Spacer(Modifier.height(4.dp))
 
-                    // Single Focused Bottom Action Row (MAX 3-4 items, Netflix TV style)
+                    // Single Focused Bottom Action Row (borderless Netflix / Apple TV+ controls)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1892,10 +1929,10 @@ fun PlayerScreen(
                                 }
                             },
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         // 1. Audio & Subtitles (unified 2-column overlay)
-                        HudActionPill(
+                        HudActionButton(
                             label = "Audio & Subtitles",
                             icon = Icons.Rounded.Subtitles,
                             onClick = {
@@ -1917,7 +1954,7 @@ fun PlayerScreen(
 
                         // 2. Chapters (when chapters exist) OR Next Episode (when episodic & no chapters)
                         if (state.chapters.isNotEmpty()) {
-                            HudActionPill(
+                            HudActionButton(
                                 label = "Chapters",
                                 icon = Icons.Rounded.List,
                                 onClick = {
@@ -1937,7 +1974,7 @@ fun PlayerScreen(
                                     },
                             )
                         } else if (state.nextEpisode != null) {
-                            HudActionPill(
+                            HudActionButton(
                                 label = "Next Episode",
                                 icon = Icons.Rounded.SkipNext,
                                 onClick = {
@@ -1959,7 +1996,7 @@ fun PlayerScreen(
                         }
 
                         // 3. SyncPlay
-                        HudActionPill(
+                        HudActionButton(
                             label = if (syncPlayState.joined) {
                                 "SyncPlay · ${syncPlayState.participants.size.coerceAtLeast(1)}"
                             } else {
@@ -1986,7 +2023,7 @@ fun PlayerScreen(
                         )
 
                         // 4. Settings (Aspect/Zoom, Speed, Audio Boost, BT Sync, Stream & Version)
-                        HudActionPill(
+                        HudActionButton(
                             label = "Settings",
                             icon = Icons.Rounded.Settings,
                             onClick = {
@@ -2052,7 +2089,7 @@ fun PlayerScreen(
                         .width(348.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(TvColors.surface)
-                        .border(1.dp, TvColors.accent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                        .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(14.dp))
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -2170,7 +2207,6 @@ fun PlayerScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .background(TvColors.hudPanel)
-                        .border(1.dp, TvColors.hairline, RoundedCornerShape(999.dp))
                         .padding(horizontal = 18.dp, vertical = 8.dp),
                 ) {
                     Text(
@@ -2375,7 +2411,6 @@ private fun CompactSyncPlayChip(
         modifier = modifier
             .clip(RoundedCornerShape(999.dp))
             .background(Color(0xA6141414))
-            .border(1.dp, TvColors.hairline, RoundedCornerShape(999.dp))
             .padding(horizontal = 12.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -2465,19 +2500,19 @@ private fun CinemaScrubBar(
     val active = isFocused || isScrubbing
     Box(
         modifier = modifier
-            .height(24.dp)
+            .height(18.dp)
             .onSizeChanged { onBarWidthChanged(it.width) },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val trackHeight = (if (active) 5.dp else 3.5.dp).toPx()
+            val trackHeight = (if (active) 3.dp else 2.dp).toPx()
             val centerY = size.height / 2f
             val trackTop = centerY - trackHeight / 2f
             val radius = CornerRadius(trackHeight / 2f, trackHeight / 2f)
 
-            // Track background
+            // Unfilled rail (subtle translucent gray/white)
             drawRoundRect(
-                color = Color(0x52FFFFFF),
+                color = Color(0x38FFFFFF),
                 topLeft = Offset(0f, trackTop),
                 size = Size(size.width, trackHeight),
                 cornerRadius = radius,
@@ -2487,18 +2522,18 @@ private fun CinemaScrubBar(
             val bufW = (bufferedFrac.coerceIn(0f, 1f) * size.width)
             if (bufW > 0f) {
                 drawRoundRect(
-                    color = Color(0x45FFFFFF),
+                    color = Color(0x30FFFFFF),
                     topLeft = Offset(0f, trackTop),
                     size = Size(bufW, trackHeight),
                     cornerRadius = radius,
                 )
             }
 
-            // Progress fill
+            // Played progress track (single-color clean white)
             val progW = (progressFrac.coerceIn(0f, 1f) * size.width)
             if (progW > 0f) {
                 drawRoundRect(
-                    color = TvColors.accent,
+                    color = Color.White,
                     topLeft = Offset(0f, trackTop),
                     size = Size(progW, trackHeight),
                     cornerRadius = radius,
@@ -2506,48 +2541,38 @@ private fun CinemaScrubBar(
             }
 
             // Subtle chapter tick marks
-            val tickW = 2.dp.toPx()
+            val tickW = 1.5.dp.toPx()
             chapterStartFracs.forEach { frac ->
                 val x = (frac * size.width).coerceIn(0f, size.width - tickW)
                 drawRect(
-                    color = Color(0xCC000000),
+                    color = Color(0xB3000000),
                     topLeft = Offset(x - tickW / 2f, trackTop),
                     size = Size(tickW, trackHeight),
                 )
             }
 
-            // Scrub thumb
-            val outerR = (if (active) 11.dp else 4.dp).toPx()
-            val thumbX = progW.coerceIn(outerR, (size.width - outerR).coerceAtLeast(outerR))
+            // Compact single-color pure white scrubber thumb
+            val thumbR = (if (active) 4.5.dp else 2.5.dp).toPx()
+            val haloR = (if (active) 7.dp else thumbR).toPx()
+            val thumbX = progW.coerceIn(haloR, (size.width - haloR).coerceAtLeast(haloR))
             if (active) {
                 drawCircle(
-                    color = TvColors.accent.copy(alpha = 0.28f),
-                    radius = outerR,
-                    center = Offset(thumbX, centerY),
-                )
-                drawCircle(
-                    color = Color.White,
-                    radius = 7.5.dp.toPx(),
-                    center = Offset(thumbX, centerY),
-                )
-                drawCircle(
-                    color = TvColors.accent,
-                    radius = 5.dp.toPx(),
-                    center = Offset(thumbX, centerY),
-                )
-            } else {
-                drawCircle(
-                    color = TvColors.accent,
-                    radius = 4.dp.toPx(),
+                    color = Color(0x28FFFFFF),
+                    radius = haloR,
                     center = Offset(thumbX, centerY),
                 )
             }
+            drawCircle(
+                color = Color.White,
+                radius = thumbR,
+                center = Offset(thumbX, centerY),
+            )
         }
     }
 }
 
 @Composable
-private fun HudActionPill(
+private fun HudActionButton(
     label: String,
     icon: ImageVector,
     onClick: () -> Unit,
@@ -2556,27 +2581,25 @@ private fun HudActionPill(
     showLiveDot: Boolean = false,
 ) {
     val shape = RoundedCornerShape(999.dp)
-    val bg = if (activeHighlight) TvColors.accentSoft else Color(0x66141414)
-    val fg = if (activeHighlight) TvColors.accent else TvColors.text
-    val borderColor = if (activeHighlight) TvColors.accent.copy(alpha = 0.55f) else Color(0x33FFFFFF)
+    val fg = if (activeHighlight) TvColors.accent else Color(0xA6FFFFFF)
 
     Surface(
         onClick = onClick,
-        modifier = modifier.height(32.dp),
+        modifier = modifier.height(34.dp),
         shape = ClickableSurfaceDefaults.shape(shape = shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = bg,
+            containerColor = Color.Transparent,
             contentColor = fg,
-            focusedContainerColor = TvColors.surfaceFocused,
-            focusedContentColor = TvColors.text,
-            pressedContainerColor = TvColors.surfaceFocused,
-            pressedContentColor = TvColors.text,
+            focusedContainerColor = Color(0x38FFFFFF),
+            focusedContentColor = Color.White,
+            pressedContainerColor = Color(0x47FFFFFF),
+            pressedContentColor = Color.White,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, borderColor), shape = shape),
-            focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
+            border = Border.None,
+            focusedBorder = Border.None,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
     ) {
         Box(
             modifier = Modifier.fillMaxHeight(),
@@ -2585,13 +2608,13 @@ private fun HudActionPill(
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val fgColor = TvLocalContentColor.current
                 if (showLiveDot) {
                     Box(
                         modifier = Modifier
-                            .size(5.dp)
+                            .size(5.5.dp)
                             .clip(CircleShape)
                             .background(TvColors.accent),
                     )
@@ -2600,12 +2623,12 @@ private fun HudActionPill(
                     imageVector = icon,
                     contentDescription = null,
                     tint = fgColor,
-                    modifier = Modifier.size(14.dp),
+                    modifier = Modifier.size(16.dp),
                 )
                 TvText(
                     text = label,
                     color = fgColor,
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -2644,15 +2667,15 @@ private fun TrickplayScrubPopup(
     }
 
     val hasThumb = trickplay != null && frame != null
-    val thumbWidthDp = 212.dp
+    val thumbWidthDp = 220.dp
     val thumbHeightDp = if (trickplay != null && trickplay.width > 0 && trickplay.height > 0) {
-        (212f * (trickplay.height.toFloat() / trickplay.width.toFloat())).coerceIn(96f, 140f).dp
+        (220f * (trickplay.height.toFloat() / trickplay.width.toFloat())).coerceIn(96f, 144f).dp
     } else {
-        119.dp
+        124.dp
     }
 
     var popupWidthPx by remember { mutableIntStateOf(0) }
-    val fallbackWidthPx = with(density) { (if (hasThumb) 224.dp else 136.dp).toPx() }
+    val fallbackWidthPx = with(density) { (if (hasThumb) thumbWidthDp else 128.dp).toPx() }
     val cardWidthPx = if (popupWidthPx > 0) popupWidthPx.toFloat() else fallbackWidthPx
     val scrubFrac = (positionMs.toFloat() / durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
     val trackW = barWidthPx.toFloat().coerceAtLeast(cardWidthPx)
@@ -2666,25 +2689,24 @@ private fun TrickplayScrubPopup(
         else -> ""
     }
 
+    val thumbShape = RoundedCornerShape(8.dp)
+
     Column(
         modifier = modifier
             .offset { IntOffset(clampedX.roundToInt(), 0) }
             .onSizeChanged { popupWidthPx = it.width }
-            .widthIn(max = if (hasThumb) 228.dp else 200.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(TvColors.surface)
-            .border(1.dp, TvColors.accent.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-            .padding(if (hasThumb) 6.dp else 12.dp),
+            .widthIn(max = if (hasThumb) thumbWidthDp else 200.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (hasThumb && trickplay != null && frame != null) {
             Box(
                 modifier = Modifier
                     .width(thumbWidthDp)
                     .height(thumbHeightDp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(TvColors.bg),
+                    .clip(thumbShape)
+                    .background(Color(0xFF0A0A0A))
+                    .border(0.75.dp, Color(0x33FFFFFF), thumbShape),
                 contentAlignment = Alignment.Center,
             ) {
                 val bmp = tileBitmap
@@ -2708,36 +2730,44 @@ private fun TrickplayScrubPopup(
                     }
                 } else {
                     CircularProgressIndicator(
-                        color = TvColors.accent,
+                        color = Color.White,
                         strokeWidth = 2.dp,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
         }
 
         Row(
+            modifier = if (hasThumb) {
+                Modifier
+            } else {
+                Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x99000000))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Text(
+                text = Formatters.formatDurationMs(positionMs),
+                color = Color.White,
+                style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+            )
             if (deltaLabel.isNotEmpty()) {
                 Text(
                     text = deltaLabel,
-                    color = TvColors.accent,
-                    style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                    color = Color(0xB8FFFFFF),
+                    style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                 )
             }
-            Text(
-                text = Formatters.formatDurationMs(positionMs),
-                color = TvColors.text,
-                style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-            )
         }
 
         if (!chapterTitle.isNullOrBlank()) {
             Text(
                 text = chapterTitle,
-                color = TvColors.textDim,
+                color = Color(0xB8FFFFFF),
                 fontSize = 11.5.sp,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
@@ -2745,32 +2775,6 @@ private fun TrickplayScrubPopup(
                 modifier = Modifier.widthIn(max = thumbWidthDp),
             )
         }
-    }
-}
-
-@Composable
-private fun HudMetaBadge(
-    text: String,
-    accentHighlight: Boolean = false,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(Color(0xA6141414))
-            .border(
-                width = 1.dp,
-                color = if (accentHighlight) TvColors.accent.copy(alpha = 0.55f) else TvColors.hairline,
-                shape = RoundedCornerShape(999.dp),
-            )
-            .padding(horizontal = 11.dp, vertical = 4.dp),
-    ) {
-        Text(
-            text = text,
-            color = if (accentHighlight) TvColors.accent else TvColors.textDim,
-            style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-            maxLines = 1,
-        )
     }
 }
 

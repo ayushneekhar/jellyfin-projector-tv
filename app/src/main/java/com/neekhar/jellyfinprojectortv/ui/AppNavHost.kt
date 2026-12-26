@@ -837,8 +837,7 @@ private fun SignedInShell(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 28.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(TvColors.surfaceRaised)
-                    .border(1.dp, TvColors.accent.copy(alpha = 0.6f), RoundedCornerShape(999.dp))
+                    .background(TvColors.hudPanel)
                     .padding(horizontal = 20.dp, vertical = 10.dp),
             ) {
                 Text(
@@ -1052,8 +1051,13 @@ private fun TopNavigationBar(
             .then(barBackgroundModifier)
             .padding(horizontal = 36.dp, vertical = 8.dp),
     ) {
-        // Horizontally centered Netflix-style pill strip (GPU-only scale/alpha)
+        // Horizontally centered borderless Netflix-style nav strip (GPU-only scale/alpha)
         val stripShape = RoundedCornerShape(999.dp)
+        val stripBgAlpha = when {
+            topBarHasFocus -> 0.86f
+            overlayOverHero -> 0.44f
+            else -> 0.0f
+        }
         Row(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -1063,16 +1067,7 @@ private fun TopNavigationBar(
                     scaleY = barScale
                 }
                 .clip(stripShape)
-                .background(Color(0xFF0A0A0A).copy(alpha = if (topBarHasFocus) 0.92f else 0.68f))
-                .border(
-                    width = 1.dp,
-                    color = if (topBarHasFocus) {
-                        TvColors.hairline.copy(alpha = 0.95f)
-                    } else {
-                        TvColors.hairline.copy(alpha = 0.45f)
-                    },
-                    shape = stripShape,
-                )
+                .background(Color(0xFF0A0A0A).copy(alpha = stripBgAlpha))
                 .focusGroup()
                 .onFocusChanged { topBarHasFocus = it.hasFocus }
                 .then(safeDownKeyModifier)

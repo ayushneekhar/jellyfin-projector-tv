@@ -178,7 +178,6 @@ fun SyncPlaySidePanel(
                         .padding(horizontal = 20.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(TvColors.badSoft)
-                        .border(1.dp, TvColors.bad.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                 ) {
                     Text(
@@ -197,7 +196,6 @@ fun SyncPlaySidePanel(
                         .padding(horizontal = 20.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(TvColors.surfaceRaised)
-                        .border(1.dp, TvColors.hairline, RoundedCornerShape(12.dp))
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -440,7 +438,7 @@ fun SyncPlaySidePanel(
                                         focusedContainerColor = TvColors.surfaceFocused,
                                     ),
                                     border = ClickableSurfaceDefaults.border(
-                                        border = Border(BorderStroke(1.dp, TvColors.hairline), shape = shape),
+                                        border = Border.None,
                                         focusedBorder = Border(BorderStroke(2.dp, TvColors.accent), shape = shape),
                                     ),
                                     scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
