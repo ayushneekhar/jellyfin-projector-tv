@@ -2553,7 +2553,7 @@ private fun CinemaScrubBar(
 
             // Compact single-color pure white scrubber thumb
             val thumbR = (if (active) 4.5.dp else 2.5.dp).toPx()
-            val haloR = (if (active) 7.dp else thumbR).toPx()
+            val haloR = if (active) 7.dp.toPx() else thumbR
             val thumbX = progW.coerceIn(haloR, (size.width - haloR).coerceAtLeast(haloR))
             if (active) {
                 drawCircle(
