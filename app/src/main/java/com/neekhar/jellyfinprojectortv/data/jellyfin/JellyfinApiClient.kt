@@ -159,46 +159,52 @@ class JellyfinApiClient(
         }
     }
 
-    private suspend fun <T> dedupeInFlight(
+    internal suspend fun <T> dedupeInFlight(
         inFlightMap: MutableMap<String, CompletableDeferred<T>>,
         key: String,
         loader: suspend () -> T,
     ): T {
-        while (true) {
-            var existing: CompletableDeferred<T>? = null
-            var created: CompletableDeferred<T>? = null
+        // Completion can resume a waiter inline. Retire this request before it retries.
+        fun removeIfCurrent(deferred: CompletableDeferred<T>) {
             synchronized(cacheLock) {
-                existing = inFlightMap[key]
-                if (existing == null) {
-                    created = CompletableDeferred()
-                    inFlightMap[key] = created!!
+                if (inFlightMap[key] === deferred) inFlightMap.remove(key)
+            }
+        }
+
+        while (true) {
+            var isCreator = false
+            val deferred = synchronized(cacheLock) {
+                val existing = inFlightMap[key]
+                if (existing != null && !existing.isCancelled) {
+                    existing
+                } else {
+                    isCreator = true
+                    CompletableDeferred<T>().also { inFlightMap[key] = it }
                 }
             }
-            if (existing != null) {
+            if (!isCreator) {
                 try {
-                    return existing!!.await()
+                    return deferred.await()
                 } catch (ce: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     continue
                 }
             }
-            val deferred = created!!
             try {
                 val value = loader()
+                removeIfCurrent(deferred)
                 deferred.complete(value)
                 return value
             } catch (ce: CancellationException) {
+                removeIfCurrent(deferred)
                 deferred.cancel(ce)
                 throw ce
             } catch (t: Throwable) {
+                removeIfCurrent(deferred)
                 deferred.completeExceptionally(t)
                 throw t
             } finally {
-                synchronized(cacheLock) {
-                    if (inFlightMap[key] === deferred) {
-                        inFlightMap.remove(key)
-                    }
-                }
+                removeIfCurrent(deferred)
             }
         }
     }
