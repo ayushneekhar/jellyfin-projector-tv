@@ -6,6 +6,8 @@ import com.neekhar.jellyfinprojectortv.data.jellyfin.HomeFeed
 import com.neekhar.jellyfinprojectortv.data.jellyfin.JellyfinApiClient
 import com.neekhar.jellyfinprojectortv.data.jellyfin.LibraryView
 import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaItem
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegment
+import com.neekhar.jellyfinprojectortv.data.jellyfin.MediaSegmentType
 import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncEvent
 import com.neekhar.jellyfinprojectortv.data.jellyfin.PlaybackStateSyncPhase
 import com.neekhar.jellyfinprojectortv.data.subsync.PcApiSubsyncClient
@@ -21,9 +23,15 @@ import com.neekhar.jellyfinprojectortv.ui.detail.applyPlaybackSyncEvent
 import com.neekhar.jellyfinprojectortv.ui.home.applyPlaybackSyncEventToHomeFeed
 import com.neekhar.jellyfinprojectortv.ui.library.LibraryViewModel
 import com.neekhar.jellyfinprojectortv.ui.library.rankDefaultLibraryCandidates
+import com.neekhar.jellyfinprojectortv.ui.player.PlayerBackAction
+import com.neekhar.jellyfinprojectortv.ui.player.PlayerDrawer
 import com.neekhar.jellyfinprojectortv.ui.player.SleepTimerPreset
+import com.neekhar.jellyfinprojectortv.ui.player.doesSegmentSkipFinishPlayback
+import com.neekhar.jellyfinprojectortv.ui.player.formatNextEpisodeButtonLabel
+import com.neekhar.jellyfinprojectortv.ui.player.resolvePlayerBackAction
 import com.neekhar.jellyfinprojectortv.ui.player.resolveStopReportTicks
 import com.neekhar.jellyfinprojectortv.ui.player.shouldAutoCloseOnPlaybackEnded
+import com.neekhar.jellyfinprojectortv.ui.player.shouldMarkCurrentPlayedOnNextEpisode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -123,6 +131,185 @@ class WatchUxAndSyncPlayResilienceTest {
         assertEquals(creditsPosMs * 10_000L, creditsStop.stopPositionTicks)
         assertTrue(creditsStop.isComplete)
         assertEquals(0L, creditsStop.userDataPositionTicks)
+    }
+
+    @Test
+    fun `shouldMarkCurrentPlayedOnNextEpisode marks played during anime credits but not mid-episode`() {
+        val animeDurationMs = 24L * 60_000L // 24m anime episode
+        val animeRuntimeTicks = animeDurationMs * 10_000L
+        val outro = listOf(
+            MediaSegment(
+                type = MediaSegmentType.OUTRO,
+                startMs = 21L * 60_000L, // 3m left (87.5% - below Jellyfin's 90% threshold!)
+                endMs = animeDurationMs,
+            ),
+        )
+
+        // Clicking the end-of-episode / credits Next Episode prompt at 3m left -> ALWAYS mark played
+        assertTrue(
+            shouldMarkCurrentPlayedOnNextEpisode(
+                fromEndOfEpisodePrompt = true,
+                isEnded = false,
+                currentPositionMs = 21L * 60_000L,
+                durationMs = animeDurationMs,
+                segments = outro,
+            ),
+        )
+        val promptStop = resolveStopReportTicks(
+            positionMs = 21L * 60_000L,
+            itemRuntimeTicks = animeRuntimeTicks,
+            durationMs = animeDurationMs,
+            completed = true,
+        )
+        assertEquals(animeRuntimeTicks, promptStop.stopPositionTicks)
+        assertTrue(promptStop.isComplete)
+        assertEquals(0L, promptStop.userDataPositionTicks)
+
+        // Auto-next countdown after STATE_ENDED -> mark played
+        assertTrue(
+            shouldMarkCurrentPlayedOnNextEpisode(
+                fromEndOfEpisodePrompt = true,
+                isEnded = true,
+                currentPositionMs = animeDurationMs,
+                durationMs = animeDurationMs,
+                segments = outro,
+            ),
+        )
+
+        // Hardware/HUD Next Episode while inside OUTRO segment (even without prompt flag) -> mark played
+        assertTrue(
+            shouldMarkCurrentPlayedOnNextEpisode(
+                fromEndOfEpisodePrompt = false,
+                isEnded = false,
+                currentPositionMs = 21L * 60_000L + 5_000L,
+                durationMs = animeDurationMs,
+                segments = outro,
+            ),
+        )
+
+        // Hardware/HUD Next Episode within final 20s (no segment metadata) -> mark played
+        assertTrue(
+            shouldMarkCurrentPlayedOnNextEpisode(
+                fromEndOfEpisodePrompt = false,
+                isEnded = false,
+                currentPositionMs = animeDurationMs - 15_000L,
+                durationMs = animeDurationMs,
+                segments = emptyList(),
+            ),
+        )
+
+        // Hardware/HUD Next Episode halfway through episode (10m / 24m) -> do NOT falsely mark played
+        assertFalse(
+            shouldMarkCurrentPlayedOnNextEpisode(
+                fromEndOfEpisodePrompt = false,
+                isEnded = false,
+                currentPositionMs = 10L * 60_000L,
+                durationMs = animeDurationMs,
+                segments = outro,
+            ),
+        )
+    }
+
+    @Test
+    fun `doesSegmentSkipFinishPlayback only returns true when skipping OUTRO reaches end`() {
+        val durationMs = 24L * 60_000L
+        assertTrue(
+            doesSegmentSkipFinishPlayback(
+                segment = MediaSegment(MediaSegmentType.OUTRO, startMs = 21L * 60_000L, endMs = durationMs),
+                durationMs = durationMs,
+            ),
+        )
+        assertTrue(
+            doesSegmentSkipFinishPlayback(
+                segment = MediaSegment(MediaSegmentType.OUTRO, startMs = 21L * 60_000L, endMs = durationMs - 2_000L),
+                durationMs = durationMs,
+            ),
+        )
+        // Post-credits scene remains (30s after outro) -> do not prematurely mark finished
+        assertFalse(
+            doesSegmentSkipFinishPlayback(
+                segment = MediaSegment(MediaSegmentType.OUTRO, startMs = 21L * 60_000L, endMs = durationMs - 30_000L),
+                durationMs = durationMs,
+            ),
+        )
+        // Skipping INTRO never finishes playback
+        assertFalse(
+            doesSegmentSkipFinishPlayback(
+                segment = MediaSegment(MediaSegmentType.INTRO, startMs = 60_000L, endMs = 150_000L),
+                durationMs = durationMs,
+            ),
+        )
+    }
+
+    @Test
+    fun `compact Next Episode button label and Back-to-dismiss behavior`() {
+        assertEquals("Next Episode", formatNextEpisodeButtonLabel(null))
+        assertEquals("Next Episode (7s)", formatNextEpisodeButtonLabel(7))
+
+        // HUD hidden + Next Episode button visible -> Back dismisses it
+        assertEquals(
+            PlayerBackAction.DISMISS_NEXT_EPISODE,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = false,
+                isPlaying = true,
+                hasError = false,
+                showNextEpisodePrompt = true,
+            ),
+        )
+        // HUD visible + playing + Next Episode visible -> Back hides HUD first
+        assertEquals(
+            PlayerBackAction.HIDE_CONTROLS,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = true,
+                isPlaying = true,
+                hasError = false,
+                showNextEpisodePrompt = true,
+            ),
+        )
+        // HUD hidden + Next Episode already dismissed -> Back exits player in 1 click
+        assertEquals(
+            PlayerBackAction.EXIT_PLAYER,
+            resolvePlayerBackAction(
+                activeDrawer = PlayerDrawer.NONE,
+                hasPendingSeek = false,
+                controlsVisible = false,
+                isPlaying = true,
+                hasError = false,
+                showNextEpisodePrompt = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `JellyfinApiClient setPlayed posts to PlayedItems endpoint`() = runBlocking {
+        var capturedMethod: String? = null
+        var capturedPath: String? = null
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                capturedMethod = chain.request().method
+                capturedPath = chain.request().url.encodedPath
+                jsonResponse(chain, 200, "{}")
+            }
+            .build()
+        val api = JellyfinApiClient(okHttp)
+        api.updateSession(
+            StoredSession(
+                serverUrl = "http://192.168.0.7:8096",
+                userId = "user-42",
+                username = "ayush",
+                accessToken = "tok-abc",
+                deviceId = "dev-1",
+            ),
+        )
+
+        val res = api.setPlayed("ep-7", played = true)
+        assertTrue(res is com.neekhar.jellyfinprojectortv.data.jellyfin.JfResult.Ok)
+        assertEquals("POST", capturedMethod)
+        assertEquals("/Users/user-42/PlayedItems/ep-7", capturedPath)
     }
 
     // ------------------------------------------------------------------ Bug 1B: Instant Details & Home sync

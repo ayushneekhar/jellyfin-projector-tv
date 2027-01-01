@@ -68,6 +68,7 @@ enum class PlayerBackAction {
     CLOSE_DRAWER,
     CANCEL_PENDING_SEEK,
     HIDE_CONTROLS,
+    DISMISS_NEXT_EPISODE,
     EXIT_PLAYER,
 }
 
@@ -77,7 +78,9 @@ enum class PlayerBackAction {
  * - Any top-level drawer/overlay closes in 1 click.
  * - Pending scrub cancels in 1 click.
  * - Visible HUD while actively playing hides in 1 click (next click exits).
- * - Hidden HUD (even if Skip Intro or Next Episode is shown), paused, loading, or error exits in 1 click.
+ * - Visible Next Episode prompt while HUD is hidden dismisses in 1 click (cancelling countdown
+ *   and exiting if playback already ended, or returning to credits if still playing).
+ * - Hidden HUD (even if Skip Intro is shown), paused, loading, or error exits in 1 click.
  */
 internal fun resolvePlayerBackAction(
     activeDrawer: PlayerDrawer,
@@ -85,12 +88,14 @@ internal fun resolvePlayerBackAction(
     controlsVisible: Boolean,
     isPlaying: Boolean,
     hasError: Boolean,
+    showNextEpisodePrompt: Boolean = false,
 ): PlayerBackAction = when {
     activeDrawer == PlayerDrawer.SUBTITLE_SEARCH ||
         activeDrawer == PlayerDrawer.SUBTITLE_STYLE -> PlayerBackAction.RETURN_TO_AUDIO_SUBTITLES
     activeDrawer != PlayerDrawer.NONE -> PlayerBackAction.CLOSE_DRAWER
     hasPendingSeek -> PlayerBackAction.CANCEL_PENDING_SEEK
     controlsVisible && isPlaying && !hasError -> PlayerBackAction.HIDE_CONTROLS
+    !controlsVisible && showNextEpisodePrompt && !hasError -> PlayerBackAction.DISMISS_NEXT_EPISODE
     else -> PlayerBackAction.EXIT_PLAYER
 }
 
@@ -426,6 +431,48 @@ internal fun shouldShowNextEpisodeOverlay(
     if (inOutro) return true
     return durationMs > 60_000L && currentPositionMs > 0L && (durationMs - currentPositionMs) <= 20_000L
 }
+
+/**
+ * Returns true when advancing to the next episode should explicitly mark the outgoing episode as
+ * played on Jellyfin (even if 2-4 minutes of credits remain below Jellyfin's default 90% threshold):
+ * - Always true when triggered from the end-of-episode / credits "Next Episode" prompt or auto-next.
+ * - Also true if playback already ended, reached >= 90%, is inside an OUTRO segment, or is within
+ *   the final 20 seconds of the episode.
+ * - False when the user manually jumps to the next episode mid-way through playback.
+ */
+internal fun shouldMarkCurrentPlayedOnNextEpisode(
+    fromEndOfEpisodePrompt: Boolean,
+    isEnded: Boolean,
+    currentPositionMs: Long,
+    durationMs: Long,
+    segments: List<MediaSegment>,
+): Boolean {
+    if (fromEndOfEpisodePrompt || isEnded) return true
+    if (isPlaybackConsideredComplete(currentPositionMs, durationMs)) return true
+    val inOutro = segments.any { seg ->
+        seg.type == MediaSegmentType.OUTRO &&
+            currentPositionMs >= seg.startMs &&
+            currentPositionMs < seg.endMs
+    }
+    if (inOutro) return true
+    return durationMs > 60_000L && currentPositionMs > 0L && (durationMs - currentPositionMs) <= 20_000L
+}
+
+/**
+ * Returns true when skipping a media segment (specifically OUTRO / Credits) jumps to the end of
+ * the episode so playback should immediately be marked played.
+ */
+internal fun doesSegmentSkipFinishPlayback(
+    segment: MediaSegment,
+    durationMs: Long,
+): Boolean {
+    if (segment.type != MediaSegmentType.OUTRO) return false
+    if (durationMs <= 0L) return false
+    return segment.endMs >= (durationMs - 3_000L)
+}
+
+internal fun formatNextEpisodeButtonLabel(countdownSec: Int?): String =
+    if (countdownSec != null) "Next Episode (${countdownSec}s)" else "Next Episode"
 
 data class PlayerAutoExitEvent(
     val itemId: String,
@@ -3193,9 +3240,23 @@ class PlayerViewModel(
         }
     }
 
-    fun playNextEpisodeNow() {
-        val next = _uiState.value.nextEpisode ?: return
+    fun playNextEpisodeNow(fromEndOfEpisodePrompt: Boolean = false) {
+        val st = _uiState.value
+        val next = st.nextEpisode ?: return
         nextEpCountdownJob?.cancel()
+        val markPlayed = shouldMarkCurrentPlayedOnNextEpisode(
+            fromEndOfEpisodePrompt = fromEndOfEpisodePrompt,
+            isEnded = st.isEnded,
+            currentPositionMs = st.currentPositionMs,
+            durationMs = st.durationMs,
+            segments = st.segments,
+        )
+        if (markPlayed) {
+            val completedPosMs = st.durationMs.takeIf { it > 0L }
+                ?: Formatters.ticksToMs(st.item?.runtimeTicks).takeIf { it > 0L }
+                ?: st.currentPositionMs
+            reportStopSync(explicitPositionMs = completedPosMs, completed = true)
+        }
         if (syncPlayManager.state.value.joined) {
             syncPlayManager.queueItemInGroup(next.id, 0L)
         } else {
@@ -3414,7 +3475,7 @@ class PlayerViewModel(
                 delay(1_000L)
                 if (_uiState.value.nextEpisodeDismissed) return@launch
             }
-            playNextEpisodeNow()
+            playNextEpisodeNow(fromEndOfEpisodePrompt = true)
         }
     }
 

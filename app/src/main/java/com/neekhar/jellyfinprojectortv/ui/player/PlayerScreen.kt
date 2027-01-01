@@ -1033,6 +1033,10 @@ fun PlayerScreen(
         if (seg != null) {
             viewModel.dismissSegment(seg.startMs)
             seekToPosition(seg.endMs)
+            if (doesSegmentSkipFinishPlayback(seg, latestState.durationMs)) {
+                val endPosMs = latestState.durationMs.takeIf { it > 0L } ?: seg.endMs
+                viewModel.reportStopSync(explicitPositionMs = endPosMs, completed = true)
+            }
             viewModel.showToast("Skipped ${seg.type.shortName}")
         }
     }
@@ -1046,6 +1050,7 @@ fun PlayerScreen(
                 controlsVisible = cur.controlsVisible,
                 isPlaying = cur.isPlaying,
                 hasError = !cur.error.isNullOrBlank(),
+                showNextEpisodePrompt = cur.showNextEpisodeCard,
             )
         ) {
             PlayerBackAction.RETURN_TO_AUDIO_SUBTITLES -> {
@@ -1062,6 +1067,9 @@ fun PlayerScreen(
             }
             PlayerBackAction.HIDE_CONTROLS -> {
                 viewModel.setControlsVisible(false)
+            }
+            PlayerBackAction.DISMISS_NEXT_EPISODE -> {
+                viewModel.dismissNextEpisode()
             }
             PlayerBackAction.EXIT_PLAYER -> {
                 scheduledUnpauseJob?.cancel()
@@ -1252,31 +1260,14 @@ fun PlayerScreen(
 
                 // When HUD is hidden: Netflix TV instant D-pad choreography
                 if (!latestState.controlsVisible) {
-                    // When the Up Next card is shown, let Left/Right/OK operate Play Now / Dismiss
-                    if (latestState.showNextEpisodeCard) {
-                        when (code) {
-                            AndroidKeyEvent.KEYCODE_DPAD_UP,
-                            AndroidKeyEvent.KEYCODE_MENU,
-                            -> {
-                                hudFocusTarget = HudFocusTarget.SCRUB_BAR
-                                viewModel.setControlsVisible(true)
-                                interactionTick++
-                                return@onPreviewKeyEvent true
-                            }
-                            AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
-                                hudFocusTarget = HudFocusTarget.ACTION_AUDIO_SUBS
-                                viewModel.setControlsVisible(true)
-                                interactionTick++
-                                return@onPreviewKeyEvent true
-                            }
-                            else -> return@onPreviewKeyEvent false
-                        }
-                    }
-
                     when (code) {
                         AndroidKeyEvent.KEYCODE_DPAD_CENTER,
                         AndroidKeyEvent.KEYCODE_ENTER,
                         -> {
+                            if (latestState.showNextEpisodeCard && latestState.nextEpisode != null) {
+                                viewModel.playNextEpisodeNow(fromEndOfEpisodePrompt = true)
+                                return@onPreviewKeyEvent true
+                            }
                             if (latestSkipPillVisible && latestState.activeSegment != null) {
                                 skipActiveSegment()
                                 return@onPreviewKeyEvent true
@@ -2084,7 +2075,7 @@ fun PlayerScreen(
             }
         }
 
-        // Contextual Next Episode card (bottom-right near end/outro)
+        // Contextual Netflix-style Next Episode pill (bottom-right near end/outro, matches Skip Intro)
         AnimatedVisibility(
             visible = state.showNextEpisodeCard && state.activeDrawer == PlayerDrawer.NONE && state.error == null,
             enter = fadeIn(),
@@ -2093,74 +2084,20 @@ fun PlayerScreen(
                 .align(Alignment.BottomEnd)
                 .padding(end = 48.dp, bottom = if (state.controlsVisible) 122.dp else 40.dp),
         ) {
-            val nextEp = state.nextEpisode
-            if (nextEp != null) {
-                Column(
+            if (state.nextEpisode != null) {
+                TvButton(
+                    label = formatNextEpisodeButtonLabel(state.nextEpisodeCountdownSec),
+                    onClick = { viewModel.playNextEpisodeNow(fromEndOfEpisodePrompt = true) },
+                    variant = TvButtonVariant.Primary,
+                    icon = Icons.Rounded.PlayArrow,
                     modifier = Modifier
-                        .width(348.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(TvColors.surface)
-                        .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(14.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val thumbUrl = nextEp.thumbUrl ?: nextEp.backdropUrl
-                    if (!thumbUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = thumbUrl,
-                            contentDescription = nextEp.displayTitle,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(TvColors.bg),
-                        )
-                    }
-                    val countdown = state.nextEpisodeCountdownSec
-                    Text(
-                        text = if (countdown != null) "Next Episode in ${countdown}s" else "Next Episode",
-                        color = TvColors.accent,
-                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
-                    )
-                    val (_, epSub) = formatPlayerHeader(nextEp)
-                    Text(
-                        text = epSub ?: nextEp.displayTitle,
-                        color = TvColors.text,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TvButton(
-                            label = "Play Now",
-                            onClick = { viewModel.playNextEpisodeNow() },
-                            variant = TvButtonVariant.Primary,
-                            icon = Icons.Rounded.SkipNext,
-                            compact = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(nextEpPlayFocusRequester)
-                                .focusProperties {
-                                    if (state.controlsVisible) {
-                                        down = scrubBarFocusRequester
-                                    }
-                                },
-                        )
-                        TvButton(
-                            label = "Dismiss",
-                            onClick = { viewModel.dismissNextEpisode() },
-                            variant = TvButtonVariant.Secondary,
-                            compact = true,
-                            modifier = Modifier.focusProperties {
-                                if (state.controlsVisible) {
-                                    down = scrubBarFocusRequester
-                                }
-                            },
-                        )
-                    }
-                }
+                        .focusRequester(nextEpPlayFocusRequester)
+                        .focusProperties {
+                            if (state.controlsVisible) {
+                                down = scrubBarFocusRequester
+                            }
+                        },
+                )
             }
         }
 
