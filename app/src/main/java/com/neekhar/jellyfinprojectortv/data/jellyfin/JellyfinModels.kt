@@ -589,6 +589,22 @@ data class TrickplayInfo(
     val intervalMs: Int,
     val tileUrlBuilder: (tileIndex: Int) -> String,
 ) {
+    val thumbnailsPerTile: Int
+        get() = if (tileWidth > 0 && tileHeight > 0) tileWidth * tileHeight else 0
+
+    val tileCount: Int
+        get() = if (thumbnailsPerTile <= 0 || thumbnailCount <= 0) {
+            0
+        } else {
+            (thumbnailCount + thumbnailsPerTile - 1) / thumbnailsPerTile
+        }
+
+    fun tileUrl(tileIndex: Int): String? =
+        if (tileIndex in 0 until tileCount) tileUrlBuilder(tileIndex) else null
+
+    fun tileIndexForPosition(positionMs: Long): Int? =
+        frameForPosition(positionMs)?.tileIndex
+
     fun frameForPosition(positionMs: Long): TrickplayFrame? {
         if (intervalMs <= 0 || tileWidth <= 0 || tileHeight <= 0 || thumbnailCount <= 0) return null
         val safePos = positionMs.coerceAtLeast(0L)

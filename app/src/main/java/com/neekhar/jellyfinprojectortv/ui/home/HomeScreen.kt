@@ -111,9 +111,27 @@ internal data class FocusedHeroPresentation(
     val slotKey: String,
     val item: MediaItem,
     val badgeLabel: String,
-    /** The focused card widens to 16:9 and plays the trailer inline instead of the Hero stage. */
-    val hostTrailerInCard: Boolean = false,
 )
+
+/**
+ * Resolves the active inline-card trailer target.
+ * Trailers only play when a media rail card actively holds focus (never on the static Hero stage,
+ * nor while focus is on the Top Bar, SyncPlay banner, or Libraries row).
+ */
+internal fun resolveInlineTrailerTarget(
+    trailersEnabled: Boolean,
+    homeContentHasFocus: Boolean,
+    focusedCardSlotKey: String?,
+    displayedHero: FocusedHeroPresentation?,
+): TrailerFocusTarget? {
+    if (!trailersEnabled || !homeContentHasFocus || focusedCardSlotKey == null || displayedHero == null) {
+        return null
+    }
+    if (displayedHero.slotKey != focusedCardSlotKey) {
+        return null
+    }
+    return TrailerFocusTarget(slotKey = displayedHero.slotKey, item = displayedHero.item)
+}
 
 internal enum class HomeSectionKey {
     SYNCPLAY,
@@ -217,6 +235,7 @@ fun HomeScreen(
 
     var hasClaimedInitialFocus by remember { mutableStateOf(false) }
     var homeContentHasFocus by remember { mutableStateOf(false) }
+    var focusedCardSlotKey by remember { mutableStateOf<String?>(null) }
     var rawFocusedHero by remember { mutableStateOf<FocusedHeroPresentation?>(null) }
     var displayedHero by remember { mutableStateOf<FocusedHeroPresentation?>(null) }
 
@@ -273,15 +292,16 @@ fun HomeScreen(
     val effectiveTrailerTarget: TrailerFocusTarget? = remember(
         trailersEnabled,
         homeContentHasFocus,
+        focusedCardSlotKey,
         displayedHero?.slotKey,
         displayedHero?.item?.id,
-        displayedHero?.hostTrailerInCard,
     ) {
-        if (!trailersEnabled || !homeContentHasFocus) {
-            null
-        } else {
-            displayedHero?.let { TrailerFocusTarget(it.slotKey, it.item, hostInCard = it.hostTrailerInCard) }
-        }
+        resolveInlineTrailerTarget(
+            trailersEnabled = trailersEnabled,
+            homeContentHasFocus = homeContentHasFocus,
+            focusedCardSlotKey = focusedCardSlotKey,
+            displayedHero = displayedHero,
+        )
     }
 
     val trailerController = rememberTrailerPreviewController(
@@ -290,7 +310,7 @@ fun HomeScreen(
         okHttpClient = okHttpClient,
         focusedTarget = effectiveTrailerTarget,
         knownItems = knownItems,
-        enabled = trailersEnabled && homeContentHasFocus,
+        enabled = trailersEnabled && homeContentHasFocus && focusedCardSlotKey != null,
     )
 
     // Ensure attachment callback resets cleanly if HomeScreen leaves composition
@@ -524,7 +544,13 @@ fun HomeScreen(
                                     upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
                                     isBottomSection = isBottom,
                                     onItemFocused = { presentation ->
+                                        focusedCardSlotKey = presentation.slotKey
                                         rawFocusedHero = presentation
+                                    },
+                                    onItemFocusLost = { slotKey ->
+                                        if (focusedCardSlotKey == slotKey) {
+                                            focusedCardSlotKey = null
+                                        }
                                     },
                                     onItemClick = { item ->
                                         trailerController.release()
@@ -561,7 +587,13 @@ fun HomeScreen(
                                     upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
                                     isBottomSection = isBottom,
                                     onItemFocused = { presentation ->
+                                        focusedCardSlotKey = presentation.slotKey
                                         rawFocusedHero = presentation
+                                    },
+                                    onItemFocusLost = { slotKey ->
+                                        if (focusedCardSlotKey == slotKey) {
+                                            focusedCardSlotKey = null
+                                        }
                                     },
                                     onItemClick = { item ->
                                         trailerController.release()
@@ -598,7 +630,13 @@ fun HomeScreen(
                                     upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
                                     isBottomSection = isBottom,
                                     onItemFocused = { presentation ->
+                                        focusedCardSlotKey = presentation.slotKey
                                         rawFocusedHero = presentation
+                                    },
+                                    onItemFocusLost = { slotKey ->
+                                        if (focusedCardSlotKey == slotKey) {
+                                            focusedCardSlotKey = null
+                                        }
                                     },
                                     onItemClick = { item ->
                                         trailerController.release()
@@ -626,7 +664,15 @@ fun HomeScreen(
                                     onTopEntryAttachedChanged = onTopEntryAttachedChanged,
                                     pivotSpec = railPivotSpec,
                                     trailerController = trailerController,
-                                    onItemFocused = { rawFocusedHero = it },
+                                    onItemFocused = { presentation ->
+                                        focusedCardSlotKey = presentation.slotKey
+                                        rawFocusedHero = presentation
+                                    },
+                                    onItemFocusLost = { slotKey ->
+                                        if (focusedCardSlotKey == slotKey) {
+                                            focusedCardSlotKey = null
+                                        }
+                                    },
                                     onItemClick = { item ->
                                         trailerController.release()
                                         onOpenItem(item)
@@ -655,7 +701,15 @@ fun HomeScreen(
                                     onTopEntryAttachedChanged = onTopEntryAttachedChanged,
                                     pivotSpec = railPivotSpec,
                                     trailerController = trailerController,
-                                    onItemFocused = { rawFocusedHero = it },
+                                    onItemFocused = { presentation ->
+                                        focusedCardSlotKey = presentation.slotKey
+                                        rawFocusedHero = presentation
+                                    },
+                                    onItemFocusLost = { slotKey ->
+                                        if (focusedCardSlotKey == slotKey) {
+                                            focusedCardSlotKey = null
+                                        }
+                                    },
                                     onItemClick = { item ->
                                         trailerController.release()
                                         onOpenItem(item)
@@ -682,7 +736,15 @@ fun HomeScreen(
                                     onTopEntryAttachedChanged = onTopEntryAttachedChanged,
                                     pivotSpec = railPivotSpec,
                                     trailerController = trailerController,
-                                    onItemFocused = { rawFocusedHero = it },
+                                    onItemFocused = { presentation ->
+                                        focusedCardSlotKey = presentation.slotKey
+                                        rawFocusedHero = presentation
+                                    },
+                                    onItemFocusLost = { slotKey ->
+                                        if (focusedCardSlotKey == slotKey) {
+                                            focusedCardSlotKey = null
+                                        }
+                                    },
                                     onItemClick = { item ->
                                         trailerController.release()
                                         onOpenItem(item)
@@ -789,7 +851,7 @@ private fun NetflixHeroStage(
     Box(
         modifier = modifier.background(TvColors.bg),
     ) {
-        // Single lean AsyncImage (no stacked Compose Crossfade + Coil crossfade; RGB_565 decoded)
+        // Strictly static backdrop image (hover trailers always play inline inside the focused rail card)
         if (!backdropUrl.isNullOrBlank()) {
             AsyncImage(
                 model = backdropUrl,
@@ -799,14 +861,6 @@ private fun NetflixHeroStage(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-
-        // 3.5-second hover auto-playing trailer / preview clip behind the Hero scrim
-        TrailerPreviewSurface(
-            controller = trailerController,
-            slotKey = presentation.slotKey,
-            showBadge = false,
-            modifier = Modifier.fillMaxSize(),
-        )
 
         // Single-pass cached readability scrim fading seamlessly into true black
         Box(
@@ -1005,6 +1059,7 @@ private fun DiscoveryRailItem(
     pivotSpec: androidx.compose.foundation.gestures.BringIntoViewSpec,
     trailerController: TrailerPreviewController,
     onItemFocused: (FocusedHeroPresentation) -> Unit,
+    onItemFocusLost: (String) -> Unit,
     onItemClick: (MediaItem) -> Unit,
     isFirstRowOfSection: Boolean = true,
 ) {
@@ -1032,6 +1087,7 @@ private fun DiscoveryRailItem(
         upFocusRequester = if (isTopEntry) topBarFocusRequester else null,
         isBottomSection = isBottom,
         onItemFocused = onItemFocused,
+        onItemFocusLost = onItemFocusLost,
         onItemClick = onItemClick,
     )
 }
@@ -1051,6 +1107,7 @@ private fun NetflixMediaRail(
     upFocusRequester: FocusRequester?,
     isBottomSection: Boolean,
     onItemFocused: (FocusedHeroPresentation) -> Unit,
+    onItemFocusLost: (String) -> Unit,
     onItemClick: (MediaItem) -> Unit,
     trailing: String? = null,
 ) {
@@ -1102,14 +1159,12 @@ private fun NetflixMediaRail(
                         Modifier
                     }
 
-                    // Poster cards widen to 16:9 on focus and host the trailer inline.
-                    val hostInCard = preferPosterWhenCompact && !item.isEpisode
+                    // Every rail card (16:9 landscape or expanding 2:3 -> 16:9 poster) hosts its trailer inline.
                     val cardTrailerLayer: @Composable () -> Unit = {
                         TrailerPreviewSurface(
                             controller = trailerController,
                             slotKey = slotKey,
                             showBadge = false,
-                            inCardHost = true,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -1122,7 +1177,7 @@ private fun NetflixMediaRail(
                             null
                         },
                         preferPosterWhenCompact = preferPosterWhenCompact,
-                        isTrailerPlaying = hostInCard && trailerController.isPlayingFor(slotKey),
+                        isTrailerPlaying = trailerController.isPlayingFor(slotKey),
                         onFocusedChanged = { focused ->
                             if (focused) {
                                 onItemFocused(
@@ -1130,12 +1185,13 @@ private fun NetflixMediaRail(
                                         slotKey = slotKey,
                                         item = item,
                                         badgeLabel = heroBadgeLabel,
-                                        hostTrailerInCard = hostInCard,
                                     ),
                                 )
+                            } else {
+                                onItemFocusLost(slotKey)
                             }
                         },
-                        trailerLayer = if (hostInCard) cardTrailerLayer else null,
+                        trailerLayer = cardTrailerLayer,
                         modifier = Modifier
                             .then(extraTopEntryMod)
                             .then(upMod)

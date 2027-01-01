@@ -36,6 +36,7 @@ import com.neekhar.jellyfinprojectortv.data.trailer.chooseTrailerCandidate
 import com.neekhar.jellyfinprojectortv.data.trailer.computePreviewClipStartMs
 import com.neekhar.jellyfinprojectortv.data.trailer.extractYouTubeVideoId
 import com.neekhar.jellyfinprojectortv.data.trailer.selectBestInnerTubeStream
+import com.neekhar.jellyfinprojectortv.ui.home.FocusedHeroPresentation
 import com.neekhar.jellyfinprojectortv.ui.home.HomeSectionKey
 import com.neekhar.jellyfinprojectortv.ui.home.TRAILER_AUDIBLE_VOLUME
 import com.neekhar.jellyfinprojectortv.ui.home.TRAILER_DEFAULT_MUTED
@@ -45,6 +46,7 @@ import com.neekhar.jellyfinprojectortv.ui.home.canRequestFocusSafely
 import com.neekhar.jellyfinprojectortv.ui.home.computeHomeSectionOrder
 import com.neekhar.jellyfinprojectortv.ui.home.resolveHomeInitialFocusSection
 import com.neekhar.jellyfinprojectortv.ui.home.resolveHomeTopEntrySection
+import com.neekhar.jellyfinprojectortv.ui.home.resolveInlineTrailerTarget
 import com.neekhar.jellyfinprojectortv.ui.home.shouldAdvanceTrailerFallback
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
@@ -423,6 +425,63 @@ class NetflixRailAndTrailerTest {
     }
 
     @Test
+    fun `resolveInlineTrailerTarget only targets the actively focused rail card`() {
+        val item = sampleMediaItem(id = "cw1", name = "Dune")
+        val hero = FocusedHeroPresentation(
+            slotKey = "cw_cw1",
+            item = item,
+            badgeLabel = "Continue Watching",
+        )
+
+        // Focused top-rail card drives the Hero banner statically while playing the trailer inline in the card
+        val active = resolveInlineTrailerTarget(
+            trailersEnabled = true,
+            homeContentHasFocus = true,
+            focusedCardSlotKey = "cw_cw1",
+            displayedHero = hero,
+        )
+        assertNotNull(active)
+        assertEquals("cw_cw1", active!!.slotKey)
+        assertEquals("cw1", active.item.id)
+
+        // When focus leaves media rails (e.g. Top Bar, SyncPlay banner, Libraries), Hero stays static and trailer stops
+        assertNull(
+            resolveInlineTrailerTarget(
+                trailersEnabled = true,
+                homeContentHasFocus = true,
+                focusedCardSlotKey = null,
+                displayedHero = hero,
+            ),
+        )
+        // Mid-debounce mismatch does not attach a stale target
+        assertNull(
+            resolveInlineTrailerTarget(
+                trailersEnabled = true,
+                homeContentHasFocus = true,
+                focusedCardSlotKey = "ra_other",
+                displayedHero = hero,
+            ),
+        )
+        // Disabled setting or unfocused Home suppresses trailer playback
+        assertNull(
+            resolveInlineTrailerTarget(
+                trailersEnabled = false,
+                homeContentHasFocus = true,
+                focusedCardSlotKey = "cw_cw1",
+                displayedHero = hero,
+            ),
+        )
+        assertNull(
+            resolveInlineTrailerTarget(
+                trailersEnabled = true,
+                homeContentHasFocus = false,
+                focusedCardSlotKey = "cw_cw1",
+                displayedHero = hero,
+            ),
+        )
+    }
+
+    @Test
     fun `fallback policy and InnerTube playability diagnostics`() {
         val yt = ResolvedTrailerStream(url = "https://x.googlevideo.com/v", source = TrailerSource.YOUTUBE_INNERTUBE)
         val clip = ResolvedTrailerStream(url = "http://jf/Videos/1/stream", source = TrailerSource.MEDIA_PREVIEW_CLIP)
@@ -447,6 +506,11 @@ class NetflixRailAndTrailerTest {
     fun `computeNetflixRailCardState keeps landscape geometry constant and widens focused posters to 16x9`() {
         val landscapeUnfocused = computeNetflixRailCardState(isFocused = false, preferPoster = false)
         val landscapeFocused = computeNetflixRailCardState(isFocused = true, preferPoster = false, isExpanded = true)
+        val landscapeFocusedPlaying = computeNetflixRailCardState(
+            isFocused = true,
+            isTrailerPlaying = true,
+            preferPoster = false,
+        )
         val posterUnfocused = computeNetflixRailCardState(isFocused = false, preferPoster = true)
         val posterFocusedDwelling = computeNetflixRailCardState(isFocused = true, preferPoster = true)
         val posterExpanded = computeNetflixRailCardState(isFocused = true, preferPoster = true, isExpanded = true)
@@ -457,12 +521,14 @@ class NetflixRailAndTrailerTest {
             isExpanded = true,
         )
 
-        // Landscape cards never change size (pure GPU scale)
+        // Landscape cards never change size (pure GPU scale) and host trailers inline when focused
         assertEquals(landscapeUnfocused.targetWidthDp, landscapeFocused.targetWidthDp, 0.001f)
         assertEquals(landscapeUnfocused.targetHeightDp, landscapeFocused.targetHeightDp, 0.001f)
         assertTrue(landscapeFocused.scale > landscapeUnfocused.scale)
         assertTrue(landscapeFocused.borderWidthDp > landscapeUnfocused.borderWidthDp)
         assertTrue(landscapeUnfocused.useWideBackdropArt)
+        assertFalse(landscapeFocused.showTrailerLayer)
+        assertTrue(landscapeFocusedPlaying.showTrailerLayer)
 
         // Poster stays 2:3 while the focus dwell runs (no relayout during D-pad scrubbing)
         assertEquals(posterUnfocused.targetWidthDp, posterFocusedDwelling.targetWidthDp, 0.001f)

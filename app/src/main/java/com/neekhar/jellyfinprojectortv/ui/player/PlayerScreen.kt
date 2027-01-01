@@ -328,8 +328,19 @@ fun PlayerScreen(
             authHeaderProvider = { jellyfinApi.buildAuthHeader() },
         )
     }
+    val activeTrickplayTileIndex = remember(state.trickplay, pendingSeekTargetMs, state.currentPositionMs) {
+        state.trickplay?.tileIndexForPosition(pendingSeekTargetMs ?: state.currentPositionMs)
+    }
     LaunchedEffect(state.item?.id, state.item?.mediaSourceId) {
         trickplayTileCache.clear()
+    }
+    // Eagerly preload & decode the current + adjacent Trickplay sprite sheets as soon as playback
+    // starts (and as playback advances or the user scrubs across tile boundaries) so ±10s seeks
+    // render preview thumbnails synchronously (0 ms) from RAM.
+    LaunchedEffect(state.item?.id, state.item?.mediaSourceId, state.trickplay, activeTrickplayTileIndex) {
+        val tp = state.trickplay ?: return@LaunchedEffect
+        val anchorTile = activeTrickplayTileIndex ?: return@LaunchedEffect
+        trickplayTileCache.preloadWindow(tp, anchorTile)
     }
     DisposableEffect(trickplayTileCache) {
         onDispose { trickplayTileCache.clear() }

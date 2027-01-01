@@ -126,15 +126,13 @@ internal fun describePlaybackError(error: PlaybackException): String = buildStri
     }
 }
 /**
- * Identifies which focused UI surface (Hero item / focused rail card) is eligible for
- * 3.5-second dwell inline Hero preview playback.
+ * Identifies which focused rail card is eligible for 3.5-second dwell inline preview playback.
+ * Trailers always render inline inside the focused rail card (never inside the static Hero banner).
  */
 @Immutable
 data class TrailerFocusTarget(
     val slotKey: String,
     val item: MediaItem,
-    /** True when the focused rail card expands to 16:9 and hosts the video itself (Hero keeps its backdrop). */
-    val hostInCard: Boolean = false,
 )
 
 @OptIn(UnstableApi::class)
@@ -155,8 +153,6 @@ class TrailerPreviewController internal constructor(
     internal var onStreamFailed: ((TrailerStreamFailure) -> Unit)? = null
 
     var activeItem by mutableStateOf<MediaItem?>(null)
-        internal set
-    var activeHostInCard by mutableStateOf(false)
         internal set
 
     var activeSlotKey by mutableStateOf<String?>(null)
@@ -333,7 +329,6 @@ class TrailerPreviewController internal constructor(
         slotKey: String,
         stream: ResolvedTrailerStream,
         item: MediaItem,
-        hostInCard: Boolean = false,
     ) {
         val player = ensurePlayer()
         val msFactory = mediaSourceFactory ?: return
@@ -345,10 +340,9 @@ class TrailerPreviewController internal constructor(
         videoHeight = 0
         activeStream = stream
         activeItem = item
-        activeHostInCard = hostInCard
         activeSlotKey = slotKey
         playbackSessionId++
-        TrailerLog.d("start slot=$slotKey host=${if (hostInCard) "card" else "hero"} ${stream.describe()}")
+        TrailerLog.d("start slot=$slotKey host=card ${stream.describe()}")
 
         val videoItemBuilder = ExoMediaItem.Builder().setUri(stream.url)
         if (stream.isHls) {
@@ -404,7 +398,6 @@ class TrailerPreviewController internal constructor(
         activeSlotKey = null
         activeStream = null
         activeItem = null
-        activeHostInCard = false
         firstFrameRendered = false
         videoWidth = 0
         videoHeight = 0
@@ -523,7 +516,6 @@ fun rememberTrailerPreviewController(
                         slotKey = failure.slotKey,
                         stream = next,
                         item = failure.item,
-                        hostInCard = target.hostInCard,
                     )
                 } else if (next == null) {
                     TrailerLog.d("preview for slot=${failure.slotKey} ended; keeping backdrop")
@@ -561,7 +553,6 @@ fun rememberTrailerPreviewController(
             slotKey = focusedTarget.slotKey,
             stream = stream,
             item = focusedTarget.item,
-            hostInCard = focusedTarget.hostInCard,
         )
     }
 
@@ -569,19 +560,17 @@ fun rememberTrailerPreviewController(
 }
 
 /**
- * Hardware-accelerated TextureView surface sized cleanly behind the Hero scrim.
- * Fades smoothly from the backdrop image into live video on first decoded frame and never steals D-pad focus.
+ * Hardware-accelerated TextureView surface rendered inline inside the focused rail card.
+ * Fades smoothly from the card art into live video on first decoded frame and never steals D-pad focus.
  */
 @Composable
 fun TrailerPreviewSurface(
     controller: TrailerPreviewController,
     slotKey: String,
     showBadge: Boolean = true,
-    inCardHost: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    // Exactly one TextureView per stream: either the expanded focused card or the Hero stage.
-    val isAttached = controller.isPreparingOrPlayingFor(slotKey) && controller.activeHostInCard == inCardHost
+    val isAttached = controller.isPreparingOrPlayingFor(slotKey)
     val isVisible = isAttached && controller.isPlayingFor(slotKey)
 
     if (!isAttached) return
